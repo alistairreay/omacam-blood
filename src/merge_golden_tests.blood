@@ -1,0 +1,73 @@
+/// Pictures the original (Omacam's omacam-merge 0.1, in Rust) made of small synthetic bursts, in
+/// `tests/merge`: the frames one after another, then the picture, red first.
+namespace omacam.merge
+
+/// The merge rounds from 16 bits a channel and makes some sums in another order, so a few pixels in
+/// a thousand land a level away.
+priv fn like_the_original(p: Picture, want: [u8]) -> bool {
+    let n = p.size.pixels()
+    if want.len() != 3 * n { return false }
+    let (off, y) = (0u64, 0u64)
+    while y < p.size.height.to_u64() {
+        for x in 0..p.size.width.to_u64() {
+            for c in 0u64..3 {
+                let d = std.i32.abs(colour_at(p, x, y, c).to_i32() - want[(y * p.size.width.to_u64() + x) * 3 + c].to_i32())
+                if d > 1 { return false }
+                if d == 1 { off += 1 }
+            }
+        }
+        y += 1
+    }
+    off * 200 < 3 * n
+}
+
+priv fn part(all: [u8], from: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(n, 0)
+    out.copy_from_slice(0, all, from, n)
+    out
+}
+
+/// The finish the original's pictures had, for a frame at `at_gain`.
+priv fn golden_finish(gain: f32, at_gain: f32) -> Finish needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let t = Tuning.parse(std.sys.Fs.read_text("tests/merge/tuning.yaml")?)
+    let isp = Isp {
+        black: 64.0 / 1020.0, awb: [1.9, 1.0, 1.6], gamma: 1.0 / 2.2, contrast_exp: contrast_exp(1.2),
+        ccm: with_saturation([1.3184, -0.1750, -0.1092, -0.1442, 1.2800, -0.1456, -0.1081, -0.3850, 1.5496], 1.1),
+        look: t.look, detail: t.detail.for_gain(1.0, at_gain), shading: t.shading,
+    }
+    Finish { isp, first_red: (1, 0), gain }
+}
+
+test "an HDR burst comes out as the original's" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let all = std.sys.Fs.read("tests/merge/hdr.bin")?
+        let size: u64 = 80 * 64 * 4
+        let frames: Vec<Picture> = []
+        for i in 0u64..4 { frames.push(Picture { size: omacam.backend.size(80, 64), stride: 320, layout: .Xrgb8888, data: part(all, i * size, size) }) }
+        let m = merge_burst(move frames, Params.hdr(1.5))?
+        assert m.reference == 2 && std.f32.to_bits(m.stats.noise_sigma) == 1094782105
+        assert std.f32.to_bits(m.stats.frame_weights[0]) == 1063484564 && std.f32.to_bits(m.stats.frame_weights[2]) == 1062553549
+        assert like_the_original(m.picture, all[4 * size..])
+    }
+}
+
+test "a raw night burst comes out as the original's" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let all = std.sys.Fs.read("tests/merge/raw.bin")?
+        let size: u64 = 160 * 96
+        let frames: Vec<omacam.backend.RawFrame> = []
+        for i in 0u64..4 { frames.push(omacam.backend.RawFrame { size: omacam.backend.size(128, 96), stride: 160, first_red: (1, 0), data: part(all, i * size, size) }) }
+        let m = merge_raw_burst(move frames, golden_finish(2.5, 4.0)?, Params.night())?
+        assert m.reference == 2 && std.f32.to_bits(m.stats.noise_sigma) == 1113273991
+        assert like_the_original(m.picture, all[4 * size..])
+    }
+}
+
+test "a quad-Bayer window comes out as the original's" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let all = std.sys.Fs.read("tests/merge/quad.bin")?
+        let raw = omacam.backend.RawFrame { size: omacam.backend.size(96, 64), stride: 120, first_red: (1, 0), data: part(all, 0, 120 * 64) }
+        let p = develop_quad_bayer(raw, omacam.backend.Rect { x: 21, y: 13, width: 50, height: 40 }, golden_finish(1.7, 2.0)?)?
+        assert like_the_original(p, all[120 * 64..])
+    }
+}

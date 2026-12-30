@@ -271,8 +271,8 @@ priv fn add_block(m: Merging, cells: [Piece], py: Piece, left: u64, mut s: Sums)
     }
 }
 
-/// The averages over row `j` of a block, one plane after another: blue, red and green, or a quad's
-/// samples in their order. `scale` multiplies them.
+/// The averages over row `j` of a block, one plane after another: blue, red (the other way round in
+/// frames that start with red) and green, or a quad's samples in their order. `scale` multiplies them.
 @inline(never)
 @overflow(wrap)
 priv fn average_row(m: Merging, cells: [Piece], py: Piece, j: u64, left: u64, scale: f32, s: Sums, mut out: [f32]) {
@@ -350,7 +350,9 @@ priv fn merge_band(m: Merging, i: u64, mut kept: [u32], mut mosaic: [f32]) {
                     weave(planes[2 * BLOCK_ROW..], n, mut mosaic[low..low + (n + 7) / 8 * 16])
                 } else {
                     let to = y * kept_row(w) + left / 16 * 24
-                    keep_pixels(planes[BLOCK_ROW..2 * BLOCK_ROW], planes[2 * BLOCK_ROW..3 * BLOCK_ROW], planes[0..BLOCK_ROW], n, mut kept[to..to + (n + 15) / 16 * 24])
+                    let (low, high) = (planes[0..BLOCK_ROW], planes[BLOCK_ROW..2 * BLOCK_ROW])
+                    let (red, blue) = if m.b.swap { (low, high) } else { (high, low) }
+                    keep_pixels(red, planes[2 * BLOCK_ROW..3 * BLOCK_ROW], blue, n, mut kept[to..to + (n + 15) / 16 * 24])
                 }
             }
             c0 = c1

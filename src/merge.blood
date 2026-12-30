@@ -13,7 +13,7 @@
 ///
 /// Everything streams: the frames stay as the camera packed them, one frame's pyramid exists at a
 /// time, and the merge goes from bands of tiles to bands of pixels. The most memory in use is the
-/// burst itself and about a frame and a half on top.
+/// burst itself and about two pictures of 32-bit pixels on top.
 namespace omacam.merge
 
 /// The fewest frames a burst needs.

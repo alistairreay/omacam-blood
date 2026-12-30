@@ -938,6 +938,8 @@ priv fn Window.hide(mut w: Window, mut l: Layer) {
     l.shown = false
     w.call(l.surface, 1, [0, 0, 0])
     w.call(l.surface, 6, [])
+    // Some compositors (sway 1.9) don't repaint all of what was below.
+    w.call(w.ids.surface, 9, [0, 0, 1, 1])
     w.stale = true
 }
 

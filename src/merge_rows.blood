@@ -116,22 +116,28 @@ priv const LUMA_B: f32 = 0.114
 @overflow(wrap)
 priv fn luma_cells(b: Burst, f: u64, x: i64, y: i64, n: u64, mut out: [f32], mut room: [u8], mut room2: [u8]) {
     let up = line(b, f, x, y, n, false, mut room)
-    let i = n / 8 * 8
     if b.raw {
-        let down = line(b, f, x, y, n, true, mut room2)
-        luma_quads(up[0..i * 4], down[0..i * 4], mut out[0..i])
-        while i < n {
-            let s = std.bytes.load_u32_le(up, i * 4) + std.bytes.load_u32_le(down, i * 4)
-            out[i] = ((s & 0xffff) + (s >> 16)).to_f32() * QUAD_LUMA
-            i += 1
-        }
+        luma_of_quads(up, line(b, f, x, y, n, true, mut room2), n, mut out)
         return
     }
+    let i = n / 8 * 8
     luma_pixels(up[0..i * 4], b.swap, mut out[0..i])
     let (r, bl) = if b.swap { (0u32, 16u32) } else { (16u32, 0u32) }
     while i < n {
         let p = std.bytes.load_u32_le(up, i * 4)
         out[i] = LUMA_R * ((p >> r) & 255).to_f32() + LUMA_G * ((p >> 8) & 255).to_f32() + LUMA_B * ((p >> bl) & 255).to_f32()
+        i += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn luma_of_quads(up: [u8], down: [u8], n: u64, mut out: [f32]) {
+    let i = n / 8 * 8
+    luma_quads(up[0..i * 4], down[0..i * 4], mut out[0..i])
+    while i < n {
+        let s = std.bytes.load_u32_le(up, i * 4) + std.bytes.load_u32_le(down, i * 4)
+        out[i] = ((s & 0xffff) + (s >> 16)).to_f32() * QUAD_LUMA
         i += 1
     }
 }
@@ -174,8 +180,17 @@ priv fn luma_pixels(px: [u8], swap: bool, mut out: [f32]) {
 /// A quad's sum to its mean on a 0..255 scale.
 priv const QUAD_LUMA: f32 = 255.0 / (4.0 * SCALE)
 
-/// Three rows of brightness kept as they are read, for the blur.
-priv struct Rolling { priv rows: Vec<f32>, priv has: [u64; 3], priv room: Vec<u8>, priv room2: Vec<u8> }
+/// Three rows of brightness kept as they are read, for the blur, and the last rows of a raw frame
+/// unpacked, `keep` of them (none if it is 0).
+priv struct Rolling {
+    priv rows: Vec<f32>,
+    priv has: [u64; 3],
+    priv room: Vec<u8>,
+    priv room2: Vec<u8>,
+    priv keep: u64 = 0,
+    priv quads: Vec<u8> = [],
+    priv kept: Vec<u64> = [],
+}
 
 priv const NO_ROW: u64 = 0xffff_ffff_ffff
 
@@ -183,15 +198,38 @@ priv fn rolling(w: u64) -> Rolling {
     Rolling { rows: Vec.filled(3 * (w + 8), 0.0), has: [NO_ROW; 3], room: Vec.filled(line_room(w), 0), room2: Vec.filled(line_room(w), 0) }
 }
 
+/// Starts another frame, of whose rows it keeps the last `keep` unpacked if they are raw.
+priv fn restart(mut r: Rolling, b: Burst, keep: u64) {
+    r.has = [NO_ROW; 3]
+    if !b.raw { return }
+    r.keep = keep
+    if r.quads.len() < keep * 2 * line_room(b.w) { r.quads = Vec.filled(keep * 2 * line_room(b.w), 0) }
+    r.kept = Vec.filled(keep, NO_ROW)
+}
+
+/// Where the lines of row `y` are kept: the upper one there, the lower one `line_room` further.
+@inline(always)
+priv fn kept_at(r: Rolling, b: Burst, y: u64) -> u64 { y % r.keep * 2 * line_room(b.w) }
+
+@inline(always)
+priv fn has_kept(r: Rolling, y: u64) -> bool { r.keep > 0 && r.kept[y % r.keep] == y }
+
 /// Reads row `y` unless it is there; its place among the rows.
 priv fn want_row(mut r: Rolling, b: Burst, f: u64, y: u64) -> u64 {
     let at = y % 3
-    if r.has[at] != y {
-        let size = b.w + 8
+    let size = b.w + 8
+    if r.has[at] == y { return at * size }
+    r.has[at] = y
+    if r.keep > 0 {
+        let (to, room) = (kept_at(r, b, y), line_room(b.w))
+        r.kept[y % r.keep] = y
+        unpack_groups(b.frames[f], 2 * y * b.stride, (b.w + 1) / 2, mut r.quads.slice_mut(to, to + room))
+        unpack_groups(b.frames[f], (2 * y + 1) * b.stride, (b.w + 1) / 2, mut r.quads.slice_mut(to + room, to + 2 * room))
+        luma_of_quads(r.quads[to..to + b.w * 4], r.quads[to + room..to + room + b.w * 4], b.w, mut r.rows.slice_mut(at * size, (at + 1) * size))
+    } else {
         luma_cells(b, f, 0, y.to_i64(), b.w, mut r.rows.slice_mut(at * size, (at + 1) * size), mut r.room.view_of_mut(), mut r.room2.view_of_mut())
-        r.has[at] = y
     }
-    at * (b.w + 8)
+    at * size
 }
 
 /// Row `y` of the frame's brightness blurred over 3x3 cells, edges repeated, into `out` from `at`.

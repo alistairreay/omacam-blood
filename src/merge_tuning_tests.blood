@@ -1,0 +1,76 @@
+namespace omacam.merge
+
+priv fn near(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) < by }
+
+test "contrast and saturation match libcamera" {
+    // Contrast 1.2 gives the debayer's 1.37638.
+    assert near(contrast_exp(1.2), 1.37638, 1.0e-4) && near(contrast_exp(1.0), 1.0, 1.0e-5)
+    // The S5KGN1's matrix with saturation 1.1 is what the debayer got.
+    let got = with_saturation([1.3184, -0.1750, -0.1092, -0.1442, 1.2800, -0.1456, -0.1081, -0.3850, 1.5496], 1.1)
+    let want: [f32; 9] = [1.42052, -0.258014, -0.125974, -0.188343, 1.34248, -0.166014, -0.148635, -0.489013, 1.69871]
+    for i in 0u64..9 { assert near(got[i], want[i], 1.0e-4) }
+}
+
+test "the tuning file gives the look and detail" {
+    let yaml = "algorithms:\n  - Ccm:\n      ccms:\n        - ct: 5000\n          ccm: [ 1, 0, 0,\n                 0, 1, 0 ]\n  - Look:\n      #  0 30\n      hueShift: [ -5, -2,  0,  0,  0, -5, -15, -15, -6,  0,  0, -5 ]\n      vibrance: [ 0.6, 0.4, 0.0, 0.0, 0.0, 0.3, 1.0, 1.0, 0.8, 0.4, 0.4, 0.6 ]\n      vibranceLimit: 1.0\n      toneLift: 0.45\n  - Detail:\n      sharpen: 0.6\n      denoise: 0.015\n      chromaDenoise: 0.03\n  - Agc:\n"
+    let t = Tuning.parse(yaml)
+    assert near(t.look.hue_shift[6], -15.0 * std.f32.PI / 180.0, 1.0e-6)
+    assert t.look.vibrance[8] == 0.8 && t.look.tone_lift == 0.45
+    assert t.detail == Detail { denoise: 0.015, chroma_denoise: 0.03, sharpen: 0.6 }
+    // At gain 8.5, what the debayer got.
+    let d = t.detail.for_gain(1.0, 8.5)
+    assert near(d.denoise, 0.043732, 1.0e-5) && near(d.sharpen, 0.29569, 1.0e-4)
+    assert Tuning.parse("") == Tuning {}
+}
+
+test "a list may go on over lines" {
+    // The original loses the last number of such a list when something follows its bracket.
+    let t = Tuning.parse("  - LensShading:\n      colourB: [ 1, 2, 3, 4,\n                 5, 6, 7, 8 ]  # to the corners\n      k1: [ 1, 2,\n 3 ]")
+    let s = t.shading ?? Shading {}
+    assert s.color_b == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0] && s.k1 == [1.0, 2.0, 3.0]
+}
+
+/// The gains of the pixel (x, y) of a frame of 400 x 300 seen through a window at `origin`.
+priv fn gains(s: Shading, x: u64, y: u64, origin: (u64, u64)) -> [f32; 3] {
+    let none: Vec<f32> = []
+    let f = finishing(.Merged(none), 400, 300, Finish { isp: Isp {}, first_red: (0, 0) }, origin, (400, 300))
+    let (r, g, b) = shading8(s, f, x / 8 * 8, y)
+    [r.to_array()[x % 8], g.to_array()[x % 8], b.to_array()[x % 8]]
+}
+
+test "lens shading comes from the tuning file and grows to the corners" {
+    let yaml = "algorithms:\n  - LensShading:\n      k1: [ 1.9508, 1.9626, 1.9289 ]\n      k2: [ -0.3846, -0.3776, -0.3400 ]\n  - Awb:\n"
+    let s = Tuning.parse(yaml).shading ?? Shading {}
+    assert s.k1[1] == 1.9626 && s.k2[2] == -0.34
+    // The centre is left alone; a corner (r = 1) gets 1 + k1 + k2.
+    for g in gains(s, 199, 149, (0, 0)) { assert near(g, 1.0, 1.0e-3) }
+    assert near(gains(s, 0, 0, (0, 0))[0], 1.0 + s.k1[0] + s.k2[0], 0.02)
+    // A window keeps its place in the frame.
+    assert gains(s, 0, 0, (200, 150)) == gains(s, 200, 150, (0, 0))
+}
+
+test "colour shading moves red and blue only" {
+    let yaml = "  - LensShading:\n      k1: [ 0, 0, 0 ]\n      colourR: [ 0, 0, 0.4, 0, 0, 0, 0, 0 ]\n      colourB: [ 0, 0, 0, -0.4, 0, 0, 0, 0 ]\n"
+    let s = Tuning.parse(yaml).shading ?? Shading {}
+    // At the middle of the left edge x = -0.5: red 1 + 0.4 / 4.
+    let g = gains(s, 0, 150, (0, 0))
+    assert near(g[0], 1.1, 0.01) && near(g[1], 1.0, 1.0e-6)
+    // At the top y = -0.5: blue 1 - 0.4 / 4.
+    assert near(gains(s, 200, 0, (0, 0))[2], 0.9, 0.01)
+}
+
+test "tuning names try the camera first" {
+    assert tuning_names("imx858", "/base/soc/usi@108800c0/i2c@10880000/camera@33") == ["imx858-i2c@10880000-camera@33.yaml", "imx858.yaml"]
+    assert tuning_names("imx858", "usb-cam") == ["imx858.yaml"]
+}
+
+test "the metadata fills the finish" {
+    let raw = omacam.backend.IspMeta { black_level: .Some(4096.0), contrast: .Some(1.2), gamma: .Some(2.4), sharpness: .Some(0.5) }
+    let meta = omacam.backend.FrameMeta { analog_gain: .Some(4.0), digital_gain: .Some(0.5), color_gains: .Some((1.9, 1.6)) }
+    let p = Isp.of(raw, meta, Tuning { detail: Detail { denoise: 0.01, sharpen: 1.0 } })
+    assert near(p.black, 16.0 / 255.0, 1.0e-6) && p.awb == [1.9, 1.0, 1.6] && near(p.gamma, 1.0 / 2.4, 1.0e-6)
+    // A digital gain under one doesn't count.
+    assert near(p.detail.denoise, 0.02, 1.0e-6) && near(p.detail.sharpen, 0.3, 1.0e-6)
+    // Without a matrix no saturation either.
+    assert p.ccm == Isp {}.ccm
+}

@@ -107,6 +107,9 @@ priv fn Post.tell(p: Post, move done: Done) needs { omacam.sys.Sys } {
 }
 
 priv fn work(move p: Post) needs { omacam.sys.Sys, omacam.dl.Dl, omacam.jpeg.Tj, std.tasks.Tasks } {
+    // Below the viewfinder's threads. The threads that help with a merge start from this one, and
+    // so take this over.
+    let _ = omacam.sys.Sys.setpriority(0, 0, 10) catch { std.os.Errno { .. } => 0i32 }
     let lib: Vec<u64> = []
     let going = true
     while going {

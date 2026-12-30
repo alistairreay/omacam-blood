@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: CC0-1.0
+%YAML 1.1
+---
+version: 1
+algorithms:
+  - BlackLevel:
+  - Awb:
+  - Ccm:
+      ccms:
+        - ct: 5000
+          ccm: [ 1, 0, 0,
+                 0, 1, 0,
+                 0, 0, 1 ]
+  - LensShading:
+      k1: [ 0.9508, 0.9626, 0.9289 ]
+      k2: [ -0.1846, -0.1776, -0.1400 ]
+      colourR: [ 0.01, -0.02, 0.04, 0.01, 0, 0.02, 0, -0.03 ]
+  - Look:
+      #            0    30   60   90   120  150  180  210  240  270  300  330
+      hueShift: [ -5, -2,  0,  0,  0, -5, -15, -15, -6,  0,  0, -5 ]
+      vibrance: [ 0.6, 0.4, 0.0, 0.0, 0.0, 0.3, 1.0, 1.0, 0.8, 0.4, 0.4, 0.6 ]
+      vibranceLimit: 1.0
+      toneLift: 0.45
+  - Detail:
+      sharpen: 0.6
+      denoise: 0.015
+      chromaDenoise: 0.03
+  - Agc:
+...

@@ -1,0 +1,91 @@
+/// Synthetic bursts for the tests: a textured scene, hand shake as a whole frame shift, sensor
+/// noise, and a square that moves from frame to frame.
+namespace omacam.merge
+
+/// A small deterministic generator (xorshift64*).
+priv struct Rng { priv state: u64 }
+
+@overflow(wrap)
+priv fn draw(mut r: Rng) -> f32 {
+    r.state = r.state ^ (r.state >> 12)
+    r.state = r.state ^ (r.state << 25)
+    r.state = r.state ^ (r.state >> 27)
+    ((r.state * 0x2545_f491_4f6c_dd1d) >> 40).to_f32() / 16777216.0
+}
+
+/// Standard normal (Box-Muller).
+priv fn normal(mut r: Rng) -> f32 {
+    let u1 = std.f32.max(draw(mut r), 1.0e-7)
+    let u2 = draw(mut r)
+    std.f32.sqrt(-2.0 * std.f32.ln(u1)) * std.f32.cos(2.0 * std.f32.PI * u2)
+}
+
+/// The scene's colour at a point: gradients, edges and fine texture. Red, green, blue.
+priv fn scene(x: f32, y: f32) -> [f32; 3] {
+    let base = 60.0 + 0.25 * x + 0.15 * y
+    let check: f32 = if (std.f32.floor(x / 40.0) + std.f32.floor(y / 40.0)).to_i64() % 2 == 0 { 40.0 } else { 0.0 }
+    let tex = 12.0 * (std.f32.sin(x * 0.35) * std.f32.cos(y * 0.27))
+    [base + check + tex, 0.8 * base + check + 0.5 * tex, 0.6 * base + 0.5 * check + 20.0]
+}
+
+/// A burst: each frame's shift (hand shake), and the top left corner of the moving square in it.
+priv struct Shaken {
+    priv w: u64,
+    priv h: u64,
+    priv shifts: Vec<(i32, i32)>,
+    priv square: Option<Vec<(u64, u64)>> = .None,
+    priv square_size: u64 = 24,
+}
+
+/// The clean frame `i`: the scene seen through shift `i`, with the square. Red, green and blue in
+/// turn.
+priv fn clean(b: Shaken, i: u64) -> Vec<f32> {
+    let (dx, dy) = b.shifts[i]
+    let out: Vec<f32> = Vec.with_capacity(b.w * b.h * 3)
+    for y in 0..b.h {
+        for x in 0..b.w {
+            let c = scene((x.to_i32() + dx).to_f32(), (y.to_i32() + dy).to_f32())
+            if b.square is .Some(at) {
+                let (sx, sy) = at[i]
+                if x >= sx && x < sx + b.square_size && y >= sy && y < sy + b.square_size { c = [230.0, 40.0, 40.0] }
+            }
+            for v in c { out.push(v) }
+        }
+    }
+    out
+}
+
+/// Frame `i` with noise of `sigma` (8-bit units).
+priv fn noisy(b: Shaken, i: u64, sigma: f32, mut rng: Rng) -> Picture {
+    let data: Vec<u8> = Vec.with_capacity(b.w * b.h * 4)
+    let c = clean(b, i)
+    for p in 0..b.w * b.h {
+        let v = [0u8; 3]
+        for k in 0u64..3 { v[k] = std.f32.clamp(std.f32.round(c[3 * p + k] + sigma * normal(mut rng)), 0.0, 255.0).to_u8() }
+        data.push(v[2])
+        data.push(v[1])
+        data.push(v[0])
+        data.push(255)
+    }
+    Picture { size: omacam.backend.size(b.w.to_u32(), b.h.to_u32()), stride: b.w.to_u32() * 4, layout: .Xrgb8888, data }
+}
+
+/// Raw samples of 10 bits, packed as CSI-2 does.
+priv fn pack(samples: [u16], w: u64, h: u64, stride: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(stride * h, 0)
+    for y in 0..h {
+        for g in 0..w / 4 {
+            let low = 0u32
+            for i in 0u64..4 {
+                let v = samples[y * w + g * 4 + i].to_u32()
+                bytes[y * stride + g * 5 + i] = (v >> 2).to_u8()
+                low = low | ((v & 3) << (2 * i).to_u32())
+            }
+            bytes[y * stride + g * 5 + 4] = low.to_u8()
+        }
+    }
+    bytes
+}
+
+/// A colour of a picture of 32-bit pixels, blue first: 0 is red.
+priv fn colour_at(p: Picture, x: u64, y: u64, c: u64) -> u8 { p.data[y * p.stride.to_u64() + x * 4 + 2 - c] }

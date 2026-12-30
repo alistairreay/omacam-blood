@@ -1,0 +1,49 @@
+namespace omacam.merge
+
+test "tiles cover the picture and end at its edges" {
+    let g = grid(100, 70)
+    let covered: Vec<bool> = Vec.filled(100 * 70, false)
+    for i in 0..g.nx * g.ny {
+        let (x0, y0) = (tile_at(i % g.nx, 100), tile_at(i / g.nx, 70))
+        assert x0 + TILE <= 100 && y0 + TILE <= 70
+        for y in y0..y0 + TILE { for x in x0..x0 + TILE { covered[y * 100 + x] = true } }
+    }
+    for c in covered { assert c }
+}
+
+test "half overlapping windows sum to one" {
+    let w = window()
+    for i in 0u64..16 { assert std.f32.abs(w[i + 16] + w[i] - 1.0) < 1.0e-5 }
+}
+
+test "still tiles weigh fully and moved ones drop out" {
+    let noise: f32 = 25.0
+    assert robust_weight(2.0 * noise, noise) == 1.0
+    assert robust_weight(1.4 * 2.0 * noise, noise) == 1.0
+    assert robust_weight(10.0 * 2.0 * noise, noise) < 1.0e-3
+}
+
+test "the noise estimate ignores a minority of moved tiles" {
+    // 80 still tiles with squared difference 50 (sigma^2 = 25) and 20 moved ones far off, all
+    // mid-gray.
+    let diffs: Vec<f32> = Vec.filled(100, 50.0)
+    for i in 0u64..20 { diffs[(i * 37) % 100] = 5000.0 }
+    let means: Vec<f32> = Vec.filled(100, 128.0)
+    assert noise_profile(diffs, means, MIN_NOISE_VAR)[bin_of(128.0)] == 25.0
+}
+
+test "the median is the one a sort puts in the middle" {
+    let rng = Rng { state: 77 }
+    for n in 1u64..60 {
+        let v: Vec<f32> = []
+        for _ in 0..n { v.push(std.f32.floor(draw(mut rng) * 12.0)) }
+        let m = median(mut v.view_of_mut()) ?? -1.0
+        // As many as belong there are lower, or as low.
+        let (below, equal) = (0u64, 0u64)
+        for x in v {
+            if x < m { below += 1 }
+            if x == m { equal += 1 }
+        }
+        assert below <= n / 2 && below + equal > n / 2
+    }
+}

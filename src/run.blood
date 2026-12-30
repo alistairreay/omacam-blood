@@ -110,6 +110,11 @@ pub fn run(move o: Options, log: omacam.log.Log) -> i32 needs {
 } {
     // One malloc arena instead of one per thread: separate arenas only keep freed memory apart.
     let _ = omacam.sys.Sys.mallopt(-8, 1)
+    // Memory for whole pictures goes back as soon as it is free. (Blood's own limit for that is
+    // 32 MB, which it sets with the first larger piece.)
+    let first: Vec<u8> = Vec.filled(262144, 0)
+    let _ = omacam.sys.Sys.mallopt(-3, 1048576)
+    first.clear()
     // Whoever pastes from here may be gone before it has read everything.
     let _ = omacam.sys.Sys.signal(13, 1)
     let began = omacam.sys.now_ns()

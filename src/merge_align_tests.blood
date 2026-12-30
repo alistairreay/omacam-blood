@@ -1,0 +1,41 @@
+namespace omacam.merge
+
+test "noisy whole frame shifts are found to the pixel" {
+    provide { std.tasks.PoolTasks } {
+        let shifts: Vec<(i32, i32)> = [(0, 0), (7, -3), (-11, 5), (18, 9), (-19, 12), (3, 20)]
+        let b = Shaken { w: 256, h: 192, shifts: shifts.clone() }
+        let rng = Rng { state: 5 }
+        let frames: Vec<Vec<u8>> = []
+        for i in 0..shifts.len() {
+            let p = noisy(b, i, 8.0, mut rng)
+            frames.push(move p.data)
+        }
+        let burst = Burst { raw: false, w: 256, h: 192, stride: 1024, swap: false, frames }
+        let g = grid(256, 192)
+        let first = pyramid(burst, 0)
+        let fields: Vec<Option<Field>> = []
+        for f in 0..shifts.len() { fields.push(if f == 0 { .None } else { align_coarse(burst, f, first) }) }
+        let from: u64 = 0
+        let bands: Vec<Band> = []
+        while from < g.ny {
+            bands.push(align_band(burst, g, 0, fields, from, std.num.min(from + BAND_TILES, g.ny)))
+            from += BAND_TILES
+        }
+        for f in 1..shifts.len() {
+            let want = Move { x: 0 - shifts[f].0, y: 0 - shifts[f].1 }
+            // Tiles whose matching content lies inside the frame. A tile with little texture may
+            // land a pixel off, which costs the merge nothing; more than a pixel would blur it.
+            let (right, total) = (0u64, 0u64)
+            for i in 0..g.nx * g.ny {
+                let (sx, sy) = (tile_at(i % g.nx, 256).to_i32() + want.x, tile_at(i / g.nx, 192).to_i32() + want.y)
+                if sx < 0 || sy < 0 || sx + 32 > 256 || sy + 32 > 192 { continue }
+                let band = bands[i / g.nx / BAND_TILES]
+                let at = band.fits[f * band.means.len() + i % (g.nx * BAND_TILES)].at
+                total += 1
+                if at == want { right += 1 }
+                assert std.i32.abs(at.x - want.x) <= 1 && std.i32.abs(at.y - want.y) <= 1
+            }
+            assert total > 0 && right * 100 >= total * 85
+        }
+    }
+}

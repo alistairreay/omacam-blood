@@ -395,6 +395,60 @@ priv struct Match {
     priv cost: f32 = std.f32.INFINITY,
     /// The plain sum for `best`, once it was needed.
     priv plain: f32 = -1.0,
+    /// Of offsets that cost the same the lowest rank wins: the first guess, then the shortest move
+    /// (flat tiles match anywhere).
+    priv rank: i32 = 0,
+    /// The tile's place among the quarters `Quarters` keeps, if it has one.
+    priv across: u64 = NO_ROW,
+}
+
+/// Costs of quarter tiles. Merge tiles overlap by half, so four of them share each quarter, and
+/// neighbours mostly try the same offsets.
+priv struct Quarters {
+    priv n: u64,
+    /// Two rows of quarters, sixteen offsets each: the offset, packed, and its cost.
+    priv tags: Vec<u32>,
+    priv costs: Vec<f32>,
+    /// Which row of quarters is in each.
+    priv has: [u64; 2] = [NO_ROW; 2],
+    /// The row of the tile being matched.
+    priv row: u64 = 0,
+}
+
+/// Ways to keep a quarter's offsets.
+priv const WAYS: u64 = 16
+
+priv fn quarters(n: u64) -> Quarters { Quarters { n, tags: Vec.filled(2 * n * WAYS, 0), costs: Vec.filled(2 * n * WAYS, 0.0) } }
+
+/// Gets ready for tiles whose upper quarters are row `row`.
+priv fn turn_to(mut q: Quarters, row: u64) {
+    q.row = row
+    for r in row..row + 2 {
+        if q.has[r % 2] == r { continue }
+        q.has[r % 2] = r
+        std.slice.fill(mut q.tags.slice_mut(r % 2 * q.n * WAYS, (r % 2 + 1) * q.n * WAYS), 0)
+    }
+}
+
+/// The quick sum for offset `o` out of quarters, or some sum above `limit`.
+@inline(never)
+@overflow(wrap)
+priv fn Match.quarter_cost(t: Match, mut kept: Quarters, a: Window, m: Moved, o: Move, limit: f32) -> f32 {
+    let tag = 0x8000_0000 | (((o.y + 0x4000).to_u32() << 15) | (o.x + 0x4000).to_u32())
+    let way = ((o.y & 3) * 4 + (o.x & 3)).to_u64()
+    let (ai, bi) = (a.index(t.x, t.y), m.win.index(t.x + o.x, t.y + o.y))
+    let sum: f32 = 0.0
+    for q in 0u64..4 {
+        let (r, c) = (q / 2, q % 2)
+        let at = ((kept.row + r) % 2 * kept.n + t.across + c) * WAYS + way
+        if kept.tags[at] != tag {
+            kept.tags[at] = tag
+            kept.costs[at] = cost_of_16(a.px, ai + r * STEP * a.stride + c * STEP, a.stride, m.win.px, bi + r * STEP * m.win.stride + c * STEP, m.win.stride, STEP, std.f32.INFINITY)
+        }
+        sum += kept.costs[at]
+        if sum > limit { return sum }
+    }
+    sum
 }
 
 /// The plain sum for offset `o`.
@@ -427,46 +481,56 @@ priv fn Match.far_cost(t: Match, a: Window, m: Moved, mut patch: Patch, o: Move,
     sum
 }
 
-/// Takes offset `o` if it costs less than the best, or, when `shorter_wins`, as much while moving
-/// less (flat tiles match anywhere).
+/// Takes offset `o` if it costs less than the best, or as much with a lower rank.
 @inline(always)
-priv fn Match.offer(mut t: Match, a: Window, m: Moved, mut patch: Patch, o: Move, shorter_wins: bool) {
+priv fn Match.offer(mut t: Match, a: Window, m: Moved, mut patch: Patch, mut kept: Quarters, o: Move, rank: i32) {
     let (x, y) = (t.x + o.x, t.y + o.y)
     let limit = t.cost * (1.0 + SURE)
-    let quick = if m.win.covers(x, y, t.w, t.h) {
-        quick_cost(a.px, a.index(t.x, t.y), a.stride, m.win.px, m.win.index(x, y), m.win.stride, t.w, t.h, limit)
-    } else {
+    let quick = if !m.win.covers(x, y, t.w, t.h) {
         t.far_cost(a, m, mut patch, o, limit)
+    } else if t.across != NO_ROW {
+        t.quarter_cost(mut kept, a, m, o, limit)
+    } else {
+        quick_cost(a.px, a.index(t.x, t.y), a.stride, m.win.px, m.win.index(x, y), m.win.stride, t.w, t.h, limit)
     }
     if quick > limit { return }
     if quick < t.cost * (1.0 - SURE) {
         t.best = o
         t.cost = quick
         t.plain = -1.0
+        t.rank = rank
         return
     }
     // Equal tiles have no differences to add up in any order.
     let equal = quick == 0.0 && t.cost == 0.0
     if t.plain < 0.0 { t.plain = if equal { 0.0 } else { t.plain_at(a, m, mut patch, t.best) } }
     let plain = if equal { 0.0 } else { t.plain_at(a, m, mut patch, o) }
-    if plain < t.plain || (shorter_wins && plain == t.plain && o.length() < t.best.length()) {
+    if plain < t.plain || (plain == t.plain && rank < t.rank) {
         t.best = o
         t.cost = quick
         t.plain = plain
+        t.rank = rank
     }
 }
 
 /// The offset of the lowest cost among the guesses and the square of `radius` around the best of
 /// them, for the `w` x `h` tile of `a` at (x, y).
 @inline(always)
-priv fn search(a: Window, m: Moved, mut patch: Patch, x: u64, y: u64, w: u64, h: u64, g: Guesses, radius: i32) -> Move {
-    let t = Match { x: x.to_i32(), y: y.to_i32(), w, h }
-    for i in 0..g.n { t.offer(a, m, mut patch, g.at[i], false) }
+priv fn search(a: Window, m: Moved, mut patch: Patch, mut kept: Quarters, across: u64, x: u64, y: u64, w: u64, h: u64, g: Guesses, radius: i32) -> Move {
+    let t = Match { x: x.to_i32(), y: y.to_i32(), w, h, across }
+    // Those far away last: by then most are soon given up.
+    for far in [false, true] {
+        for i in 0..g.n {
+            if m.win.covers(t.x + g.at[i].x, t.y + g.at[i].y, w, h) != far { t.offer(a, m, mut patch, mut kept, g.at[i], i.to_i32()) }
+        }
+    }
     let start = t.best
+    t.rank = start.length()
     for dy in 0 - radius..radius + 1 {
         for dx in 0 - radius..radius + 1 {
             if dx == 0 && dy == 0 { continue }
-            t.offer(a, m, mut patch, Move { x: start.x + dx, y: start.y + dy }, true)
+            let o = Move { x: start.x + dx, y: start.y + dy }
+            t.offer(a, m, mut patch, mut kept, o, o.length())
         }
     }
     t.best
@@ -481,10 +545,11 @@ priv fn align_level(b: Burst, f: u64, a: Plane, c: Plane, coarser: Option<Field>
         let win = a.window()
         let moved = Moved { win: c.window(), level: .Some(c), burst: b, f, w: c.w.to_i32(), h: c.h.to_i32() }
         let patch = empty_patch()
+        let none = quarters(0)
         for k in 0..part.len() {
             let (x, y) = (k % nx * LEVEL_TILE, (i * 8 + k / nx) * LEVEL_TILE)
             let guesses = if coarser is .Some(field) { guesses_at(field, (x + LEVEL_TILE / 2) / 2, (y + LEVEL_TILE / 2) / 2) } else { Guesses { n: 1 } }
-            part[k] = search(win, moved, mut patch, x, y, std.num.min(LEVEL_TILE, a.w - x), std.num.min(LEVEL_TILE, a.h - y), guesses, radius)
+            part[k] = search(win, moved, mut patch, mut none, NO_ROW, x, y, std.num.min(LEVEL_TILE, a.w - x), std.num.min(LEVEL_TILE, a.h - y), guesses, radius)
         }
     }
     Field { nx, ny, moves }

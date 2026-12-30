@@ -8,6 +8,5 @@ test "exp8 follows exp" {
         let want = std.f32.exp(x)
         worst = std.f32.max(worst, std.f32.abs(got / want - 1.0))
     }
-    dbg(worst)
     assert worst < 3.0e-7
 }

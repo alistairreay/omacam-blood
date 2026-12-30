@@ -156,7 +156,7 @@ fn App.do_setting(mut a: App, act: Act) {
         .Page(n) => { a.page = n; a.scroll = 0.0; a.end_editing() },
         .Dismiss => a.choosing = .None,
         .Choice(n) => a.choose(n.to_u64()),
-        .Entry => { a.editing = true; a.typed_at = a.now },
+        .Entry => { a.editing = true; a.typed_at = a.now; a.reveal(.Entry) },
         .Apply => a.apply_folder(),
         .Row(r) => match r {
             .Aspect | .Resolution | .Timer | .Grid | .VideoSize | .VideoRate => {
@@ -189,7 +189,7 @@ priv fn App.toggle_setting(mut a: App, r: Row) {
 
 /// Puts the text cursor under a finger, or stretches the selection to it.
 fn App.place_cursor(mut a: App, x: f64, stretch: bool) {
-    if !a.editing { a.editing = true; a.typed_at = a.now }
+    if !a.editing { a.editing = true; a.typed_at = a.now; a.reveal(.Entry) }
     let least = 1e9
     let found = false
     for e in a.edges.clone() {

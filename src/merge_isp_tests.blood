@@ -1,0 +1,85 @@
+namespace omacam.merge
+
+priv fn plain_isp() -> Isp { Isp { black: 64.0 / 1020.0, gamma: 1.0 / 2.2 } }
+
+/// Finishes samples given on the ISP's 0..1 scale; red, green and blue in 0..255 of each pixel.
+priv fn develop(p: Isp, first_red: (u8, u8), w: u64, h: u64, at: (u64, u64) -> f32) -> Vec<[f32; 3]> {
+    let mosaic: Vec<f32> = Vec.filled(mosaic_row(w / 2) * h, 0.0)
+    for y in 0..h { for x in 0..w { mosaic[y * mosaic_row(w / 2) + x] = at(x, y) * SCALE } }
+    let f = finishing(.Merged(mosaic), w, h, Finish { isp: p, first_red }, (0, 0), (w, h))
+    let out: Vec<[f32; 3]> = []
+    finish_band(f, 0, h, 0, w) { _, rgb, size =>
+        for x in 0..w { out.push([rgb[x] * 255.0, rgb[size + x] * 255.0, rgb[2 * size + x] * 255.0]) }
+    }
+    out
+}
+
+test "gray stays gray and black stays black" {
+    let p = plain_isp()
+    let px = develop(p, (1, 0), 16, 16, |_: u64, _: u64| -> f32 { 0.4 })[8 * 16 + 8]
+    assert std.f32.abs(px[0] - px[1]) < 0.5 && std.f32.abs(px[2] - px[1]) < 0.5
+    assert px[1] > 100.0 && px[1] < 200.0
+    for px in develop(p, (1, 0), 16, 16, |_: u64, _: u64| -> f32 { p.black }) { assert px[0] < 0.5 && px[1] < 0.5 && px[2] < 0.5 }
+}
+
+test "the Bayer phase picks the red sample" {
+    // Red samples bright, the rest at black: the picture is red, wherever the red sample sits.
+    let p = plain_isp()
+    for (rx, ry) in [(1u64, 0u64), (0, 0), (0, 1), (1, 1)] {
+        let px = develop(p, (rx.to_u8(), ry.to_u8()), 16, 16, |x: u64, y: u64| -> f32 { if (x + rx) % 2 == 0 && (y + ry) % 2 == 0 { 0.5 } else { p.black } })[8 * 16 + 8]
+        assert px[0] > 100.0 && px[1] < 30.0 && px[2] < 30.0
+    }
+}
+
+test "a hot pixel is corrected" {
+    let mosaic: Vec<f32> = Vec.filled(256, 0.2 * SCALE)
+    mosaic[8 * 16 + 8] = 0.9 * SCALE
+    let f = finishing(.Merged(mosaic), 16, 16, Finish { isp: plain_isp(), first_red: (1, 0) }, (0, 0), (16, 16))
+    let r = finish_rows(16)
+    let at = clean_row(f, mut r, 8)
+    for x in 0u64..16 { assert std.f32.abs(r.clean[at + x] - 0.2) < 1.0e-6 }
+}
+
+test "packed samples unpack into quads" {
+    // 8x2 pixels: sample (x, y) = 100 y + 10 x + 3 (low bits 3).
+    let samples: Vec<u16> = []
+    for y in 0u16..2 { for x in 0u16..8 { samples.push(100 * y + 10 * x + 3) } }
+    // Padding for the vectors, and none.
+    for stride in [32u64, 10] {
+        let bytes = pack(samples, 8, 2, stride)
+        for y in 0u64..2 {
+            let out: [u8; 16] = [0; 16]
+            unpack_groups(bytes, y * stride, 2, mut out)
+            for x in 0u64..8 { assert std.bytes.load_u16_le(out, 2 * x) == samples[8 * y + x] }
+        }
+    }
+}
+
+/// One quad (first red at (0, 0)) brightened eight times: above black, in 10 bits.
+priv fn lifted(q: [f32; 4]) -> [f32; 4] {
+    let p = plain_isp()
+    p.awb = [2.0, 1.0, 1.5]
+    p.black = 64.0 / SCALE
+    let mosaic: Vec<f32> = Vec.filled(32, 0.0)
+    for i in 0u64..4 { mosaic[i / 2 * 16 + i % 2] = q[i] }
+    let f = finishing(.Merged(mosaic), 2, 2, Finish { isp: p, first_red: (0, 0), gain: 8.0 }, (0, 0), (2, 2))
+    let r = finish_rows(2)
+    let out: [f32; 4] = [0.0; 4]
+    for i in 0u64..4 {
+        let at = sample_row(f, mut r, i / 2)
+        out[i] = r.samples[at + i % 2] * SCALE - 64.0
+    }
+    out
+}
+
+test "the knee keeps colour and the range" {
+    // A bright red-orange stays under the ISP's clipped range, with the samples' ratios.
+    let s = lifted([700.0, 300.0, 300.0, 150.0])
+    for v in s { assert v < 0.8 * (SCALE - 64.0) }
+    assert std.f32.abs(s[0] / s[1] - 636.0 / 236.0) < 1.0e-3
+    assert std.f32.abs(s[3] / s[1] - 86.0 / 236.0) < 1.0e-3
+    // A dark quad is brightened by the full gain.
+    assert std.f32.abs(lifted([74.0, 74.0, 74.0, 74.0])[0] - 80.0) < 1.0e-2
+    // One the sensor clipped goes to the top.
+    assert std.f32.abs((lifted([1023.0, 900.0, 900.0, 600.0])[0] + 64.0) / SCALE - 1.0) < 1.0e-6
+}

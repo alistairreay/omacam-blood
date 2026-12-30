@@ -1,0 +1,47 @@
+namespace omacam.merge
+
+/// A picture as the merge keeps it.
+priv fn keep(w: u64, h: u64, at: (u64, u64) -> [f32; 3]) -> Kept {
+    let bands: Vec<Vec<u32>> = []
+    let y: u64 = 0
+    while y < h {
+        let rows = std.num.min(16, h - y)
+        let out: Vec<u32> = Vec.filled(rows * kept_row(w), 0)
+        for r in 0..rows {
+            let row = (w + 15) / 16 * 16
+            let line: Vec<f32> = Vec.filled(3 * row, 0.0)
+            for x in 0..w {
+                let c = at(x, y + r)
+                for k in 0u64..3 { line[k * row + x] = c[k] * KEEP }
+            }
+            keep_pixels(line[0..row], line[row..2 * row], line[2 * row..3 * row], w, mut out.slice_mut(r * kept_row(w), (r + 1) * kept_row(w)))
+        }
+        bands.push(move out)
+        y += rows
+    }
+    Kept { w, h, band: 16, bands }
+}
+
+priv fn speckle(x: u64, y: u64) -> f32 { ((y * 37 + x) * 7919 % 255).to_f32() }
+priv fn speckled(x: u64, y: u64) -> [f32; 3] { [speckle(x, y); 3] }
+
+test "the pyramids collapse back to the picture" {
+    provide { std.tasks.PoolTasks } {
+        // Two copies as bright as the picture: their details times their weights are the picture's.
+        let plain = fuse(keep(37, 23, speckled), [])
+        let fused = fuse(keep(37, 23, speckled), [0.0, 0.0])
+        assert plain.len() == 37 * 23 * 4
+        for y in 0u64..23 { for x in 0u64..37 { assert plain[(y * 37 + x) * 4 + 1] == speckle(x, y).to_u8() } }
+        for i in 0..plain.len() { assert plain[i] == fused[i] }
+    }
+}
+
+test "fusion lifts shadows and spares highlights" {
+    provide { std.tasks.PoolTasks } {
+        // Left half dark (brightness 20), right half bright. The dark one's blue is stronger, to see
+        // its gain more exactly than 20 rounded levels would show.
+        let out = fuse(keep(64, 32, |x: u64, _: u64| -> [f32; 3] { if x < 32 { [0.0, 14.651, 100.0] } else { [220.0; 3] } }), [0.0, 1.0, 2.0])
+        assert out[(16 * 64 + 8) * 4].to_f32() / 100.0 > 1.5
+        assert out[(16 * 64 + 56) * 4].to_f32() / 220.0 < 1.1
+    }
+}

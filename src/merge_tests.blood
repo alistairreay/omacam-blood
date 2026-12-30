@@ -1,0 +1,250 @@
+/// The merge on synthetic bursts with known motion and noise.
+namespace omacam.merge
+
+priv const W: u64 = 256
+priv const H: u64 = 192
+priv const SIGMA: f32 = 8.0
+
+/// Hand shake of up to about 20 pixels, and a 24 pixel square crossing the frame.
+priv fn shaken(n: u64) -> Shaken {
+    let all: [(i32, i32); 8] = [(0, 0), (7, -3), (-11, 5), (18, 9), (-4, -16), (13, -8), (-19, 12), (3, 20)]
+    let shifts: Vec<(i32, i32)> = []
+    let square: Vec<(u64, u64)> = []
+    for i in 0..n {
+        shifts.push(all[i])
+        square.push((20 + 28 * i, 140))
+    }
+    Shaken { w: W, h: H, shifts, square: .Some(square) }
+}
+
+priv fn noisy_burst(b: Shaken, sigma: f32, seed: u64) -> Vec<Picture> {
+    let rng = Rng { state: seed }
+    let out: Vec<Picture> = []
+    for i in 0..b.shifts.len() { out.push(noisy(b, i, sigma, mut rng)) }
+    out
+}
+
+/// RMS error against the clean reference frame over a rectangle.
+priv fn rms(p: Picture, truth: [f32], x0: u64, x1: u64, y0: u64, y1: u64) -> f32 {
+    let (s, n) = (0.0f64, 0u64)
+    for y in y0..y1 {
+        for x in x0..x1 {
+            for c in 0u64..3 {
+                let d = colour_at(p, x, y, c).to_f64() - truth[(y * W + x) * 3 + c].to_f64()
+                s += d * d
+                n += 1
+            }
+        }
+    }
+    std.f64.sqrt(s / n.to_f64()).to_f32()
+}
+
+priv fn mean_of(p: Picture) -> f32 {
+    let (s, n) = (0u64, 0u64)
+    for i in 0..p.data.len() {
+        if i % 4 == 3 { continue }
+        s += p.data[i].to_u64()
+        n += 1
+    }
+    s.to_f32() / n.to_f32()
+}
+
+priv fn copy_of(p: Picture) -> Picture {
+    let data: Vec<u8> = []
+    data.append_copy(p.data)
+    Picture { size: p.size, stride: p.stride, layout: p.layout, data }
+}
+
+test "eight frames cut the noise on still parts" {
+    provide { std.tasks.PoolTasks } {
+        let b = shaken(8)
+        let frames = noisy_burst(b, SIGMA, 7)
+        let first: Vec<Picture> = []
+        for f in frames { first.push(copy_of(f)) }
+        let out = merge_burst(move frames, Params {})?
+        let truth = clean(b, out.reference)
+        // Away from the square's path and the picture's border (frames shifted past the edge repeat
+        // it, so some border tiles merge fewer frames).
+        let single = rms(first[out.reference], truth, 25, W - 24, 25, 120)
+        let merged = rms(out.picture, truth, 25, W - 24, 25, 120)
+        // Ideal: sigma / sqrt(8) = 2.83 (measured 2.83).
+        assert single > 7.0
+        assert merged < 3.3
+        assert out.stats.frame_weights.len() == 7
+        assert out.picture.data[3] == 255
+    }
+}
+
+test "a moving square leaves no ghost" {
+    provide { std.tasks.PoolTasks } {
+        let b = shaken(8)
+        let out = merge_burst(noisy_burst(b, SIGMA, 11), Params {})?
+        // The square's band, everywhere: where other frames had the square, the merge must show the
+        // reference's background, not a faint red copy. The original measured 4.4, against 8 for one
+        // frame and 19 when rejection compared brightness only and let the red square through.
+        assert rms(out.picture, clean(b, out.reference), 9, W - 8, 140, 164) < 6.0
+    }
+}
+
+test "HDR brings a dark burst back to its exposure" {
+    provide { std.tasks.PoolTasks } {
+        // The burst two stops under: every value a quarter in linear light, about 0.53 of it in
+        // display encoding.
+        let normal = noisy_burst(shaken(6), SIGMA * 0.5, 3)
+        let dark: Vec<Picture> = []
+        for f in normal {
+            let d = copy_of(f)
+            for i in 0..d.data.len() { d.data[i] = std.f32.round(d.data[i].to_f32() * 0.53).to_u8() }
+            dark.push(move d)
+        }
+        let exposed = merge_burst(move normal, Params {})?
+        let hdr = merge_burst(move dark, Params.hdr(2.0))?
+        // Back to about the exposure the camera chose, not merely brighter than the burst.
+        let ratio = mean_of(hdr.picture) / mean_of(exposed.picture)
+        assert ratio >= 0.85 && ratio <= 1.2
+        let clipped: u64 = 0
+        for i in 0..hdr.picture.data.len() { if i % 4 != 3 && hdr.picture.data[i] == 255 { clipped += 1 } }
+        assert clipped < hdr.picture.data.len() / 100
+    }
+}
+
+priv fn blank(w: u32, h: u32) -> Picture { Picture { size: omacam.backend.size(w, h), stride: w * 4, layout: .Xrgb8888, data: Vec.filled(w.to_u64() * h.to_u64() * 4, 0) } }
+
+priv fn refusal(move frames: Vec<Picture>) -> Option<Error> needs { std.tasks.Tasks } {
+    let _ = merge_burst(move frames, Params {}) catch { e => { return .Some(e) } }
+    .None
+}
+
+test "bad bursts are refused" {
+    provide { std.tasks.PoolTasks } {
+        assert refusal([blank(64, 64)]) == .Some(.TooFewFrames(1))
+        assert refusal([blank(64, 64), blank(64, 48)]) == .Some(.Mismatch { frame: 1, size: omacam.backend.size(64, 48), first: omacam.backend.size(64, 64) })
+        assert refusal([blank(16, 16), blank(16, 16)]) == .Some(.TooSmall(omacam.backend.size(16, 16)))
+        let short = blank(64, 64)
+        short.data.truncate(1000)
+        assert refusal([blank(64, 64), move short]) == .Some(.Short { size: omacam.backend.size(64, 64), stride: 256, need: 16384, got: 1000 })
+    }
+    assert Error.TooFewFrames(1).text() == "a burst needs at least 2 frames, got 1"
+}
+
+/// The same frame in another order of bytes, with some padding after each row.
+priv fn repack(p: Picture, layout: omacam.backend.Layout) -> Picture {
+    let (w, h, step) = (p.size.width.to_u64(), p.size.height.to_u64(), layout.bytes_per_pixel().to_u64())
+    let stride = w * step + 12
+    let data: Vec<u8> = Vec.filled(stride * h, 9)
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0u64..3 {
+                let to = if layout == .Xrgb8888 || layout == .Rgb888 { 2 - c } else { c }
+                data[y * stride + x * step + to] = colour_at(p, x, y, c)
+            }
+        }
+    }
+    Picture { size: p.size, stride: stride.to_u32(), layout, data }
+}
+
+test "every layout merges to the same picture" {
+    provide { std.tasks.PoolTasks } {
+        let frames = noisy_burst(shaken(3), 4.0, 21)
+        let want: Option<Vec<u8>> = .None
+        for layout in [omacam.backend.Layout.Xrgb8888, .Xbgr8888, .Rgb888, .Bgr888] {
+            let some: Vec<Picture> = []
+            for f in frames { some.push(repack(f, layout)) }
+            let got = merge_burst(move some, Params.night())?
+            assert got.picture.layout == .Xrgb8888 && got.picture.stride == 1024
+            if want is .Some(w) { assert got.picture.data == w } else { want = .Some(got.picture.data) }
+        }
+    }
+}
+
+test "the last rows are sharp in every height" {
+    provide { std.tasks.PoolTasks } {
+        // Heights whose last tile row is moved in: every frame counts there too.
+        for h in [97u64, 104, 111, 113] {
+            let still: Vec<(i32, i32)> = [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)]
+            let b = Shaken { w: W, h, shifts: still }
+            let out = merge_burst(noisy_burst(b, SIGMA, 5), Params {})?
+            // Ideal: 3.27. A lost frame or two would show.
+            assert rms(out.picture, clean(b, 0), 0, W, h - 16, h) < 3.7
+        }
+    }
+}
+
+test "a cropped picture keeps its left columns" {
+    let data: Vec<u8> = []
+    for i in 0u8..24 { data.push(i) }
+    let c = crop_width(Picture { size: omacam.backend.size(3, 2), stride: 12, layout: .Xrgb8888, data }, 2)
+    assert c.size == omacam.backend.size(2, 2) && c.stride == 8
+    assert c.data == [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19]
+}
+
+/// A raw burst of the scene's colours, with noise of `sigma` in 10-bit units.
+priv fn raw_burst(b: Shaken, sigma: f32, seed: u64) -> Vec<omacam.backend.RawFrame> {
+    let rng = Rng { state: seed }
+    let out: Vec<omacam.backend.RawFrame> = []
+    let stride = b.w / 4 * 5 + 8
+    for i in 0..b.shifts.len() {
+        let c = clean(b, i)
+        let samples: Vec<u16> = Vec.with_capacity(b.w * b.h)
+        for y in 0..b.h {
+            for x in 0..b.w {
+                let k: u64 = if y % 2 == 0 { if x % 2 == 0 { 1 } else { 0 } } else if x % 2 == 0 { 2 } else { 1 }
+                samples.push(std.f32.clamp(std.f32.round(64.0 + 2.0 * c[(y * b.w + x) * 3 + k] + sigma * normal(mut rng)), 0.0, 1023.0).to_u16())
+            }
+        }
+        out.push(omacam.backend.RawFrame { size: omacam.backend.size(b.w.to_u32(), b.h.to_u32()), stride: stride.to_u32(), first_red: (1, 0), data: pack(samples, b.w, b.h, stride) })
+    }
+    out
+}
+
+/// The RMS difference of two pictures away from their borders.
+priv fn apart(a: Picture, b: Picture) -> f32 {
+    let (s, n) = (0.0f32, 0u64)
+    for y in 24u64..160 {
+        for x in 24u64..232 {
+            for c in 0u64..3 {
+                let d = colour_at(a, x, y, c).to_f32() - colour_at(b, x, y, c).to_f32()
+                s += d * d
+                n += 1
+            }
+        }
+    }
+    std.f32.sqrt(s / n.to_f32())
+}
+
+test "raw bursts merge and are finished" {
+    provide { std.tasks.PoolTasks } {
+        // Even moves: a raw frame moves by whole quads.
+        let shifts: Vec<(i32, i32)> = [(0, 0), (8, -4), (-12, 6), (18, 10), (-4, -16), (14, -8), (-20, 12), (2, 20)]
+        let b = Shaken { w: W, h: H, shifts: shifts.clone() }
+        let finish = Finish { isp: Isp { black: 64.0 / 1020.0 }, first_red: (1, 0) }
+        let still = Shaken { w: W, h: H, shifts: [(0, 0), (0, 0)] }
+        let out = merge_raw_burst(raw_burst(b, 16.0, 9), finish, Params {})?
+        assert out.picture.size == omacam.backend.size(256, 192) && out.stats.frame_weights.len() == 7
+        // Half the noise of two frames, whatever finishing does to it. The reference is a shifted
+        // frame maybe, so the truth is seen through its shift.
+        let truth = merge_raw_burst(raw_burst(Shaken { w: W, h: H, shifts: [shifts[out.reference], shifts[out.reference]] }, 0.0, 1), finish, Params {})?
+        let two = merge_raw_burst(raw_burst(still, 16.0, 9), finish, Params {})?
+        let clear = merge_raw_burst(raw_burst(still, 0.0, 1), finish, Params {})?
+        assert apart(out.picture, truth.picture) < 0.6 * apart(two.picture, clear.picture)
+        for w in out.stats.frame_weights { assert w > 0.8 }
+        // The finish is told its gain, and night lifts the shadows.
+        let brighter = merge_raw_burst(raw_burst(b, 16.0, 9), Finish { isp: finish.isp, first_red: (1, 0), gain: 2.0 }, Params.night())?
+        assert mean_of(brighter.picture) > 1.1 * mean_of(out.picture)
+    }
+}
+
+test "raw bursts that don't fit together are refused" {
+    let b = Shaken { w: 64, h: 64, shifts: [(0, 0), (0, 0)] }
+    let frames = raw_burst(b, 1.0, 2)
+    check_raw_burst(frames)?
+    frames[1].first_red = (0, 0)
+    let refused = false
+    check_raw_burst(frames) catch { _ => { refused = true } }
+    assert refused
+    frames[1].first_red = (1, 0)
+    frames[1].data.truncate(100)
+    let e: Option<Error> = .None
+    check_raw_burst(frames) catch { x => { e = .Some(x) } }
+    assert e == .Some(.Short { size: omacam.backend.size(64, 64), stride: 88, need: 5624, got: 100 })
+}

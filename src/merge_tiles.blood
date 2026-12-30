@@ -137,46 +137,75 @@ priv fn every_other(line: [u8], at: u64) -> simd<u32, 8> {
     std.simd.u32x8.from_array([x[0], x[2], x[4], x[6], y[0], y[2], y[4], y[6]])
 }
 
+/// Every other cell of a line of `n`, close together. `out` has room for whole vectors.
+@inline(never)
+@overflow(wrap)
+priv fn thin_out(line: [u8], n: u64, mut out: [u8]) {
+    let (at, to) = (0u64, 0u64)
+    while at + 64 <= n * 4 {
+        std.simd.u32x8.store(every_other(line, at), mut out, to)
+        at += 64
+        to += 32
+    }
+    while at < n * 4 {
+        for k in 0u64..4 { out[to + k] = line[at + k] }
+        at += 8
+        to += 4
+    }
+}
+
 @inline(always)
 priv fn squares(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<i32, 8> {
     let d = std.simd.i16x16.wrapping_sub(halves(a), halves(b))
     std.simd.i16x16.madd(d, d)
 }
 
-/// Squared differences over every other cell of one line of a tile: 32 cells of four bytes.
+/// Squared differences over every other cell of one line of a tile: 16 cells of `a`, which are that
+/// already, and 32 of `b`.
 @inline(always)
 @overflow(wrap)
 priv fn line_diff(raw: bool, a: [u8], b: [u8]) -> simd<i32, 8> {
-    let (p0, q0) = (every_other(a, 0), every_other(b, 0))
-    let (p1, q1) = (every_other(a, 64), every_other(b, 64))
+    let (p0, q0) = (std.simd.u32x8.load(a, 0), every_other(b, 0))
+    let (p1, q1) = (std.simd.u32x8.load(a, 32), every_other(b, 64))
     if raw { return squares(p0, q0) + squares(p1, q1) }
     let (pair, low, by) = (u8s(PAIR), u8s(LOW), u8s(8))
     squares(p0 & pair, q0 & pair) + squares((p0 >> by) & low, (q0 >> by) & low) + squares(p1 & pair, q1 & pair) + squares((p1 >> by) & low, (q1 >> by) & low)
 }
 
-/// The sum of squared differences between the reference's tile at (x, y) and the frame's moved by
-/// `o`. `kept` are the reference's samples from cell row `top` on, where they had to be unpacked.
+/// Every other cell each way of a band of the reference: what the frames are compared with. Two
+/// lines to a row of raw quads.
+priv struct Thin { priv top: u64, priv bytes: u64, priv lines: u64, priv data: Vec<u8> }
+
+/// The sum of squared differences between the reference's tile at (x, y) and frame `f`'s moved by
+/// `o`.
 @inline(never)
 @overflow(wrap)
-priv fn tile_diff(b: Burst, reference: u64, f: u64, kept: [u8], top: u64, x: u64, y: u64, o: Move) -> u32 {
+priv fn tile_diff(b: Burst, reference: u64, f: u64, thin: Thin, roll: Rolling, x: u64, y: u64, o: Move) -> u32 {
     let sum = i8s(0)
     let (sx, sy) = (x.to_i64() + o.x.to_i64(), y.to_i64() + o.y.to_i64())
     let room: [u8; 256] = [0; 256]
-    if b.raw {
-        let bytes = b.w * 4
-        for j in 0..TILE {
-            // Two rows of samples to every other row of quads.
-            let i = ((y + j / 2 * 2 - top) * 2 + j % 2) * bytes + x * 4
-            let there = line(b, f, sx, sy + (j / 2 * 2).to_i64(), TILE, j % 2 == 1, mut room)
-            sum = sum + line_diff(true, kept[i..i + 128], there[0..128])
-        }
-        return sum.reduce_add().to_u32()
-    }
-    let here: [u8] = b.frames[reference]
+    let own: [u8; 64] = [0; 64]
+    let inner = sx >= 0 && sx.to_u64() + TILE <= b.w
     for j in 0..TILE / 2 {
-        let i = (y + 2 * j) * b.stride + x * 4
-        let there = line(b, f, sx, sy + (2 * j).to_i64(), TILE, false, mut room)
-        sum = sum + line_diff(false, here[i..i + 128], there[0..128])
+        let row = sy + (2 * j).to_i64()
+        for part in 0..thin.lines {
+            let there: [u8] = if thin.lines == 2 && inner && row >= 0 && row.to_u64() < b.h && has_kept(roll, row.to_u64()) {
+                let i = kept_at(roll, b, row.to_u64()) + part * line_room(b.w) + sx.to_u64() * 4
+                roll.quads[i..i + 128]
+            } else {
+                line(b, f, sx, row, TILE, part == 1, mut room)
+            }
+            let here: [u8] = if x % 2 == 0 && (y - thin.top) % 2 == 0 {
+                let i = ((y - thin.top) / 2 + j) * thin.lines + part
+                thin.data[i * thin.bytes + x * 2..i * thin.bytes + x * 2 + 64]
+            } else {
+                // Only a last tile, moved in by an odd number of cells.
+                let room2: [u8; 256] = [0; 256]
+                thin_out(line(b, reference, x.to_i64(), (y + 2 * j).to_i64(), TILE, part == 1, mut room2), TILE, mut own)
+                own[0..64]
+            }
+            sum = sum + line_diff(b.raw, here, there[0..128])
+        }
     }
     sum.reduce_add().to_u32()
 }
@@ -196,14 +225,14 @@ priv fn align_band(b: Burst, g: Grid, reference: u64, fields: Vec<Option<Field>>
     for y in top..bottom { blur_row(b, reference, y, mut roll, mut col.view_of_mut(), mut base.view_of_mut(), (y - top) * w) }
     let a = Window { px: base.view_of(), stride: w, left: 0, top: top.to_i32(), right: w.to_i32(), bottom: bottom.to_i32() }
 
-    // The reference's samples where the tiles are compared, and its brightness there.
-    let bytes = w * 4
-    let kept: Vec<u8> = if b.raw { Vec.filled((bottom - top) * 2 * bytes + 64, 0) } else { [] }
-    if b.raw {
-        for y in top..bottom {
-            let at = (y - top) * 2 * bytes
-            unpack_groups(b.frames[reference], 2 * y * b.stride, w / 2, mut kept.slice_mut(at, at + bytes))
-            unpack_groups(b.frames[reference], (2 * y + 1) * b.stride, w / 2, mut kept.slice_mut(at + bytes, at + 2 * bytes))
+    // The reference where the tiles are compared, and its brightness there.
+    let thin = Thin { top, bytes: line_room(w / 2 + 1), lines: if b.raw { 2 } else { 1 }, data: [] }
+    thin.data = Vec.filled((bottom - top + 1) / 2 * thin.lines * thin.bytes, 0)
+    for j in 0..(bottom - top + 1) / 2 {
+        for part in 0..thin.lines {
+            let at = (j * thin.lines + part) * thin.bytes
+            let src = line(b, reference, 0, (top + 2 * j).to_i64(), w, part == 1, mut roll.room.view_of_mut())
+            thin_out(src, w, mut thin.data.slice_mut(at, at + thin.bytes))
         }
     }
     let means: Vec<f32> = Vec.with_capacity(n)
@@ -236,8 +265,9 @@ priv fn align_band(b: Burst, g: Grid, reference: u64, fields: Vec<Option<Field>>
         let first = top.to_i64() + lo.to_i64()
         let most = (bottom.to_i64() + hi.to_i64() - first).to_u64()
         if block.len() < most * stride { block = Vec.filled(most * stride, 0.0) }
-        roll.has = [NO_ROW; 3]
+        restart(mut roll, b, TILE + (hi - lo).to_u64() + 4)
         patch.h = 0
+        let quarters = quarters(g.nx + 1)
         let rows: u64 = 0
         for ty in from..to {
             let y0 = tile_at(ty, g.h)
@@ -261,16 +291,19 @@ priv fn align_band(b: Burst, g: Grid, reference: u64, fields: Vec<Option<Field>>
             }
             let win = Window { px: block.view_of(), stride, left: 0 - pad.to_i32(), top: first.to_i32(), right: (w + pad).to_i32(), bottom: (first + rows.to_i64()).to_i32() }
             let moved = Moved { win, level: .None, burst: b, f, w: w.to_i32(), h: b.h.to_i32() }
+            let even = y0 == ty * STEP
+            if even { turn_to(mut quarters, ty) }
             for tx in 0..g.nx {
                 let x0 = tile_at(tx, g.w)
+                let across = if even && x0 == tx * STEP { tx } else { NO_ROW }
                 let (guesses, radius) = if fields[f] is .Some(field) {
                     (guesses_at(field, (x0 + STEP) / 2, (y0 + STEP) / 2), FINE_RADIUS)
                 } else {
                     // A picture too small for a pyramid: search near zero.
                     (Guesses { n: 1 }, COARSE_RADIUS)
                 }
-                let at = search(a, moved, mut patch, x0, y0, TILE, TILE, guesses, radius)
-                fits[f * n + (ty - from) * g.nx + tx] = Fit { at, diff: tile_diff(b, reference, f, kept, top, x0, y0, at) }
+                let at = search(a, moved, mut patch, mut quarters, across, x0, y0, TILE, TILE, guesses, radius)
+                fits[f * n + (ty - from) * g.nx + tx] = Fit { at, diff: tile_diff(b, reference, f, thin, roll, x0, y0, at) }
             }
         }
     }
