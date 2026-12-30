@@ -1,0 +1,4 @@
+/// The program.
+namespace omacam
+
+pub fn main() -> u8 { 0 }

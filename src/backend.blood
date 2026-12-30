@@ -1,0 +1,326 @@
+/// What the program and a camera library say to each other.
+///
+/// A backend runs on a thread of its own. It is given `Command`s and answers with `Event`s.
+/// Every start of a stream carries a generation number; the backend puts it on the stream's
+/// frames and events, so the controller can drop what arrives late from a stream it already left.
+///
+/// Times everywhere are nanoseconds on the monotonic clock, `i64`. A setting that is left to the
+/// camera is `.None`, one made by hand `.Some`.
+namespace omacam.backend
+
+/// Width and height in pixels.
+@derive(Copy, Eq)
+pub struct Size { pub width: u32 = 0, pub height: u32 = 0 }
+
+pub fn size(width: u32, height: u32) -> Size { Size { width, height } }
+pub fn Size.pixels(s: Size) -> u64 { s.width.to_u64() * s.height.to_u64() }
+pub fn Size.text(s: Size) -> str { "${s.width}x${s.height}" }
+
+/// A rectangle in pixels.
+@derive(Copy, Eq)
+pub struct Rect { pub x: i32 = 0, pub y: i32 = 0, pub width: u32 = 0, pub height: u32 = 0 }
+
+/// Where a camera points.
+@derive(Copy, Eq)
+pub enum Location { Front, Back, External }
+
+/// A camera as the backend found it.
+pub struct CameraInfo {
+    /// The library's stable id (for libcamera, the sensor's path in the device tree).
+    pub id: str,
+    pub location: Location = .Back,
+    /// libcamera's `Rotation`: how far the image is turned on the sensor, which a viewer corrects
+    /// by turning it this many degrees counter-clockwise. See `omacam.lens.upright_clockwise`.
+    pub rotation: u32 = 0,
+    pub model: str = "",
+    /// It has autofocus (an `AfMode` control).
+    pub autofocus: bool = false,
+    /// Its autofocus takes `AfWindows` (focus where the user taps).
+    pub af_windows: bool = false,
+    /// `ScalerCropMaximum`: the sensor area the processed frames show, in the coordinates
+    /// `AfWindows` uses.
+    pub crop_maximum: Option<Rect> = .None,
+    pub caps: Caps = Caps {},
+}
+
+/// What a camera's control map offers for exposure, white balance and focus by hand. A control
+/// the map does not list stays disabled in the interface.
+@derive(Copy, Eq)
+pub struct Caps {
+    /// ExposureValue, EV range.
+    pub ev: Option<(f32, f32)> = .None,
+    /// ExposureTime, microseconds.
+    pub exposure_time: Option<(i32, i32)> = .None,
+    /// AnalogueGain.
+    pub gain: Option<(f32, f32)> = .None,
+    /// ExposureTimeMode and AnalogueGainMode, or the older AeEnable: exposure by hand is possible.
+    pub manual_exposure: bool = false,
+    /// AwbMode presets.
+    pub awb_modes: bool = false,
+    /// ColourTemperature (with AwbEnable off), kelvin.
+    pub color_temperature: Option<(i32, i32)> = .None,
+    /// LensPosition with AfMode Manual: focus by hand.
+    pub lens_position: Option<(f32, f32)> = .None,
+    /// AeEnable: false holds the current exposure (AE lock).
+    pub ae_enable: bool = false,
+    /// AeMeteringMode, so a tap can meter its window (Spot).
+    pub ae_metering: bool = false,
+    /// AfPause, to hold continuous focus (AF lock).
+    pub af_pause: bool = false,
+    /// ColourGains (red, blue) range, with AwbEnable off.
+    pub color_gains: Option<(f32, f32)> = .None,
+}
+
+pub fn Caps.manual_shutter(c: Caps) -> bool { c.manual_exposure && c.exposure_time is .Some(_) }
+pub fn Caps.manual_gain(c: Caps) -> bool { c.manual_exposure && c.gain is .Some(_) }
+pub fn Caps.white_balance(c: Caps) -> bool { c.awb_modes || c.color_temperature is .Some(_) || c.color_gains is .Some(_) }
+/// Whether AE/AF lock can hold the exposure: by AeEnable, or by hand.
+pub fn Caps.can_lock(c: Caps) -> bool { c.ae_enable || c.manual_shutter() && c.manual_gain() }
+
+/// White balance by preset, temperature or gains.
+@derive(Copy, Eq)
+pub enum Awb {
+    Preset(AwbPreset),
+    Kelvin(u32),
+    /// Red and blue gains (a preset on a camera without presets or a temperature).
+    Gains(f32, f32),
+}
+
+@derive(Copy, Eq)
+pub enum AwbPreset { Daylight, Cloudy, Incandescent, Fluorescent }
+
+/// The colour temperature a preset stands for, for cameras that take one but no presets.
+pub fn AwbPreset.kelvin(p: AwbPreset) -> u32 {
+    match p { .Daylight => 5500, .Cloudy => 6500, .Incandescent => 2850, .Fluorescent => 4000 }
+}
+
+/// Red and blue gains for a preset on a camera that takes only gains: typical values for a phone
+/// sensor's white balance under each light.
+pub fn AwbPreset.gains(p: AwbPreset) -> (f32, f32) {
+    match p { .Daylight => (1.9, 1.6), .Cloudy => (2.1, 1.45), .Incandescent => (1.25, 2.6), .Fluorescent => (1.6, 2.1) }
+}
+
+pub fn AwbPreset.label(p: AwbPreset) -> str {
+    match p { .Daylight => "Daylight", .Cloudy => "Cloudy", .Incandescent => "Incandescent", .Fluorescent => "Fluorescent" }
+}
+
+/// The bytes of a frame in one plane, named by DRM fourcc as libcamera does: `Xrgb8888` is blue,
+/// green, red and one unused byte in memory.
+@derive(Copy, Eq)
+pub enum Layout { Xrgb8888, Xbgr8888, Rgb888, Bgr888 }
+
+pub fn Layout.bytes_per_pixel(l: Layout) -> u32 { match l { .Xrgb8888 | .Xbgr8888 => 4, .Rgb888 | .Bgr888 => 3 } }
+
+/// The DRM fourcc code.
+pub fn Layout.fourcc(l: Layout) -> u32 {
+    match l { .Xrgb8888 => 0x34325258, .Xbgr8888 => 0x34324258, .Rgb888 => 0x34324752, .Bgr888 => 0x34324742 }
+}
+
+pub fn Layout.from_fourcc(code: u32) -> Option<Layout> {
+    match code {
+        0x34325258 => .Some(.Xrgb8888),
+        0x34324258 => .Some(.Xbgr8888),
+        0x34324752 => .Some(.Rgb888),
+        0x34324742 => .Some(.Bgr888),
+        _ => .None,
+    }
+}
+
+/// What a stream is for. The software ISP gives one processed stream, so a still in full
+/// resolution is another configuration of the same camera.
+@derive(Copy, Eq)
+pub enum Purpose { Preview, Still }
+
+/// What to ask of the camera when a stream starts.
+pub struct StreamRequest {
+    pub purpose: Purpose = .Preview,
+    /// `.None` lets the library choose.
+    pub size: Option<Size> = .None,
+    pub buffers: u32 = 4,
+    /// Smaller sizes to settle for, in order, when `size` can't start (for a still, usually for
+    /// lack of camera memory). The backend says so with an `Event.Notice`.
+    pub fallbacks: Vec<Size> = [],
+    /// Capture the raw Bayer picture of each frame too, where the camera gives it at the
+    /// processed frame's size: a Night or HDR burst merges the raw frames.
+    pub raw: bool = false,
+    /// `size` is no use without its raw frame (a quad-Bayer mode, which the ISP can't debayer):
+    /// where there is none beside it, go on to `fallbacks`.
+    pub raw_required: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum AfState { Idle, Scanning, Focused, Failed }
+
+@derive(Copy, Eq)
+pub enum AeState { Idle, Searching, Converged }
+
+/// Controls to apply. `.None` leaves one to the camera's algorithms.
+@derive(Copy, Eq)
+pub struct Controls {
+    pub exposure_us: Option<i32> = .None,
+    pub analog_gain: Option<f32> = .None,
+    /// Red and blue.
+    pub color_gains: Option<(f32, f32)> = .None,
+    pub lens_position: Option<f32> = .None,
+    /// Ask for continuous autofocus where the camera has it.
+    pub af_continuous: bool = false,
+    /// Focus once (AfMode Auto, AfTrigger Start), on the window when there is one and the camera
+    /// takes AfWindows, else wherever its autofocus looks.
+    pub focus: Option<FocusRequest> = .None,
+    /// Exposure, white balance and focus (`.None`: as they are). Unlike the hints above, these hold.
+    pub settings: Option<ExposureSettings> = .None,
+    /// The tapped window, for spot metering, even with focus by hand.
+    pub metering_window: Option<Rect> = .None,
+    /// Continuous autofocus on this window: a tap while in video mode.
+    pub af_window: Option<Rect> = .None,
+    /// FrameDurationLimits, both ends: a fixed frame rate. `.None` leaves the camera's.
+    pub frame_duration_us: Option<i64> = .None,
+}
+
+/// `newer` on top of `old`: what it sets wins, what it leaves alone stays (two changes before the
+/// camera's next request).
+pub fn Controls.merged(old: Controls, newer: Controls) -> Controls {
+    Controls {
+        exposure_us: either(newer.exposure_us, old.exposure_us),
+        analog_gain: either(newer.analog_gain, old.analog_gain),
+        color_gains: either(newer.color_gains, old.color_gains),
+        lens_position: either(newer.lens_position, old.lens_position),
+        af_continuous: newer.af_continuous || old.af_continuous && !(newer.focus is .Some(_)),
+        focus: if newer.focus is .Some(_) { newer.focus } else if newer.af_continuous || newer.af_window is .Some(_) { .None } else { old.focus },
+        settings: either(newer.settings, old.settings),
+        metering_window: either(newer.metering_window, old.metering_window),
+        af_window: if newer.af_window is .Some(_) { newer.af_window } else if newer.focus is .Some(_) { .None } else { old.af_window },
+        frame_duration_us: either(newer.frame_duration_us, old.frame_duration_us),
+    }
+}
+
+/// The first of two that is there.
+@inline
+pub fn either<T: std.Copy>(a: Option<T>, b: Option<T>) -> Option<T> { if a is .Some(_) { a } else { b } }
+
+/// What the user set; all automatic by default.
+@derive(Copy, Eq)
+pub struct ExposureSettings {
+    /// ExposureValue, EV.
+    pub ev: f32 = 0.0,
+    /// ExposureTime, microseconds.
+    pub shutter: Option<i32> = .None,
+    /// AnalogueGain.
+    pub gain: Option<f32> = .None,
+    pub white_balance: Option<Awb> = .None,
+    /// LensPosition (`.None`: the autofocus decides).
+    pub lens: Option<f32> = .None,
+    /// AE lock through AeEnable=false: the camera holds what it has.
+    pub ae_hold: bool = false,
+    /// AF lock through AfPause: continuous focus holds where it is.
+    pub af_hold: bool = false,
+    /// Meter the focus window (AeMeteringMode Spot) instead of the frame.
+    pub spot: bool = false,
+}
+
+/// One focus scan.
+@derive(Copy, Eq)
+pub struct FocusRequest { pub window: Option<Rect> = .None }
+
+/// What the camera reports with a frame, as far as it does.
+@derive(Copy, Eq)
+pub struct FrameMeta {
+    pub sequence: u32 = 0,
+    pub timestamp_ns: i64 = 0,
+    pub exposure_us: Option<i32> = .None,
+    pub analog_gain: Option<f32> = .None,
+    pub digital_gain: Option<f32> = .None,
+    pub color_gains: Option<(f32, f32)> = .None,
+    pub af_state: Option<AfState> = .None,
+    pub lens_position: Option<f32> = .None,
+    pub ae_state: Option<AeState> = .None,
+}
+
+/// Where the pixels of a frame are.
+pub enum Pixels {
+    /// Nowhere: a frame whose picture nobody needs.
+    Nowhere,
+    /// Here, in the sensor's own orientation. The camera's buffer is already back in use.
+    Memory(Vec<u8>),
+    /// In the window's own memory, already upright: the slot of `omacam.pool`.
+    Slot(u32),
+    /// In the camera's own dmabuf, lent until `Command.GiveBack` names `buffer`.
+    Dmabuf { fd: i32, offset: u32, buffer: u32 },
+}
+
+/// One processed frame.
+pub struct Frame {
+    pub generation: u64,
+    pub camera: str,
+    /// As the camera gave it, in the sensor's orientation.
+    pub size: Size,
+    pub stride: u32,
+    pub layout: Layout = .Xrgb8888,
+    pub pixels: Pixels = .Nowhere,
+    pub meta: FrameMeta = FrameMeta {},
+    /// The raw picture it was made from, when the stream asked for it.
+    pub raw: Option<RawFrame> = .None,
+}
+
+/// A raw Bayer frame: 10-bit samples as MIPI CSI-2 packs them, at the processed frame's size.
+pub struct RawFrame {
+    pub size: Size,
+    /// Bytes in a row.
+    pub stride: u32,
+    /// Where the red sample of the 2x2 pattern sits: column, row.
+    pub first_red: (u8, u8),
+    pub data: Vec<u8>,
+    pub isp: IspMeta = IspMeta {},
+}
+
+/// What the software ISP used for a frame, as far as the metadata says: the raw merge finishes
+/// with the same (the camera's tuning file has the rest).
+pub struct IspMeta {
+    /// The sensor's model (`s5kgn1`): it names the tuning file.
+    pub sensor_model: Option<str> = .None,
+    /// Black level on a 16-bit scale (libcamera's SensorBlackLevels).
+    pub black_level: Option<f32> = .None,
+    /// Row by row.
+    pub color_matrix: Option<[f32; 9]> = .None,
+    pub saturation: Option<f32> = .None,
+    pub contrast: Option<f32> = .None,
+    pub sharpness: Option<f32> = .None,
+    pub gamma: Option<f32> = .None,
+}
+
+/// From the program to a backend.
+pub enum Command {
+    /// Stop whatever streams and start `camera`.
+    Start { generation: u64, camera: str, stream: StreamRequest, controls: Controls },
+    /// Stop the stream of this generation (nothing happens for an older one).
+    Stop { generation: u64 },
+    /// Apply controls to the running stream's next requests.
+    SetControls { generation: u64, controls: Controls },
+    /// Release every camera and the camera library, until the next Start.
+    Release,
+    /// The window is done with a `Pixels.Dmabuf`.
+    GiveBack { generation: u64, buffer: u32 },
+}
+
+/// From a backend to the program.
+pub enum Event {
+    /// The cameras present: once at the start, and again when they change.
+    Cameras(Vec<CameraInfo>),
+    Started {
+        generation: u64,
+        camera: str,
+        size: Size,
+        stride: u32,
+        layout: Layout,
+        /// The highest frame rate the mode allows, by the minimum of its FrameDurationLimits;
+        /// `.None` when the camera reports none (it runs at its own rate, 30 a second).
+        max_fps: Option<f64>,
+    },
+    Frame(Frame),
+    /// Something the user should know that isn't a failure (a still taken smaller than asked).
+    Notice(str),
+    Stopped { generation: u64 },
+    /// A start failed or a running stream broke. `generation` is `.None` when it isn't about a
+    /// stream (the library didn't start).
+    Error { generation: Option<u64>, message: str },
+}

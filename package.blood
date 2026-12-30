@@ -1,0 +1,18 @@
+/// Omacam: a phone camera for Wayland and libcamera, in Blood.
+Package {
+    name: "omacam"
+    version: "0.1.0"
+    src: "src"
+    entry: "omacam.main"
+    deps: []
+    ffi: Ffi {
+        symbols: [
+            "openat", "close", "read", "write", "readlinkat", "poll", "mmap", "munmap", "memcpy", "strnlen",
+            "memfd_create", "ftruncate", "sendmsg", "recvmsg", "eventfd", "fcntl", "kill", "getuid", "getpid",
+            "mallopt", "malloc_trim", "inotify_init1", "inotify_add_watch", "inotify_rm_watch", "mkdirat", "renameat",
+            "unlinkat", "linkat", "socket", "connect", "bind", "listen", "accept4", "posix_spawnp", "posix_spawn_file_actions_init",
+            "posix_spawn_file_actions_destroy", "posix_spawn_file_actions_adddup2", "waitpid", "socketpair", "send",
+            "localtime_r", "clock_gettime", "signal", "dlopen", "dlsym", "dlerror", "fsync", "@indirect",
+        ]
+    }
+}
