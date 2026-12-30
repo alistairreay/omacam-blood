@@ -1,0 +1,112 @@
+/// Pictures in memory that the compositor shows as it is. The camera's thread fills a slot, the
+/// window shows it, the recorder reads it; it is used again when all of them let go of it.
+namespace omacam.pool
+
+/// More than the camera, the compositor and the recorder hold at a time.
+pub const MOST: u64 = 6
+
+@derive(Copy)
+pub struct Slot {
+    /// Never used twice.
+    pub id: u32 = 0,
+    /// The memfd, for the compositor.
+    pub fd: i32 = -1,
+    pub at: u64 = 0,
+    pub bytes: u64 = 0,
+    priv holders: u32 = 0,
+    /// Of a size no longer wanted: it goes when the last holder lets go.
+    priv old: bool = false,
+}
+
+pub struct Pool {
+    priv slots: Vec<Slot> = [],
+    priv next: u32 = 1,
+    priv bytes: u64 = 0,
+}
+
+
+pub fn new() -> std.sync.Shared<std.sync.Mutex<Pool>> { std.sync.Shared.new_mutex(Pool {}) }
+
+/// An unused slot of `bytes` or more, held once; `.None` when all are in use or memory is short.
+pub fn take(p: std.sync.Shared<std.sync.Mutex<Pool>>, bytes: u64) -> Option<Slot> needs { omacam.sys.Sys } {
+    std.sync.Shared.with_mutex(p, { mut p => p.take(bytes) })
+}
+
+priv fn Pool.take(mut p: Pool, bytes: u64) -> Option<Slot> needs { omacam.sys.Sys } {
+    if bytes != p.bytes {
+        p.bytes = bytes
+        for i in 0..p.slots.len() { p.slots[i].old = true }
+        p.sweep()
+    }
+    for i in 0..p.slots.len() {
+        if p.slots[i].holders == 0 && !p.slots[i].old {
+            p.slots[i].holders = 1
+            return .Some(p.slots[i])
+        }
+    }
+    if p.slots.len() >= MOST { return .None }
+    let fd = omacam.sys.Sys.memfd_create("omacam-frame\0", 1) catch { std.os.Errno { .. } => -1i32 }
+    if fd < 0 { return .None }
+    let ok = (omacam.sys.Sys.ftruncate(fd, bytes.to_i64()) catch { std.os.Errno { .. } => -1i32 }) == 0
+    // Read and write, shared.
+    let at = if ok { omacam.sys.Sys.mmap(0, bytes, 3, 1, fd, 0) } else { ~0u64 }
+    if at == ~0u64 {
+        let _ = omacam.sys.Sys.close(fd)
+        return .None
+    }
+    let s = Slot { id: p.next, fd, at, bytes, holders: 1 }
+    p.next += 1
+    p.slots.push(s)
+    .Some(s)
+}
+
+/// One more holder.
+pub fn keep(p: std.sync.Shared<std.sync.Mutex<Pool>>, id: u32) { std.sync.Shared.with_mutex(p, { mut p => for i in 0..p.slots.len() { if p.slots[i].id == id { p.slots[i].holders += 1 } } }) }
+
+/// One holder less.
+pub fn drop(p: std.sync.Shared<std.sync.Mutex<Pool>>, id: u32) needs { omacam.sys.Sys } {
+    std.sync.Shared.with_mutex(p, { mut p =>
+        for i in 0..p.slots.len() { if p.slots[i].id == id && p.slots[i].holders > 0 { p.slots[i].holders -= 1 } }
+        p.sweep()
+    })
+}
+
+/// Nobody needs new pictures for a while: gives back all memory that isn't in use.
+pub fn clear(p: std.sync.Shared<std.sync.Mutex<Pool>>) needs { omacam.sys.Sys } {
+    std.sync.Shared.with_mutex(p, { mut p =>
+        p.bytes = 0
+        for i in 0..p.slots.len() { p.slots[i].old = true }
+        p.sweep()
+    })
+}
+
+/// The slot, while somebody holds it.
+pub fn find(p: std.sync.Shared<std.sync.Mutex<Pool>>, id: u32) -> Option<Slot> {
+    std.sync.Shared.with_mutex(p, { mut p =>
+        let out: Option<Slot> = .None
+        for s in p.slots { if s.id == id { out = .Some(s) } }
+        out
+    })
+}
+
+/// The slots there are, for a window that keeps something for each.
+pub fn ids(p: std.sync.Shared<std.sync.Mutex<Pool>>, mut out: Vec<u32>) {
+    let all: Vec<u32> = std.sync.Shared.with_mutex(p, { mut p =>
+        let ids: Vec<u32> = []
+        for s in p.slots { ids.push(s.id) }
+        ids
+    })
+    out = move all
+}
+
+priv fn Pool.sweep(mut p: Pool) needs { omacam.sys.Sys } {
+    let i: u64 = 0
+    while i < p.slots.len() {
+        let s = p.slots[i]
+        if s.old && s.holders == 0 {
+            let _ = omacam.sys.Sys.munmap(s.at, s.bytes)
+            let _ = omacam.sys.Sys.close(s.fd)
+            let _ = p.slots.swap_remove(i) ?? Slot {}
+        } else { i += 1 }
+    }
+}

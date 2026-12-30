@@ -242,10 +242,38 @@ pub enum Pixels {
     Nowhere,
     /// Here, in the sensor's own orientation. The camera's buffer is already back in use.
     Memory(Vec<u8>),
-    /// In the window's own memory, already upright: the slot of `omacam.pool`.
+    /// In memory the compositor reads, already upright: the slot of `omacam.pool`, held once for
+    /// whoever gets the frame. `Frame.shown` says what is in it.
     Slot(u32),
     /// In the camera's own dmabuf, lent until `Command.GiveBack` names `buffer`.
     Dmabuf { fd: i32, offset: u32, buffer: u32 },
+}
+
+/// The part of the upright picture that a slot holds, in its pixels, and the pixels in a row of
+/// the slot. Its bytes are blue, green, red and one unused.
+@derive(Copy, Eq)
+pub struct Shown {
+    pub upright: Size = Size {},
+    pub x: u32 = 0,
+    pub y: u32 = 0,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub stride: u32 = 0,
+}
+
+/// How the window wants a camera's frames in a slot. The camera's thread reads it at every frame.
+@derive(Copy, Eq)
+pub struct View {
+    /// The stream it is for: frames of another one are copied whole, unturned.
+    pub generation: u64 = 0,
+    /// Clockwise, in degrees, that turn the frame upright, and then left and right change places.
+    pub rotation: u32 = 0,
+    pub mirror: bool = false,
+    /// The part of the upright picture that is needed, from 0 to 1.
+    pub left: f32 = 0.0,
+    pub top: f32 = 0.0,
+    pub right: f32 = 1.0,
+    pub bottom: f32 = 1.0,
 }
 
 /// One processed frame.
@@ -257,6 +285,7 @@ pub struct Frame {
     pub stride: u32,
     pub layout: Layout = .Xrgb8888,
     pub pixels: Pixels = .Nowhere,
+    pub shown: Shown = Shown {},
     pub meta: FrameMeta = FrameMeta {},
     /// The raw picture it was made from, when the stream asked for it.
     pub raw: Option<RawFrame> = .None,

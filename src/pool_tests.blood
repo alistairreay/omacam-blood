@@ -1,0 +1,32 @@
+/// Slots come back, and go when their size is no longer wanted.
+namespace omacam.pool
+
+test "a slot is reused once every holder let go, and unmapped when the size changes" {
+    provide { omacam.sys.Sys } {
+        let p = new()
+        let a = some(p, 4096)
+        let b = some(p, 4096)
+        assert a.id != b.id
+        keep(p, a.id)
+        drop(p, a.id)
+        let c = some(p, 4096)
+        assert c.id != a.id && c.id != b.id
+        drop(p, a.id)
+        assert some(p, 4096).id == a.id
+        drop(p, b.id)
+        let d = some(p, 8192)
+        assert !(find(p, b.id) is .Some(_))
+        assert find(p, a.id) is .Some(_)
+        drop(p, a.id)
+        assert !(find(p, a.id) is .Some(_))
+        drop(p, c.id)
+        drop(p, d.id)
+        clear(p)
+        let left: Vec<u32> = []
+        ids(p, mut left)
+        assert left.is_empty()
+        std.sync.Shared.release_mutex(move p)
+    }
+}
+
+priv fn some(p: std.sync.Shared<std.sync.Mutex<Pool>>, bytes: u64) -> Slot needs { omacam.sys.Sys } { take(p, bytes) ?? Slot {} }
