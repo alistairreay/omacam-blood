@@ -1,0 +1,17 @@
+/// The script's words, as the original's tests have them.
+namespace omacam.script
+
+test "a script becomes steps" {
+    assert parse("wait 1.5; zoom 5\npinch 0.6; flip; shutter; shot /tmp/a.png; quit")? == [.Wait(1500), .Zoom(5.0), .Pinch(0.6), .Flip, .Shutter, .Shot("/tmp/a.png"), .Quit]
+    assert parse("pro on; pro-edit iso; lock; ev -1.3; pro-shutter 4000")? == [.Pro(true), .ProEdit("iso"), .Lock, .Ev(-1.3), .ProShutter(4000)]
+    assert parse("tap 0.25 0.75; mode video; hold left; settings; settings video; close-settings")? == [.Tap(0.25, 0.75), .Mode("video"), .Hold(.LeftUp), .Settings("photo"), .Settings("video"), .CloseSettings]
+    assert parse(" ; ")?.is_empty()
+}
+
+test "wrong steps are refused" {
+    for text in ["wait", "wait -1", "zoom x", "shot", "dance", "tap 2 0.5", "mode film", "hold sideways", "ev up"] {
+        let refused = false
+        let _: Vec<Step> = try { parse(text)? } catch { Wrong { .. } => { refused = true; [] } }
+        assert refused
+    }
+}

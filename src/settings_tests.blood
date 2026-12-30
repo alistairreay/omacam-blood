@@ -1,0 +1,38 @@
+/// The settings file, as the original's tests have it.
+namespace omacam.settings
+
+test "a file and back" {
+    let s = Settings {
+        aspect: .Square, resolution: .Medium, jpeg_quality: 80, timer: .Ten, grid: .Thirds, mirror_front: false, shutter_sound: false,
+        save_dir: "/tmp/x \"y\"", volume_shutter: false, tap_to_focus: false, debug_overlay: true, video_resolution: .Hd, keep_pro: true,
+        pro: SavedPro { shutter_us: .Some(4000), iso: .Some(200), white_balance: .Some(.Kelvin(4300)), focus: .Some(2.0) },
+        low_light: false, video_fps: 60, stabilization: false, hdr: true,
+    }
+    let text = s.to_text()
+    assert text.contains("aspect = \"1:1\"") && text.contains("timer = \"10s\"") && text.contains("grid = \"3x3\"") && text.contains("video_resolution = \"720p\"")
+    assert from_text(text)? == s
+    s.pro.white_balance = .Some(.Preset(.Cloudy))
+    assert from_text(s.to_text())? == s
+}
+
+test "missing and unknown keys keep the defaults, wild values are tamed" {
+    let s = from_text("shutter_sound = false\nsomething_new = 3\n")?
+    assert !s.shutter_sound && s.jpeg_quality == 92
+    let t = from_text("jpeg_quality = 10\nsave_dir = \"\"\nvideo_fps = 45\n")?
+    assert t.jpeg_quality == 50 && t.video_fps == 30 && t.save_dir.is_empty()
+}
+
+test "a broken file is refused" {
+    let bad: u32 = 0
+    for text in ["aspect = = nonsense", "aspect = \"3:1\"", "hdr = 1"] {
+        let _ = try { from_text(text)? } catch { omacam.toml.Bad { .. } => { bad += 1; Settings {} } }
+    }
+    assert bad == 3
+}
+
+test "the desktop's folders" {
+    let text = "# comment\nXDG_VIDEOS_DIR=\"/media/films/\"\nXDG_PICTURES_DIR=\"$$HOME/Bilder\"\n"
+    assert user_dir(text, "PICTURES", "/home/me") == .Some("/home/me/Bilder")
+    assert user_dir(text, "VIDEOS", "/home/me") == .Some("/media/films")
+    assert user_dir(text, "MUSIC", "/home/me") == .None
+}

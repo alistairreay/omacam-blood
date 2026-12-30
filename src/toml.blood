@@ -1,0 +1,303 @@
+/// Reading TOML: the lens tables and the settings file.
+///
+/// Tables, arrays of tables, strings on one line, integers, floats, booleans and arrays. What
+/// these files have no use for (dates, inline tables, strings over several lines, dotted keys) is
+/// refused with the line it stands on, never skipped.
+namespace omacam.toml
+
+/// Why a file can't be used, and where.
+pub struct Bad { pub line: u32, pub what: str }
+
+pub fn Bad.text(b: Bad) -> str { "line ${b.line}: ${b.what}" }
+
+pub enum Value { Text(str), Whole(i64), Real(f64), Flag(bool), List(Vec<Value>) }
+
+pub struct Entry { pub key: str, pub value: Value, pub line: u32 }
+
+pub struct Table {
+    /// As written between the brackets; empty for what stands before the first header.
+    pub name: str = "",
+    /// One of an array of tables, `[[name]]`.
+    pub repeated: bool = false,
+    /// Where its header stands.
+    pub line: u32 = 1,
+    pub entries: Vec<Entry> = [],
+}
+
+/// The tables of a file in order. The first is always there: the keys before any header.
+pub fn parse(text: str) -> Vec<Table> fails { Bad } {
+    let r = Reader { text: text.clone() }
+    let tables: Vec<Table> = [Table {}]
+    r.blank()
+    while r.at < r.text.len() {
+        if r.peek() == '[' {
+            let t = r.header()?
+            for other in tables {
+                if other.name == t.name && !(other.repeated && t.repeated) { fail r.bad("[${t.name}] is there twice") }
+            }
+            tables.push(t)
+        } else {
+            let last = tables.len() - 1
+            let e = r.entry()?
+            if tables[last].find(e.key) is .Some(_) { fail r.bad("`${e.key}` is set twice") }
+            tables[last].entries.push(e)
+        }
+        r.end_of_line()?
+        r.blank()
+    }
+    tables
+}
+
+/// The index of a key's entry.
+pub fn Table.find(t: Table, key: str) -> Option<u64> {
+    for i in 0..t.entries.len() { if t.entries[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Refuses the first key that is not among `known`: a misspelt one would otherwise go unnoticed.
+pub fn Table.only(t: Table, known: [str]) fails { Bad } {
+    for e in t.entries {
+        let ok = false
+        for k in known { if k == e.key { ok = true } }
+        if !ok { fail Bad { line: e.line, what: "unknown key `${e.key}`" } }
+    }
+}
+
+/// The value of a key, `.None` without it; the wrong kind of value is refused.
+pub fn Table.text(t: Table, key: str) -> Option<str> fails { Bad } {
+    let .Some(i) = t.find(key) else { return .None }
+    match t.entries[i].value { .Text(s) => .Some(s.clone()), _ => fail t.mismatch(i, "a string") }
+}
+
+pub fn Table.flag(t: Table, key: str) -> Option<bool> fails { Bad } {
+    let .Some(i) = t.find(key) else { return .None }
+    match t.entries[i].value { .Flag(b) => .Some(b), _ => fail t.mismatch(i, "true or false") }
+}
+
+/// A number, written with a decimal point or without.
+pub fn Table.number(t: Table, key: str) -> Option<f64> fails { Bad } {
+    let .Some(i) = t.find(key) else { return .None }
+    if t.entries[i].value.as_f64() is .Some(x) { .Some(x) } else { fail t.mismatch(i, "a number") }
+}
+
+/// A whole number that is not negative.
+pub fn Table.count(t: Table, key: str) -> Option<u32> fails { Bad } {
+    let .Some(i) = t.find(key) else { return .None }
+    if t.entries[i].value.as_u32() is .Some(x) { .Some(x) } else { fail t.mismatch(i, "a whole number") }
+}
+
+/// `[a, b]`.
+pub fn Table.numbers(t: Table, key: str) -> Option<(f64, f64)> fails { Bad } {
+    let .Some(i) = t.find(key) else { return .None }
+    if t.entries[i].value is .List(xs) && xs.len() == 2 && xs[0].as_f64() is .Some(a) && xs[1].as_f64() is .Some(b) { return .Some((a, b)) }
+    fail t.mismatch(i, "two numbers")
+}
+
+/// `[a, b]` in whole numbers that are not negative.
+pub fn Table.counts(t: Table, key: str) -> Option<(u32, u32)> fails { Bad } {
+    let .Some(i) = t.find(key) else { return .None }
+    if t.entries[i].value is .List(xs) && xs.len() == 2 && xs[0].as_u32() is .Some(a) && xs[1].as_u32() is .Some(b) { return .Some((a, b)) }
+    fail t.mismatch(i, "two whole numbers")
+}
+
+priv fn Table.mismatch(t: Table, i: u64, want: str) -> Bad {
+    Bad { line: t.entries[i].line, what: "`${t.entries[i].key}` must be $want" }
+}
+
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v { .Real(x) => .Some(x), .Whole(n) => .Some(n.to_f64()), _ => .None }
+}
+
+pub fn Value.as_u32(v: Value) -> Option<u32> {
+    if v is .Whole(n) && n >= 0 && n <= 0xffff_ffff { .Some(n.to_u32()) } else { .None }
+}
+
+/// A string as a TOML value, with its quotes.
+pub fn quoted(text: str) -> str {
+    let out: Vec<u8> = ['"']
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '"' || c == '\\' { out.push('\\') }
+        if c == '\n' { out.push_str("\\n") } else if c < 0x20 || c == 0x7f { out.push_str("\\u00"); out.push_hex(c.to_u64(), 2, .Lower) } else { out.push(c) }
+    }
+    out.push('"')
+    out.into_str_lossy()
+}
+
+priv struct Reader { text: str, at: u64 = 0, line: u32 = 1 }
+
+/// The byte here, 0 at the end.
+priv fn Reader.peek(r: Reader) -> u8 { if r.at < r.text.len() { r.text.byte(r.at) } else { 0 } }
+
+priv fn Reader.bad(r: Reader, what: str) -> Bad { Bad { line: r.line, what: what.clone() } }
+
+/// Past spaces and tabs.
+priv fn Reader.spaces(mut r: Reader) { while r.peek() == ' ' || r.peek() == '\t' { r.at += 1 } }
+
+/// Past everything between two things: spaces, line ends and comments.
+priv fn Reader.blank(mut r: Reader) {
+    while r.at < r.text.len() {
+        let c = r.peek()
+        if c == '#' {
+            while r.at < r.text.len() && r.peek() != '\n' { r.at += 1 }
+        } else if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            if c == '\n' { r.line += 1 }
+            r.at += 1
+        } else { return }
+    }
+}
+
+/// Nothing but a comment may follow on the line.
+priv fn Reader.end_of_line(mut r: Reader) fails { Bad } {
+    r.spaces()
+    let c = r.peek()
+    if r.at < r.text.len() && c != '#' && c != '\n' && c != '\r' { fail r.bad("something after the value") }
+}
+
+priv fn Reader.expect(mut r: Reader, c: u8, name: str) fails { Bad } {
+    if r.peek() != c { fail r.bad("$name expected") }
+    r.at += 1
+}
+
+priv fn Reader.header(mut r: Reader) -> Table fails { Bad } {
+    let line = r.line
+    r.at += 1
+    let repeated = r.peek() == '['
+    if repeated { r.at += 1 }
+    let name: str = ""
+    loop {
+        r.spaces()
+        name.push(r.key()?)
+        r.spaces()
+        if r.peek() != '.' { break }
+        r.at += 1
+        name.push(".")
+    }
+    r.expect(']', "`]`")?
+    if repeated { r.expect(']', "`]]`")? }
+    Table { name, repeated, line }
+}
+
+priv fn Reader.entry(mut r: Reader) -> Entry fails { Bad } {
+    let line = r.line
+    let key = r.key()?
+    r.spaces()
+    r.expect('=', "`=` after `$key`")?
+    r.spaces()
+    Entry { key, value: r.value()?, line }
+}
+
+/// A bare or quoted key.
+priv fn Reader.key(mut r: Reader) -> str fails { Bad } {
+    if r.peek() == '"' || r.peek() == '\'' { return r.string()? }
+    let word = r.word(false)
+    if word.is_empty() { fail r.bad("a key expected") }
+    word
+}
+
+/// The letters, digits, dashes and underscores here, and in values the plus signs and points.
+priv fn Reader.word(mut r: Reader, value: bool) -> str {
+    let out: str = ""
+    loop {
+        let c = r.peek()
+        let plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-'
+        if !plain && !(value && (c == '+' || c == '.' || c == ':')) { return out }
+        out.push_byte(c)
+        r.at += 1
+    }
+}
+
+priv fn Reader.value(mut r: Reader) -> Value fails { Bad } {
+    match r.peek() {
+        '"' | '\'' => .Text(r.string()?),
+        '[' => .List(r.list()?),
+        '{' => fail r.bad("inline tables can't be read here"),
+        _ => {
+            let word = r.word(true)
+            match word {
+                "" => fail r.bad("a value expected"),
+                "true" => .Flag(true),
+                "false" => .Flag(false),
+                _ => if number(word) is .Some(v) { v } else { fail r.bad("`$word` is not a value") },
+            }
+        }
+    }
+}
+
+priv fn Reader.list(mut r: Reader) -> Vec<Value> fails { Bad } {
+    r.at += 1
+    let out: Vec<Value> = []
+    loop {
+        r.blank()
+        if r.peek() == ']' { break }
+        out.push(r.value()?)
+        r.blank()
+        if r.peek() != ',' { break }
+        r.at += 1
+    }
+    r.expect(']', "`]` or `,`")?
+    out
+}
+
+/// A string on one line: `"..."` with escapes or `'...'` as it stands.
+priv fn Reader.string(mut r: Reader) -> str fails { Bad } {
+    let quote = r.peek()
+    r.at += 1
+    if r.peek() == quote && r.at + 1 < r.text.len() && r.text.byte(r.at + 1) == quote { fail r.bad("strings over several lines can't be read here") }
+    let out: Vec<u8> = []
+    loop {
+        let c = r.peek()
+        if r.at >= r.text.len() || c == '\n' { fail r.bad("a string has no end") }
+        r.at += 1
+        if c == quote { return out.into_str_lossy() }
+        if c != '\\' || quote == '\'' { out.push(c); continue }
+        let e = r.peek()
+        r.at += 1
+        match e {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            'b' => out.push(8),
+            'f' => out.push(12),
+            'e' => out.push(27),
+            '"' | '\\' => out.push(e),
+            'u' => r.scalar(4, mut out)?,
+            'U' => r.scalar(8, mut out)?,
+            _ => fail r.bad("an unknown escape in a string"),
+        }
+    }
+}
+
+priv fn Reader.scalar(mut r: Reader, digits: u32, mut out: Vec<u8>) fails { Bad } {
+    let code: u32 = 0
+    for _ in 0..digits {
+        let d = std.num.digit_value(r.peek())
+        if d > 15 { fail r.bad("a bad \\u escape in a string") }
+        code = code << 4 | d.to_u32()
+        r.at += 1
+    }
+    if code > 0x10_ffff || code >= 0xd800 && code < 0xe000 { fail r.bad("a bad \\u escape in a string") }
+    let _ = out.push_scalar(code)
+}
+
+/// An integer or a float; `.None` for anything else, a date included.
+priv fn number(word: str) -> Option<Value> {
+    let digits = word.replace("_", "")
+    let negative = digits.starts_with("-")
+    let bare = if negative || digits.starts_with("+") { digits[1..digits.len()].clone() } else { digits.clone() }
+    if bare == "inf" { return .Some(.Real(if negative { -std.f64.INFINITY } else { std.f64.INFINITY })) }
+    if bare == "nan" { return .Some(.Real(std.f64.NAN)) }
+    if bare.is_empty() || bare.byte(0) < '0' || bare.byte(0) > '9' || bare.byte(bare.len() - 1) == '.' { return .None }
+    if bare.len() > 2 && bare.byte(0) == '0' && bare.byte(1) >= 'a' {
+        let radix: u8 = match bare.byte(1) { 'x' => 16, 'o' => 8, 'b' => 2, _ => { return .None } }
+        let n = std.num.parse_i64_radix(bare[2..bare.len()], radix) catch { _ => { return .None } }
+        return .Some(.Whole(n))
+    }
+    if bare.len() > 1 && bare.byte(0) == '0' && bare.byte(1) >= '0' && bare.byte(1) <= '9' { return .None }
+    if bare.contains(".") || bare.contains("e") || bare.contains("E") {
+        let x: Option<f64> = try std.num.parse_f64(digits)
+        return if x is .Some(v) { .Some(.Real(v)) } else { .None }
+    }
+    let n: Option<i64> = try std.num.parse_i64(digits)
+    if n is .Some(v) { .Some(.Whole(v)) } else { .None }
+}

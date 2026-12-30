@@ -1,0 +1,95 @@
+/// Log lines: on the terminal when there is one, otherwise (started from an app launcher, where
+/// stderr goes nowhere) as entries of the systemd journal under the name `omacam`, so that
+/// `journalctl -t omacam` shows them with their `key=value` fields.
+namespace omacam.log
+
+@derive(Copy, Eq)
+pub enum Level { Error, Warn, Info, Debug, Trace }
+
+/// The syslog priority.
+pub fn Level.priority(l: Level) -> u32 { match l { .Error => 3, .Warn => 4, .Info => 6, _ => 7 } }
+priv fn Level.rank(l: Level) -> u32 { match l { .Error => 0, .Warn => 1, .Info => 2, .Debug => 3, .Trace => 4 } }
+priv fn Level.name(l: Level) -> str { match l { .Error => "ERROR", .Warn => " WARN", .Info => " INFO", .Debug => "DEBUG", .Trace => "TRACE" } }
+
+/// Where lines go. Every thread has its own copy.
+@derive(Copy)
+pub struct Log {
+    /// The journal's socket, or -1 for the terminal.
+    priv journal: i32 = -1,
+    priv most: Level = .Info,
+}
+
+priv const SOCKET: str = "/run/systemd/journal/socket"
+
+/// `wanted` is RUST_LOG, as the original reads it: a level, or `omacam=debug` among others.
+pub fn open(wanted: str) -> Log needs { omacam.sys.Sys } {
+    let log = Log { most: level_in(wanted) }
+    if !omacam.sys.is_terminal(2) { log.journal = omacam.sys.connect(SOCKET, omacam.sys.SOCK_DGRAM) }
+    log
+}
+
+/// Whether lines go to the journal.
+pub fn Log.in_journal(l: Log) -> bool { l.journal >= 0 }
+
+pub fn level_in(wanted: str) -> Level {
+    let out = Level.Info
+    for part in wanted.split(",") {
+        let eq = part.find("=") catch { std.NotFound { .. } => part.len() }
+        let name = if eq < part.len() { part[eq + 1..part.len()].clone() } else { part.clone() }
+        if eq < part.len() && !part.starts_with("omacam") { continue }
+        match name.trim().lower() {
+            "error" => out = .Error,
+            "warn" => out = .Warn,
+            "info" => out = .Info,
+            "debug" => out = .Debug,
+            "trace" => out = .Trace,
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn Log.error(l: Log, message: str) needs { omacam.sys.Sys } { l.line(.Error, message) }
+pub fn Log.warn(l: Log, message: str) needs { omacam.sys.Sys } { l.line(.Warn, message) }
+pub fn Log.info(l: Log, message: str) needs { omacam.sys.Sys } { l.line(.Info, message) }
+pub fn Log.debug(l: Log, message: str) needs { omacam.sys.Sys } { l.line(.Debug, message) }
+
+pub fn Log.line(l: Log, level: Level, message: str) needs { omacam.sys.Sys } {
+    if level.rank() > l.most.rank() { return }
+    if l.journal >= 0 {
+        let e = entry("omacam", level.priority(), "${level.name()} $message")
+        // A lost line is not worth failing over.
+        let _ = omacam.sys.Sys.send(l.journal, e.view_of(), 0x4040) catch { std.os.Errno { .. } => 0i64 }
+        return
+    }
+    let (at, ms) = omacam.sys.wall()
+    let t = omacam.sys.local_time(at)
+    let _ = omacam.sys.Sys.write(2, "${two(t.hour)}:${two(t.minute)}:${two(t.second)}.${ms / 100} ${level.name()} $message\n") catch { std.os.Errno { .. } => 0i64 }
+}
+
+priv fn two(n: i32) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// One entry in the journal's own protocol: `KEY=value` lines; a value with a newline in it goes
+/// as the key, a newline, its length in 64 bits, its bytes and a newline.
+pub fn entry(identifier: str, priority: u32, message: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    field(mut out, "SYSLOG_IDENTIFIER", identifier)
+    field(mut out, "PRIORITY", "$priority")
+    let end = message.len()
+    while end > 0 && message.byte(end - 1) == '\n' { end -= 1 }
+    field(mut out, "MESSAGE", message[0..end])
+    out
+}
+
+priv fn field(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_bytes(key)
+    if value.contains("\n") {
+        out.push_byte('\n')
+        out.push_u64_le(value.len())
+        out.push_bytes(value)
+    } else {
+        out.push_byte('=')
+        out.push_bytes(value)
+    }
+    out.push_byte('\n')
+}

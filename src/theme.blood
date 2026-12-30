@@ -1,0 +1,187 @@
+/// The colours follow the Omarchy theme. Omarchy keeps the active theme in
+/// `~/.local/state/omarchy/current/theme/`, a directory it swaps at every change, and describes the
+/// palette in `colors.toml` there. Its colours take the places the original gives them in
+/// libadwaita's palette. Without such a file these are Adwaita's own colours, dark or light as the
+/// desktop prefers.
+///
+/// The way from a palette to the interface's colours is from gliff's theme.rs
+/// (https://github.com/omacom/gliff), Copyright (c) 2026 Kevin McConnell, under the MIT license;
+/// see NOTICE.
+namespace omacam.theme
+
+/// 0xRRGGBB everywhere in this file.
+@derive(Copy, Eq)
+pub struct Palette {
+    pub dark: bool,
+    pub background: u32,
+    pub foreground: u32,
+    pub accent: u32,
+    pub dark_background: u32,
+    pub lighter_background: u32,
+    pub red: u32,
+    pub green: u32,
+    pub yellow: u32,
+}
+
+/// What the interface is drawn with: 0xAARRGGBB, not premultiplied.
+@derive(Copy, Eq)
+pub struct Theme {
+    pub dark: bool,
+    /// Switches, sliders, checked things; and what stands on them.
+    pub accent: u32,
+    pub on_accent: u32,
+    /// The settings sheet, the cards on it, and text on both.
+    pub sheet: u32,
+    pub card: u32,
+    pub text: u32,
+    pub popover: u32,
+    pub error: u32,
+}
+
+priv const BLACK: u32 = 0
+priv const WHITE: u32 = 0xffffff
+
+/// `#rrggbb` only, the form Omarchy's own colour maths wants.
+pub fn parse_color(s: str) -> Option<u32> {
+    if s.len() != 7 || s.byte(0) != '#' { return .None }
+    let v: u32 = 0
+    for i in 1u64..7u64 {
+        let c = s.byte(i)
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        v = v << 4 | d.to_u32()
+    }
+    .Some(v)
+}
+
+priv fn channel(c: u32, i: u32) -> u32 { c >> (16 - i * 8) & 255 }
+
+/// Part of the way to `other`, like Omarchy's mix_color.
+pub fn mix(c: u32, other: u32, amount: f32) -> u32 {
+    let out: u32 = 0
+    for i in 0u32..3u32 { out = out << 8 | (channel(c, i).to_f32() * (1.0 - amount) + channel(other, i).to_f32() * amount + 0.5).to_u32() }
+    out
+}
+
+/// Relative luminance, 0 to 1.
+pub fn luminance(c: u32) -> f32 {
+    let sum: f32 = 0.0
+    let weights: [f32; 3] = [0.2126, 0.7152, 0.0722]
+    for i in 0u32..3u32 {
+        let v = channel(c, i).to_f32() / 255.0
+        sum += weights[i.to_u64()] * (if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) })
+    }
+    sum
+}
+
+/// WCAG contrast, 1 to 21.
+priv fn contrast(a: u32, b: u32) -> f32 {
+    let x = luminance(a) + 0.05
+    let y = luminance(b) + 0.05
+    std.num.max(x, y) / std.num.min(x, y)
+}
+
+/// The text that reads best on a colour, from the two Adwaita uses on filled buttons: white, or
+/// near-black at 80 %.
+pub fn on(c: u32) -> u32 { if contrast(c, mix(c, 0x000006, 0.8)) > contrast(c, WHITE) { 0xcc000006 } else { 0xffffffff } }
+
+/// The palette, `.None` when the text lacks a usable background. `light`: the marker file
+/// `light.mode` of older themes is there.
+pub fn from_colors(text: str, light: bool) -> Option<Palette> {
+    let raw = parse_colors(text)
+    let background = color(raw, ["background", "bg", "color0"])?
+    let foreground = color(raw, ["foreground", "fg", "color7"]) ?? (if luminance(background) > 0.5 { BLACK } else { WHITE })
+    let mode = get(raw, "mode") ?? get(raw, "theme_type") ?? ""
+    let dark = match mode {
+        "light" => false,
+        "dark" => true,
+        _ => !light && channel(background, 0) + channel(background, 1) + channel(background, 2) <= 382,
+    }
+    .Some(Palette {
+        dark,
+        background,
+        foreground,
+        accent: color(raw, ["accent"]) ?? color(raw, ["blue", "color4"]) ?? 0x3584e4,
+        dark_background: color(raw, ["dark_background", "dark_bg"]) ?? mix(background, BLACK, 0.25),
+        lighter_background: color(raw, ["lighter_background", "lighter_bg"]) ?? background,
+        red: color(raw, ["red", "color1"]) ?? 0xe01b24,
+        green: color(raw, ["green", "color2"]) ?? 0x2ec27e,
+        yellow: color(raw, ["yellow", "color3"]) ?? 0xe5a50a,
+    })
+}
+
+priv fn get(raw: Vec<(str, str)>, key: str) -> Option<str> {
+    let i = raw.len()
+    while i > 0 {
+        i -= 1
+        if raw[i].0 == key { return .Some(raw[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn color(raw: Vec<(str, str)>, keys: [str]) -> Option<u32> {
+    for k in keys { if get(raw, k) is .Some(v) && parse_color(v) is .Some(c) { return .Some(c) } }
+    .None
+}
+
+/// One `key = value` a line, quotes taken off, anything after the closing quote dropped. Keys
+/// Omarchy would refuse are skipped.
+pub fn parse_colors(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in text.split("\n") {
+        let eq = line.find("=") catch { std.NotFound { .. } => continue }
+        let key = line[0..eq].clone().replace("\"", "").replace("'", "").replace(" ", "")
+        if key.is_empty() || !plain(key) { continue }
+        let rest: str = line[eq + 1..line.len()].clone()
+        let from = quote(rest, 0)
+        let value = if from < rest.len() { rest[from + 1..quote(rest, from + 1)].clone() } else { rest.trim().clone() }
+        out.push((key, value))
+    }
+    out
+}
+
+/// Letters, digits, dashes and underscores.
+priv fn plain(key: str) -> bool {
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+/// Where the next quote is, or the end.
+priv fn quote(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) != '"' && s.byte(i) != '\'' { i += 1 }
+    i
+}
+
+/// Adwaita's own colours.
+pub fn stock(dark: bool) -> Theme {
+    if dark { Theme { dark, accent: 0xff3584e4, on_accent: 0xffffffff, sheet: 0xff36363a, card: 0x14ffffff, text: 0xffffffff, popover: 0xff36363a, error: 0xffff938c } }
+    else { Theme { dark, accent: 0xff3584e4, on_accent: 0xffffffff, sheet: 0xfffafafb, card: 0xffffffff, text: 0xcc000006, popover: 0xffffffff, error: 0xffc30000 } }
+}
+
+pub fn Palette.theme(p: Palette) -> Theme {
+    let raised = 0xff000000 | p.lighter_background
+    Theme {
+        dark: p.dark,
+        accent: 0xff000000 | p.accent,
+        on_accent: on(p.accent),
+        // The original gives dialogs and cards the same colour; a card then shows by its shadow.
+        sheet: raised,
+        card: raised,
+        text: 0xff000000 | p.foreground,
+        popover: raised,
+        error: 0xff000000 | p.red,
+    }
+}
+
+/// Where Omarchy keeps the current theme's directory.
+pub fn omarchy_dir(home: str) -> str { "$home/.local/state/omarchy/current" }
+
+/// The palette of the current Omarchy theme.
+pub fn load(current: str) -> Option<Palette> needs { omacam.sys.Sys } {
+    let data = std.bytes.Bytes.new()
+    if !omacam.sys.read_path("$current/theme/colors.toml", mut data) { return .None }
+    from_colors(std.text.from_utf8_lossy(data.view_of()), omacam.sys.exists("$current/theme/light.mode"))
+}

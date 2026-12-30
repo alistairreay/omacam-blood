@@ -1,0 +1,48 @@
+/// How the phone is held, and what that does to the turn of a photo or a video.
+///
+/// The accelerometer (iio-sensor-proxy's `AccelerometerOrientation`) says which edge of the phone
+/// is up. Frames are first turned upright for a phone held in portrait
+/// (`omacam.lens.upright_clockwise`); held another way, the picture needs a further turn. A back
+/// camera turns with the phone, so the scene turns the other way in its frames and the fix turns
+/// with the phone: held with its left edge up (turned 90 degrees clockwise), the picture turns 90
+/// degrees clockwise more. The front camera faces the other way, so the same hold turns its
+/// (unmirrored) picture the opposite way.
+namespace omacam.orientation
+
+/// Which edge of the phone is up.
+@derive(Copy, Eq)
+pub enum Held {
+    /// Portrait, the top edge up (also when unknown or flat).
+    Normal,
+    /// Upside down.
+    BottomUp,
+    /// Landscape, turned 90 degrees clockwise: the left edge is up.
+    LeftUp,
+    /// Landscape, turned 90 degrees counter-clockwise: the right edge is up.
+    RightUp,
+}
+
+/// From iio-sensor-proxy's names; `.None` for "undefined", which it says when the phone lies flat.
+pub fn Held.from_sensor(name: str) -> Option<Held> {
+    match name {
+        "normal" => .Some(.Normal),
+        "bottom-up" => .Some(.BottomUp),
+        "left-up" => .Some(.LeftUp),
+        "right-up" => .Some(.RightUp),
+        _ => .None,
+    }
+}
+
+/// Clockwise degrees the phone is turned from portrait.
+pub fn Held.degrees(h: Held) -> u32 { match h { .Normal => 0, .LeftUp => 90, .BottomUp => 180, .RightUp => 270 } }
+
+pub fn Held.is_landscape(h: Held) -> bool { h == .LeftUp || h == .RightUp }
+
+/// The clockwise turn to add to a camera's portrait turn for a phone held as `held`.
+pub fn extra_turn(held: Held, front: bool) -> u32 {
+    let d = held.degrees()
+    if front { (360 - d) % 360 } else { d }
+}
+
+/// The whole clockwise turn of a frame whose portrait turn is `upright`.
+pub fn turn(upright: u32, held: Held, front: bool) -> u32 { (upright + extra_turn(held, front)) % 360 }

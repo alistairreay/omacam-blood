@@ -1,0 +1,146 @@
+/// Electronic video stabilization from the gyroscope.
+///
+/// The recording crops a margin off the view (`MARGIN`) and moves that crop with the shake: the
+/// gyroscope's rates, integrated, say how far the phone has turned since the last frame, and a
+/// turn of θ moves the scene by about f·θ on the sensor (f the focal length in pixels). The
+/// camera's intended path is the turn smoothed over `Config.smoothing`; what's left over is shake,
+/// and the crop follows it so the scene holds still. When the shake is bigger than the margin, the
+/// crop stops at the edge and the smoothed path is pulled along, so a deliberate pan goes through
+/// with a short lag instead of sticking.
+///
+/// Frames are matched to the gyroscope by time, both on the monotonic clock on the phone
+/// (`clock_offset` bridges two clocks). gs201's camera receiver stamps libcamera's SensorTimestamp
+/// at the end of the frame's DMA, so the middle of the exposure is about that, less half the
+/// readout (`Config.readout_us`) and half the exposure. The gyroscope's small bias (about -0.004
+/// rad/s at rest on the phone) adds up to a slow turn, which the smoothed path follows like a pan,
+/// so it leaves no lasting offset. Roll (turning about the lens's axis) would need a rotation, not
+/// a shift, and isn't corrected.
+///
+/// Axes are Android's, which the phone's sensor proxy reports: x to the right and y up the phone
+/// held in portrait, z out of the screen. A back camera looks along -z, so a turn about +y moves
+/// the scene right in the upright picture and a turn about +x moves it down.
+namespace omacam.stabilize
+
+/// The share of the view kept as margin for the shake: the recording shows 1 / (1 + MARGIN) of
+/// what the view would.
+pub const MARGIN: f64 = 0.10
+
+/// One gyroscope record: when, and the turn rates about x and y in radians a second (z, the roll,
+/// isn't used).
+@derive(Copy, Eq)
+pub struct Sample { pub t_ns: i64, pub x: f32, pub y: f32 }
+
+@derive(Copy, Eq)
+pub struct Config {
+    /// Time constant of the intended camera path, seconds.
+    pub smoothing: f64 = 0.5,
+    /// How long gyro records are kept, nanoseconds.
+    pub keep_ns: i64 = 2_000_000_000,
+    /// How long the sensor takes to read a frame out, microseconds (frame lines times line time):
+    /// an estimate for the 30 a second modes until measured per mode.
+    pub readout_us: i64 = 20_000,
+}
+
+/// The focal length over the upright picture's width and height: how far (as a share of each side)
+/// a turn of one radian moves the scene.
+pub fn focal_over_sides(focal_length_35mm: f64, picture_aspect: f64) -> (f64, f64) {
+    // 35 mm equivalents are by the diagonal: 43.27 mm.
+    let a = std.f64.max(picture_aspect, 1e-6)
+    let width = focal_length_35mm / 43.27 * (1.0 + 1.0 / (a * a)).sqrt()
+    (width, width * a)
+}
+
+/// The integrated turn about x and y up to a moment.
+@derive(Copy)
+priv struct Turn { t: i64, x: f64, y: f64 }
+
+pub struct Stabilizer {
+    pub config: Config = Config {},
+    /// Nanoseconds to add to a frame's timestamp to put it on the gyroscope's clock.
+    pub clock_offset: i64 = 0,
+    priv turns: std.VecDeque<Turn> = std.VecDeque.new<Turn>(),
+    /// The last record's rates about x and y.
+    priv rate: (f32, f32) = STILL,
+    /// The intended path (the smoothed turn), as of `t`.
+    priv smooth: Option<Turn> = .None,
+}
+
+priv const STILL: (f32, f32) = (0.0, 0.0)
+
+pub fn Stabilizer.new() -> Stabilizer { Stabilizer {} }
+
+/// How many records are held.
+pub fn Stabilizer.held(s: Stabilizer) -> u64 { s.turns.len() }
+
+/// A new gyroscope record, in time order; older ones are ignored.
+pub fn Stabilizer.push(mut s: Stabilizer, r: Sample) {
+    let next = Turn { t: r.t_ns, x: 0.0, y: 0.0 }
+    if s.turns.back() is .Some(last) {
+        if r.t_ns <= last.t { return }
+        let dt = (r.t_ns - last.t).to_f64() * 1e-9
+        // Trapezoids: the mean of the two rates over the gap.
+        next.x = last.x + (s.rate.0.to_f64() + r.x.to_f64()) / 2.0 * dt
+        next.y = last.y + (s.rate.1.to_f64() + r.y.to_f64()) / 2.0 * dt
+    }
+    s.turns.push_back(next)
+    s.rate = (r.x, r.y)
+    while s.turns.len() > 2 {
+        let first = if s.turns.front() is .Some(f) { f.t } else { r.t_ns }
+        if r.t_ns - first <= s.config.keep_ns { break }
+        let _ = s.turns.pop_front()
+    }
+}
+
+/// The turn at time `t` (gyro clock), interpolated; `.None` outside the records.
+priv fn Stabilizer.turn_at(s: Stabilizer, t: i64) -> Option<Turn> {
+    // From the back: frames are nearly as fresh as the records.
+    let after: Option<Turn> = .None
+    let i = s.turns.len()
+    while i > 0 {
+        i -= 1
+        let .Some(at) = s.turns.get(i) else { break }
+        if at.t >= t {
+            after = .Some(at)
+            continue
+        }
+        let .Some(b) = after else { return .None }
+        let f = (t - at.t).to_f64() / (b.t - at.t).to_f64()
+        return .Some(Turn { t, x: at.x + f * (b.x - at.x), y: at.y + f * (b.y - at.y) })
+    }
+    if after is .Some(b) && b.t == t { after } else { .None }
+}
+
+/// Where to move the view for a frame stamped `frame_ns` (the end of its readout, on the frame's
+/// clock) whose exposure lasted `exposure_us`, as a share of the upright picture (x right, y
+/// down), for a picture whose focal length over its sides is `focal` and a view `scale` times
+/// smaller than the picture (the zoom). (0, 0) when the records don't cover the frame: no
+/// gyroscope, or it lags.
+pub fn Stabilizer.correction(mut s: Stabilizer, frame_ns: i64, exposure_us: Option<i32>, focal: (f64, f64), scale: f64) -> (f64, f64) {
+    let mid = frame_ns + s.clock_offset - s.config.readout_us * 500 - (exposure_us ?? 0i32).to_i64() * 500
+    let .Some(turn) = s.turn_at(mid) else { return (0.0, 0.0) }
+    let path = s.smooth ?? turn
+    let dt = std.f64.max((mid - path.t).to_f64() * 1e-9, 0.0)
+    let alpha = 1.0 - std.f64.exp(-dt / s.config.smoothing)
+    path.t = mid
+    path.x += alpha * (turn.x - path.x)
+    path.y += alpha * (turn.y - path.y)
+    // The shake, in picture shares; the crop can move as far as the margin leaves room for. A turn
+    // about y moves the scene along x, about x along y.
+    let room = (1.0 - 1.0 / (1.0 + MARGIN)) / 2.0 / std.f64.max(scale, 1.0)
+    let across = (turn.y - path.y) * focal.0
+    let down = (turn.x - path.x) * focal.1
+    // Past the room, the path is pulled along so a pan isn't held back.
+    if across.abs() > room {
+        across = std.f64.copysign(room, across)
+        path.y = turn.y - across / focal.0
+    }
+    if down.abs() > room {
+        down = std.f64.copysign(room, down)
+        path.x = turn.x - down / focal.1
+    }
+    s.smooth = .Some(path)
+    (across, down)
+}
+
+/// Starts a new path (a new recording or another lens).
+pub fn Stabilizer.reset_path(mut s: Stabilizer) { s.smooth = .None }

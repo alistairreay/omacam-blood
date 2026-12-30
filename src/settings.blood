@@ -1,0 +1,205 @@
+/// The user's settings, kept in `~/.config/omacam/settings.toml`.
+///
+/// Every field has a default, and unknown or missing keys fall back to it, so a file from an older
+/// or newer omacam still loads. A file that can't be read is left alone (renamed aside) rather than
+/// lost. The file is the original omacam's: either program reads what the other wrote.
+namespace omacam.settings
+
+@derive(Copy, Eq)
+pub enum Aspect { Full, FourThree, SixteenNine, Square }
+/// Medium is half the width and height: a quarter of the pixels.
+@derive(Copy, Eq)
+pub enum Resolution { Full, Medium }
+@derive(Copy, Eq)
+pub enum Timer { Off, Three, Ten }
+@derive(Copy, Eq)
+pub enum Grid { Off, Thirds, Quarters }
+@derive(Copy, Eq)
+pub enum VideoResolution { FullHd, Hd }
+
+pub const ASPECTS: [Aspect; 4] = [.Full, .FourThree, .SixteenNine, .Square]
+pub const RESOLUTIONS: [Resolution; 2] = [.Full, .Medium]
+pub const TIMERS: [Timer; 3] = [.Off, .Three, .Ten]
+pub const GRIDS: [Grid; 3] = [.Off, .Thirds, .Quarters]
+pub const VIDEO_RESOLUTIONS: [VideoResolution; 2] = [.FullHd, .Hd]
+
+/// Width over height of an upright photo; `.None` for the whole frame.
+pub fn Aspect.portrait_ratio(a: Aspect) -> Option<f64> {
+    match a { .Full => .None, .FourThree => .Some(3.0 / 4.0), .SixteenNine => .Some(9.0 / 16.0), .Square => .Some(1.0) }
+}
+pub fn Aspect.label(a: Aspect) -> str { match a { .Full => "Full frame", .FourThree => "4:3", .SixteenNine => "16:9", .Square => "1:1" } }
+priv fn Aspect.key(a: Aspect) -> str { match a { .Full => "full", _ => a.label() } }
+pub fn Resolution.label(r: Resolution) -> str { match r { .Full => "Full", .Medium => "Medium (a quarter of the pixels)" } }
+priv fn Resolution.key(r: Resolution) -> str { match r { .Full => "full", .Medium => "medium" } }
+pub fn Timer.seconds(t: Timer) -> u32 { match t { .Off => 0, .Three => 3, .Ten => 10 } }
+pub fn Timer.label(t: Timer) -> str { match t { .Off => "Off", .Three => "3 seconds", .Ten => "10 seconds" } }
+priv fn Timer.key(t: Timer) -> str { match t { .Off => "off", .Three => "3s", .Ten => "10s" } }
+/// Fields a side; 0 for no grid.
+pub fn Grid.lines(g: Grid) -> u32 { match g { .Off => 0, .Thirds => 3, .Quarters => 4 } }
+pub fn Grid.label(g: Grid) -> str { match g { .Off => "Off", .Thirds => "3 × 3", .Quarters => "4 × 4" } }
+priv fn Grid.key(g: Grid) -> str { match g { .Off => "off", .Thirds => "3x3", .Quarters => "4x4" } }
+/// Width and height of the encoded frames, held sideways.
+pub fn VideoResolution.size(v: VideoResolution) -> (u32, u32) { match v { .FullHd => (1920, 1080), .Hd => (1280, 720) } }
+pub fn VideoResolution.label(v: VideoResolution) -> str { match v { .FullHd => "1080p", .Hd => "720p (lighter on the battery)" } }
+priv fn VideoResolution.key(v: VideoResolution) -> str { match v { .FullHd => "1080p", .Hd => "720p" } }
+
+/// The Pro panel's values set by hand, kept when `keep_pro` is on. White balance is a preset or
+/// kelvin, never gains.
+@derive(Copy, Eq)
+pub struct SavedPro {
+    pub shutter_us: Option<i32> = .None,
+    pub iso: Option<u32> = .None,
+    pub white_balance: Option<omacam.backend.Awb> = .None,
+    pub focus: Option<f32> = .None,
+}
+
+@derive(Eq)
+pub struct Settings {
+    pub aspect: Aspect = .Full,
+    pub resolution: Resolution = .Full,
+    /// 50 to 100.
+    pub jpeg_quality: u32 = 92,
+    pub timer: Timer = .Off,
+    pub grid: Grid = .Off,
+    /// Save the front camera's photos mirrored, as the preview shows them.
+    pub mirror_front: bool = true,
+    /// Location tags in photos and videos, from GeoClue.
+    pub location: bool = false,
+    pub shutter_sound: bool = true,
+    /// Where photos go; empty for the Pictures folder's `Camera`.
+    pub save_dir: str = "",
+    /// Volume keys take a photo while the camera has the keyboard's focus.
+    pub volume_shutter: bool = true,
+    pub tap_to_focus: bool = true,
+    pub debug_overlay: bool = false,
+    pub video_resolution: VideoResolution = .FullHd,
+    /// Keep the Pro panel's values for the next time.
+    pub keep_pro: bool = false,
+    pub pro: SavedPro = SavedPro {},
+    /// In dim light, show the telephoto's zoom with the main camera.
+    pub low_light: bool = true,
+    /// 30, or 60 where the lens's mode allows it.
+    pub video_fps: u32 = 30,
+    /// Steady videos with the gyroscope, where the phone has one.
+    pub stabilization: bool = true,
+    /// Photos are HDR bursts, merged and tone mapped.
+    pub hdr: bool = false,
+}
+
+/// Reads the file; defaults when it is missing. One that can't be read is moved to
+/// `settings.toml.bad`.
+pub fn load(path: str, log: omacam.log.Log) -> Settings needs { omacam.sys.Sys } {
+    let data = std.bytes.Bytes.new()
+    if !omacam.sys.read_path(path, mut data) { return Settings {} }
+    try { from_text(std.text.from_utf8_lossy(data.view_of()))? } catch {
+        omacam.toml.Bad { line, what } => {
+            log.warn("settings unreadable; using defaults path=$path error=line $line: $what")
+            let _ = omacam.sys.rename(path, "$path.bad")
+            Settings {}
+        }
+    }
+}
+
+/// The value among `keys`, or a complaint.
+priv fn pick(t: omacam.toml.Table, key: str, keys: [str]) -> Option<u64> fails { omacam.toml.Bad } {
+    let .Some(v) = t.text(key)? else { return .None }
+    for i in 0..keys.len() { if keys[i] == v { return .Some(i) } }
+    fail omacam.toml.Bad { line: t.line, what: "unknown $key \"$v\"" }
+}
+
+pub fn from_text(text: str) -> Settings fails { omacam.toml.Bad } {
+    let tables = omacam.toml.parse(text)?
+    let s = Settings {}
+    for t in tables {
+        if t.name.is_empty() {
+            if pick(t, "aspect", ["full", "4:3", "16:9", "1:1"])? is .Some(i) { s.aspect = ASPECTS[i] }
+            if pick(t, "resolution", ["full", "medium"])? is .Some(i) { s.resolution = RESOLUTIONS[i] }
+            if pick(t, "timer", ["off", "3s", "10s"])? is .Some(i) { s.timer = TIMERS[i] }
+            if pick(t, "grid", ["off", "3x3", "4x4"])? is .Some(i) { s.grid = GRIDS[i] }
+            if pick(t, "video_resolution", ["1080p", "720p"])? is .Some(i) { s.video_resolution = VIDEO_RESOLUTIONS[i] }
+            s.jpeg_quality = std.num.clamp(t.count("jpeg_quality")? ?? s.jpeg_quality, 50, 100)
+            s.video_fps = if (t.count("video_fps")? ?? 30) >= 60 { 60 } else { 30 }
+            s.save_dir = t.text("save_dir")? ?? ""
+            s.mirror_front = t.flag("mirror_front")? ?? s.mirror_front
+            s.location = t.flag("location")? ?? s.location
+            s.shutter_sound = t.flag("shutter_sound")? ?? s.shutter_sound
+            s.volume_shutter = t.flag("volume_shutter")? ?? s.volume_shutter
+            s.tap_to_focus = t.flag("tap_to_focus")? ?? s.tap_to_focus
+            s.debug_overlay = t.flag("debug_overlay")? ?? s.debug_overlay
+            s.keep_pro = t.flag("keep_pro")? ?? s.keep_pro
+            s.low_light = t.flag("low_light")? ?? s.low_light
+            s.stabilization = t.flag("stabilization")? ?? s.stabilization
+            s.hdr = t.flag("hdr")? ?? s.hdr
+        } else if t.name == "pro" {
+            if t.number("shutter_us")? is .Some(v) { s.pro.shutter_us = .Some(v.to_i32()) }
+            s.pro.iso = t.count("iso")?
+            if t.number("focus")? is .Some(v) { s.pro.focus = .Some(v.to_f32()) }
+            if pick(t, "white_balance", ["daylight", "cloudy", "incandescent", "fluorescent"])? is .Some(i) { s.pro.white_balance = .Some(.Preset(omacam.backend.PRESETS[i])) }
+        } else if t.name == "pro.white_balance" {
+            if t.count("kelvin")? is .Some(k) { s.pro.white_balance = .Some(.Kelvin(k)) }
+        }
+    }
+    s
+}
+
+pub fn Settings.to_text(s: Settings) -> str {
+    let out = "aspect = \"${s.aspect.key()}\"\nresolution = \"${s.resolution.key()}\"\njpeg_quality = ${std.num.clamp(s.jpeg_quality, 50, 100)}\n"
+    out.push("timer = \"${s.timer.key()}\"\ngrid = \"${s.grid.key()}\"\nmirror_front = ${s.mirror_front}\nlocation = ${s.location}\nshutter_sound = ${s.shutter_sound}\n")
+    if !s.save_dir.is_empty() { out.push("save_dir = ${omacam.toml.quoted(s.save_dir)}\n") }
+    out.push("volume_shutter = ${s.volume_shutter}\ntap_to_focus = ${s.tap_to_focus}\ndebug_overlay = ${s.debug_overlay}\n")
+    out.push("video_resolution = \"${s.video_resolution.key()}\"\nkeep_pro = ${s.keep_pro}\nlow_light = ${s.low_light}\nvideo_fps = ${if s.video_fps >= 60 { "60" } else { "30" }}\n")
+    out.push("stabilization = ${s.stabilization}\nhdr = ${s.hdr}\n\n[pro]\n")
+    if s.pro.shutter_us is .Some(v) { out.push("shutter_us = $v\n") }
+    if s.pro.iso is .Some(v) { out.push("iso = $v\n") }
+    if s.pro.white_balance is .Some(.Preset(p)) { out.push("white_balance = \"${p.label().lower()}\"\n") }
+    if s.pro.focus is .Some(v) { out.push("focus = ${real(v.to_f64())}\n") }
+    if s.pro.white_balance is .Some(.Kelvin(k)) { out.push("\n[pro.white_balance]\nkelvin = $k\n") }
+    out
+}
+
+/// A float with its point, as TOML wants it.
+priv fn real(v: f64) -> str {
+    let t = "$v"
+    if t.contains(".") || t.contains("e") { t } else { "$t.0" }
+}
+
+/// Writes the file whole or not at all.
+pub fn Settings.save(s: Settings, path: str) -> bool needs { omacam.sys.Sys } {
+    omacam.sys.make_dirs(omacam.sys.parent(path)) && omacam.sys.replace_file(path, s.to_text(), 0o644)
+}
+
+/// `~/.config/omacam/NAME`.
+pub fn config_file(name: str) -> str needs { std.sys.Env } {
+    "${omacam.sys.env("XDG_CONFIG_HOME", "${omacam.sys.env("HOME", "/")}/.config")}/omacam/$name"
+}
+
+/// A folder the desktop names in `user-dirs.dirs`, such as `PICTURES`, or `~/fallback`; and in it
+/// `Camera`.
+priv fn camera_dir(which: str, fallback: str) -> str needs { std.sys.Env, omacam.sys.Sys } {
+    let home = omacam.sys.env("HOME", "/")
+    let data = std.bytes.Bytes.new()
+    if omacam.sys.read_path("${omacam.sys.env("XDG_CONFIG_HOME", "$home/.config")}/user-dirs.dirs", mut data) {
+        if user_dir(std.text.from_utf8_lossy(data.view_of()), which, home) is .Some(d) { return "$d/Camera" }
+    }
+    "$home/$fallback/Camera"
+}
+
+/// `XDG_PICTURES_DIR="$HOME/Pictures"`: only absolute paths and those below `$HOME` count.
+pub fn user_dir(text: str, which: str, home: str) -> Option<str> {
+    let out: Option<str> = .None
+    for line in text.split("\n") {
+        let l = line.trim()
+        if !l.starts_with("XDG_${which}_DIR=\"") || !l.ends_with("\"") { continue }
+        let from = which.len() + 10
+        if l.len() <= from { continue }
+        let v: str = l[from..l.len() - 1].clone()
+        while v.len() > 1 && v.ends_with("/") { v = v[0..v.len() - 1].clone() }
+        if v.starts_with("$$HOME") { out = .Some("$home${v[5..v.len()]}") } else if v.starts_with("/") { out = .Some(v) }
+    }
+    out
+}
+
+/// Where photos are saved.
+pub fn Settings.photo_dir(s: Settings) -> str needs { std.sys.Env, omacam.sys.Sys } { if s.save_dir.is_empty() { camera_dir("PICTURES", "Pictures") } else { s.save_dir.clone() } }
+/// Where videos go: beside the photos' folder, as desktops keep them apart.
+pub fn video_dir() -> str needs { std.sys.Env, omacam.sys.Sys } { camera_dir("VIDEOS", "Videos") }

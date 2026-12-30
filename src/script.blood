@@ -1,0 +1,93 @@
+/// A small script that drives the program without touching it:
+/// `--script "wait 3; zoom 5; wait 2; shot /tmp/tele.png; quit"`.
+///
+/// Steps: `wait SECONDS`, `zoom Z` (as a preset button), `pinch Z` (as a pinch that ends at Z),
+/// `flip`, `shutter`, `tap U V` (on the picture), `settings PAGE` and `close-settings`,
+/// `mode night|photo|video`, `hdr on|off`, `pro on|off`, `pro-edit shutter|iso|wb|focus`,
+/// `pro-shutter MICROSECONDS`, `lock`, `ev N`, `hold normal|left|right|upside-down` (as if the
+/// accelerometer said so), `shot PATH` (the window as a PNG, drawn by the program itself, so it
+/// works with the panel off) and `quit`.
+namespace omacam.script
+
+@derive(Eq)
+pub enum Step {
+    /// In milliseconds.
+    Wait(i64),
+    Zoom(f64),
+    Pinch(f64),
+    Flip,
+    Shutter,
+    Shot(str),
+    /// The page: photo, video or advanced.
+    Settings(str),
+    CloseSettings,
+    Tap(f64, f64),
+    /// Night, photo or video.
+    Mode(str),
+    Hdr(bool),
+    Pro(bool),
+    ProEdit(str),
+    /// Microseconds; 0 for auto.
+    ProShutter(u32),
+    Lock,
+    Ev(f64),
+    Hold(omacam.orientation.Held),
+    Quit,
+}
+
+pub struct Wrong { pub message: str }
+
+priv fn number(s: str) -> Option<f64> {
+    let v = std.num.parse_f64(s) catch { std.Malformed { .. } => return .None }
+    if v.is_finite() { .Some(v) } else { .None }
+}
+
+/// A number that isn't negative.
+priv fn amount(name: str, arg: str) -> f64 fails { Wrong } {
+    if number(arg) is .Some(v) && v >= 0.0 { return v }
+    fail Wrong { message: "$name: needs a number, got \"$arg\"" }
+}
+
+priv fn switch(arg: str) -> Option<bool> { match arg { "on" => .Some(true), "off" => .Some(false), _ => .None } }
+
+pub fn parse(text: str) -> Vec<Step> fails { Wrong } {
+    let steps: Vec<Step> = []
+    for part in text.replace("\n", ";").split(";") {
+        let words = part.trim().split_whitespace()
+        if words.is_empty() { continue }
+        let name = words[0].clone()
+        let whole = part.trim()
+        let arg: str = whole[name.len()..whole.len()].trim().clone()
+        steps.push(match name {
+            "wait" => .Wait((amount(name, arg)? * 1000.0).to_i64()),
+            "zoom" => .Zoom(amount(name, arg)?),
+            "pinch" => .Pinch(amount(name, arg)?),
+            "flip" => .Flip,
+            "shutter" => .Shutter,
+            "shot" => if arg.is_empty() { fail Wrong { message: "shot: needs a path" } } else { .Shot(arg) },
+            "settings" => .Settings(if arg.is_empty() { "photo" } else { arg }),
+            "close-settings" => .CloseSettings,
+            "mode" => if arg == "night" || arg == "photo" || arg == "video" { .Mode(arg) } else { fail Wrong { message: "mode: night, photo or video, got \"$arg\"" } },
+            "hdr" => if switch(arg) is .Some(on) { .Hdr(on) } else { fail Wrong { message: "unknown step \"$name\"" } },
+            "pro" => if switch(arg) is .Some(on) { .Pro(on) } else { fail Wrong { message: "unknown step \"$name\"" } },
+            "pro-edit" => if arg == "shutter" || arg == "iso" || arg == "wb" || arg == "focus" { .ProEdit(arg) } else { fail Wrong { message: "unknown step \"$name\"" } },
+            "pro-shutter" => .ProShutter(std.num.min(amount(name, arg)?, 4294967295.0).to_u32()),
+            "lock" => .Lock,
+            "ev" => if number(arg) is .Some(v) { .Ev(v) } else { fail Wrong { message: "ev: a number, got \"$arg\"" } },
+            "tap" => {
+                if words.len() >= 3 && number(words[1]) is .Some(u) && number(words[2]) is .Some(v) && u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0 { .Tap(u, v) }
+                else { fail Wrong { message: "tap: needs two numbers in 0..1, got \"$arg\"" } }
+            },
+            "hold" => match arg {
+                "normal" => .Hold(.Normal),
+                "left" => .Hold(.LeftUp),
+                "right" => .Hold(.RightUp),
+                "upside-down" => .Hold(.BottomUp),
+                _ => fail Wrong { message: "unknown step \"$name\"" },
+            },
+            "quit" => .Quit,
+            _ => fail Wrong { message: "unknown step \"$name\"" },
+        })
+    }
+    steps
+}

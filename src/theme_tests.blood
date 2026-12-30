@@ -1,0 +1,56 @@
+/// Palettes, as the original's tests have them.
+namespace omacam.theme
+
+const CATPPUCCIN: str = "
+mode = \"dark\"
+
+accent = \"#89b4fa\"
+background = \"#1e1e2e\"
+dark_background = \"#161622\"
+lighter_background = \"#313244\"
+foreground = \"#cdd6f4\"
+red = \"#f38ba8\"
+yellow = \"#f9e2af\"
+green = \"#a6e3a1\"
+blue = \"#89b4fa\"
+"
+
+test "quoted values and comments behind them" {
+    let raw = parse_colors("accent = \"#644AC9\" # Purple\ncolor0 = '#FFFBEB'\n# comment = \"x\"\nbare = 12deg\n")
+    assert raw == [("accent", "#644AC9"), ("color0", "#FFFBEB"), ("bare", "12deg")]
+}
+
+test "a palette becomes the interface's colours" {
+    let .Some(p) = from_colors(CATPPUCCIN, false) else { assert false; return }
+    assert p.dark && p.accent == 0x89b4fa && p.dark_background == 0x161622 && p.lighter_background == 0x313244
+    let t = p.theme()
+    assert t.accent == 0xff89b4fa && t.on_accent == 0xcc000006 && t.card == 0xff313244 && t.text == 0xffcdd6f4
+}
+
+test "older themes and missing keys" {
+    let .Some(p) = from_colors("color0 = \"#202020\"\ncolor7 = \"#e0e0e0\"\ncolor4 = \"#5080ff\"\n", false) else { assert false; return }
+    assert p.background == 0x202020 && p.foreground == 0xe0e0e0 && p.accent == 0x5080ff && p.dark_background == mix(0x202020, 0, 0.25) && p.dark
+    assert from_colors("accent = \"#ff0000\"\n", false) is .None
+    assert from_colors("background = \"blue\"\n", false) is .None
+    assert from_colors("background = \"#a\u{e9}xxx\"\n", false) is .None
+}
+
+priv fn dark(text: str, marker: bool) -> bool { if from_colors(text, marker) is .Some(p) { p.dark } else { false } }
+
+test "dark or light: by the key, the marker, the background" {
+    assert !dark("background = \"#FFFBEB\"\nmode = \"light\"\n", false)
+    assert dark("background = \"#FFFBEB\"\nmode = \"dark\"\n", true)
+    assert !dark("background = \"#101010\"\n", true)
+    assert !dark("background = \"#FFFBEB\"\n", false)
+    assert dark("background = \"#1e1e2e\"\n", false)
+}
+
+test "text on a colour is what reads best" {
+    assert on(0x644ac9) == 0xffffffff
+    assert on(0xf9e2af) == 0xcc000006 && on(0x7aa2f7) == 0xcc000006 && on(0x999999) == 0xcc000006
+}
+
+test "wrong colours are refused" {
+    for s in ["#1e1e2e80", "#fff", "1e1e2e", "#ggg000"] { assert parse_color(s) is .None }
+    assert parse_color("#1E1e2E") == .Some(0x1e1e2e)
+}

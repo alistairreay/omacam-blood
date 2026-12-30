@@ -89,6 +89,8 @@ pub enum Awb {
 @derive(Copy, Eq)
 pub enum AwbPreset { Daylight, Cloudy, Incandescent, Fluorescent }
 
+pub const PRESETS: [AwbPreset; 4] = [.Daylight, .Cloudy, .Incandescent, .Fluorescent]
+
 /// The colour temperature a preset stands for, for cameras that take one but no presets.
 pub fn AwbPreset.kelvin(p: AwbPreset) -> u32 {
     match p { .Daylight => 5500, .Cloudy => 6500, .Incandescent => 2850, .Fluorescent => 4000 }

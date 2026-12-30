@@ -1,0 +1,116 @@
+/// A socket that carries descriptors beside its bytes, as Wayland and D-Bus use it.
+namespace omacam.wire
+
+/// Memory at a known address: a msghdr, its iovec, its control data, then the bytes.
+priv const PAGE: u64 = 69632
+priv const DATA: u64 = 4096
+priv const ROOM: u64 = 65536
+
+pub struct Wire {
+    pub fd: i32 = -1,
+    priv page: u64 = 0,
+    /// The other side went away, or there is no memory.
+    pub broken: bool = false,
+    /// Descriptors that came, oldest first. Whoever takes one closes it.
+    pub fds: Vec<i32> = [],
+}
+
+/// No connection.
+pub fn none() -> Wire { Wire {} }
+
+pub fn Wire.new(fd: i32) -> Wire needs { omacam.sys.Sys } {
+    let page = omacam.sys.map_pages(PAGE)
+    Wire { fd, page, broken: fd < 0 || page == 0 }
+}
+
+pub fn Wire.close(mut w: Wire) needs { omacam.sys.Sys } {
+    if w.fd >= 0 { let _ = omacam.sys.Sys.close(w.fd) }
+    if w.page != 0 { let _ = omacam.sys.Sys.munmap(w.page, PAGE) }
+    for f in w.fds { let _ = omacam.sys.Sys.close(f) }
+    w.fds.clear()
+    w.fd = -1
+    w.page = 0
+    w.broken = true
+}
+
+/// Sends all of it, waiting for room at most a second at a time.
+pub fn Wire.send(mut w: Wire, data: [u8]) needs { omacam.sys.Sys } {
+    let at: u64 = 0
+    while at < data.len() && !w.broken {
+        let n = omacam.sys.Sys.send(w.fd, data[at..data.len()], 0x4000) catch { std.os.Errno { code } => {
+            if code == omacam.sys.EAGAIN {
+                let p: [omacam.sys.PollFd; 1] = [omacam.sys.PollFd { fd: w.fd, events: omacam.sys.POLLOUT, revents: 0 }]
+                let _ = omacam.sys.Sys.poll(mut p, 1000) catch { std.os.Errno { .. } => 0i32 }
+            } else if code != omacam.sys.EINTR { w.broken = true }
+            0i64
+        } }
+        at += n.to_u64()
+    }
+}
+
+/// Writes the msghdr, with room for `control` bytes of descriptors, and its one iovec behind it.
+priv fn Wire.message_head(w: Wire, control: u64, bytes: u64) needs { omacam.sys.Sys } {
+    let head = omacam.sys.native([0, 0, w.page + 64, 1, w.page + 128, control, 0])
+    let part = omacam.sys.native([w.page + DATA, bytes])
+    let out = std.bytes.Bytes.new()
+    for v in head { out.push_u64_le(v) }
+    out.resize(64, 0)
+    for v in part { out.push_u64_le(v) }
+    let _ = omacam.sys.Sys.copy_to(w.page, out.view_of(), out.len())
+}
+
+/// Sends a short message along with a descriptor, which stays the caller's.
+pub fn Wire.send_with(mut w: Wire, data: [u8], fd: i32) needs { omacam.sys.Sys } {
+    if w.broken || data.len() > ROOM { return }
+    let word = omacam.sys.WORD
+    w.message_head(word * 2 + 8, data.len())
+    let control = std.bytes.Bytes.new()
+    control.push_u64_le(word + 12) // cmsg_len: the header and one descriptor
+    control.truncate(word)
+    control.push_u32_le(1) // SOL_SOCKET
+    control.push_u32_le(1) // SCM_RIGHTS
+    control.push_u32_le(fd.to_u32())
+    control.push_u32_le(0)
+    let _ = omacam.sys.Sys.copy_to(w.page + 128, control.view_of(), control.len())
+    let _ = omacam.sys.Sys.copy_to(w.page + DATA, data, data.len())
+    let n = omacam.sys.Sys.sendmsg(w.fd, w.page, 0x4000) catch { std.os.Errno { .. } => -1i64 }
+    if n != data.len().to_i64() { w.broken = true }
+}
+
+/// Adds what has come to `inbox`, without waiting. False when there was nothing.
+pub fn Wire.receive(mut w: Wire, mut inbox: std.bytes.Bytes) -> bool needs { omacam.sys.Sys } {
+    if w.broken { return false }
+    w.message_head(1024, ROOM)
+    let n = omacam.sys.Sys.recvmsg(w.fd, w.page, 0x40000000) catch { std.os.Errno { code } => { // close-on-exec
+        if code == omacam.sys.EAGAIN || code == omacam.sys.EINTR { return false }
+        0i64
+    } }
+    if n <= 0 { w.broken = true; return false }
+    let back: [u8; 1152] = [0; 1152]
+    let _ = omacam.sys.Sys.copy_from(mut back, w.page, 1152)
+    // A cmsghdr is its length, a word, then its level and its type.
+    let word = omacam.sys.WORD
+    let used = std.num.min(omacam.sys.native_at(back, word * 5), 1024)
+    let at: u64 = 0
+    while at + word + 8 <= used {
+        let len = omacam.sys.native_at(back, 128 + at)
+        if len < word + 8 || len > used - at { break }
+        if std.bytes.load_u32_le(back, 128 + at + word + 4) == 1 {
+            for i in 0..(len - word - 8) / 4 { w.fds.push(std.bytes.load_u32_le(back, 128 + at + word + 8 + i * 4).to_i32()) }
+        }
+        at += (len + word - 1) / word * word
+    }
+    let from = inbox.len()
+    inbox.resize(from + n.to_u64(), 0)
+    let _ = omacam.sys.Sys.copy_from(mut inbox.slice_mut(from, from + n.to_u64()), w.page + DATA, n.to_u64())
+    true
+}
+
+/// The oldest descriptor that came, or -1.
+pub fn Wire.take_fd(mut w: Wire) -> i32 {
+    if w.fds.is_empty() { return -1 }
+    let first = w.fds[0]
+    for i in 1..w.fds.len() { w.fds[i - 1] = w.fds[i] }
+    let _ = w.fds.try_pop()
+    first
+}

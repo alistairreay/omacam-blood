@@ -108,6 +108,7 @@ pub shareable extern service Sys {
     fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
     fn accept4(fd: i32, addr: std.ffi.CSize, len: std.ffi.CSize, flags: i32) -> i32 fails { std.os.Errno } = "accept4"
     fn unlinkat(dir: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat"
+    fn isatty(fd: i32) -> i32 = "isatty"
     fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
     /// 64-bit offsets on every machine.
     priv fn pread_c(fd: i32, mut buf: [u8], at: u64) -> std.ffi.CSsize fails { std.os.Errno } = "pread64"
@@ -341,3 +342,31 @@ pub fn map_pages(bytes: u64) -> u64 needs { Sys } {
 }
 
 pub fn epoch() -> i64 needs { Sys } { wall().0 }
+
+pub const SOCK_STREAM: i32 = 1
+pub const SOCK_DGRAM: i32 = 2
+
+/// A socket connected to a path (one that starts with 0 is an abstract name), which never
+/// blocks; -1 when nobody listens there.
+pub fn connect(path: str, kind: i32 = 1) -> i32 needs { Sys } {
+    let .Some((addr, len)) = unix_address(path) else { return -1 }
+    let fd = Sys.socket(1, kind | O_CLOEXEC | O_NONBLOCK, 0) catch { std.os.Errno { .. } => return -1 }
+    let rc = Sys.connect_unix(fd, addr, len) catch { std.os.Errno { .. } => -1i32 }
+    if rc != 0 {
+        let _ = Sys.close(fd)
+        return -1
+    }
+    fd
+}
+
+pub fn is_terminal(fd: i32) -> bool needs { Sys } { Sys.isatty(fd) == 1 }
+
+/// A program's own environment variable, unless it is empty.
+pub fn env(name: str, fallback: str = "") -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? fallback.clone() }
+
+/// The directory a path is in.
+pub fn parent(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    if i <= 1 { "/" } else { path[0..i - 1].clone() }
+}

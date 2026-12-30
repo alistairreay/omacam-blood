@@ -1,0 +1,325 @@
+/// What the phone's own services say, over the system bus: how it is held (iio-sensor-proxy's
+/// `net.hadess.SensorProxy`, which omamobile-sensors provides on the phone), its gyroscope for
+/// steady videos (`org.omamobile.SensorProxy.Gyro1` beside it), and where it is (GeoClue).
+///
+/// Nothing here waits: every call is sent and its answer read when it comes. Without a service the
+/// phone counts as held upright, videos aren't stabilized and photos carry no location.
+///
+/// GeoClue is asked only while location tags are on, as the desktop id `omacam` at the best
+/// accuracy. It answers a user's programs only while an authorization agent runs for that user;
+/// omacam's package lists `omacam` in GeoClue's configuration, so the agent isn't asked about it.
+namespace omacam.phone
+
+priv const SENSORS: str = "net.hadess.SensorProxy"
+priv const SENSORS_PATH: str = "/net/hadess/SensorProxy"
+priv const GYRO: str = "org.omamobile.SensorProxy.Gyro1"
+priv const GYRO_PATH: str = "/net/hadess/SensorProxy/Gyro"
+priv const GEOCLUE: str = "org.freedesktop.GeoClue2"
+priv const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+
+/// Bytes of a gyroscope record: the time in nanoseconds on the cameras' clock (u64), the turn
+/// rates about x, y and z in radians a second (f32), a counting number (u32).
+pub const RECORD: u64 = 24
+/// Records a second: several for each frame even at 60 a second.
+priv const RATE: u32 = 240
+/// A place older than this isn't written into a photo.
+pub const MAX_AGE_MS: i64 = 600_000
+/// The longest an answer of GeoClue may take.
+priv const PATIENCE_MS: i64 = 3000
+
+/// Where the phone is.
+@derive(Copy, Eq)
+pub struct Fix {
+    pub latitude: f64,
+    pub longitude: f64,
+    /// Metres above sea level, when known.
+    pub altitude: Option<f64> = .None,
+    /// Metres around it, or infinity.
+    pub accuracy: f64,
+    /// When it came, on the clock of `omacam.sys.now_ms`.
+    pub at: i64,
+}
+
+/// From GeoClue's properties; an altitude it doesn't know is the lowest number there is.
+pub fn fix_from(latitude: f64, longitude: f64, altitude: f64, accuracy: f64, at: i64) -> Option<Fix> {
+    if !latitude.is_finite() || !longitude.is_finite() || latitude.abs() > 90.0 || longitude.abs() > 180.0 { return .None }
+    .Some(Fix {
+        latitude,
+        longitude,
+        altitude: if altitude.is_finite() && altitude > -1.0e10 { .Some(altitude) } else { .None },
+        accuracy: if accuracy.is_finite() { accuracy } else { std.f64.INFINITY },
+        at,
+    })
+}
+
+@derive(Copy, Eq)
+enum Asked { Held, Claim, Gyro, GyroClaim, Client, Setup, Start, Place }
+
+pub struct Phone {
+    priv bus: omacam.bus.Bus,
+    priv log: omacam.log.Log,
+    priv asked: Vec<(u32, Asked)> = [],
+    /// How it is held; a flat phone keeps the last.
+    pub held: omacam.orientation.Held = .Normal,
+    priv claimed: bool = false,
+    /// It has a gyroscope whose stream this understands.
+    pub has_gyro: bool = false,
+    /// The claimed gyroscope's stream, or -1.
+    priv gyro: i32 = -1,
+    priv want_gyro: bool = false,
+    // GeoClue.
+    pub locating: bool = false,
+    priv client: str = "",
+    priv fix: Option<Fix> = .None,
+    /// When to give up on GeoClue; 0 for never.
+    priv until: i64 = 0,
+    /// Why there will be no location, for whoever takes it.
+    pub no_location: Option<str> = .None,
+}
+
+/// `address`: DBUS_SYSTEM_BUS_ADDRESS.
+pub fn open(address: str, log: omacam.log.Log) -> Phone needs { omacam.sys.Sys } {
+    let bus = omacam.bus.Bus.connect(if address.is_empty() { "unix:path=/run/dbus/system_bus_socket" } else { address })
+    let p = Phone { bus, log }
+    if p.bus.fd() < 0 { log.info("no accelerometer service"); return p }
+    p.bus.listen("sender='$SENSORS',path='$SENSORS_PATH',interface='$PROPERTIES',member='PropertiesChanged'")
+    p.properties(.Held, SENSORS, SENSORS_PATH, SENSORS)
+    p.properties(.Gyro, SENSORS, GYRO_PATH, GYRO)
+    p.bus.flush()
+    p
+}
+
+/// What to poll, or -1.
+pub fn Phone.fd(p: Phone) -> i32 { p.bus.fd() }
+
+priv fn Phone.properties(mut p: Phone, why: Asked, name: str, path: str, interface: str) {
+    let o = omacam.bus.Body.new()
+    o.text(interface)
+    p.asked.push((p.bus.call(name, path, PROPERTIES, "GetAll", "s", o), why))
+}
+
+/// Gives back what was claimed.
+pub fn Phone.close(mut p: Phone) needs { omacam.sys.Sys } {
+    p.release_gyro()
+    p.stop_locating()
+    if p.claimed { let _ = p.bus.call(SENSORS, SENSORS_PATH, SENSORS, "ReleaseAccelerometer", "", omacam.bus.Body.new(), omacam.bus.NO_ANSWER) }
+    p.bus.flush()
+    p.bus.close()
+}
+
+// ---- the gyroscope
+
+/// Asks for the gyroscope's stream, for a recording.
+pub fn Phone.claim_gyro(mut p: Phone) needs { omacam.sys.Sys } {
+    if !p.has_gyro || p.want_gyro { return }
+    p.want_gyro = true
+    let o = omacam.bus.Body.new()
+    o.number(RATE)
+    p.asked.push((p.bus.call(SENSORS, GYRO_PATH, GYRO, "ClaimGyroscope", "u", o), .GyroClaim))
+    p.bus.flush()
+}
+
+pub fn Phone.release_gyro(mut p: Phone) needs { omacam.sys.Sys } {
+    if !p.want_gyro { return }
+    p.want_gyro = false
+    if p.gyro >= 0 { let _ = omacam.sys.Sys.close(p.gyro) }
+    p.gyro = -1
+    let _ = p.bus.call(SENSORS, GYRO_PATH, GYRO, "ReleaseGyroscope", "", omacam.bus.Body.new(), omacam.bus.NO_ANSWER)
+    p.bus.flush()
+}
+
+/// Hands the turns since the last time to the stabilizer. Called for every frame, which is all
+/// the waking up the gyroscope costs: until then its records wait in the socket. False when there
+/// is no gyroscope.
+pub fn Phone.read_gyro(mut p: Phone, mut to: omacam.stabilize.Stabilizer) -> bool needs { omacam.sys.Sys } {
+    if p.gyro < 0 { return false }
+    let packet: [u8; 4096] = [0; 4096]
+    while true {
+        // One packet at a time: whole records.
+        let n = omacam.sys.Sys.read(p.gyro, mut packet) catch { std.os.Errno { code } => if code == omacam.sys.EINTR { continue } else { -1i64 } }
+        if n == 0 { let _ = omacam.sys.Sys.close(p.gyro); p.gyro = -1; return false } // the service went away
+        if n < 0 { return true }
+        for i in 0..n.to_u64() / RECORD { to.push(record(packet[i * RECORD..(i + 1) * RECORD])) }
+    }
+    true
+}
+
+/// One record.
+pub fn record(b: [u8]) -> omacam.stabilize.Sample {
+    let t = std.bytes.load_u32_le(b, 0).to_u64() | std.bytes.load_u32_le(b, 4).to_u64() << 32
+    omacam.stabilize.Sample { t_ns: (t & 0x7fff_ffff_ffff_ffff).to_i64(), x: std.f32.from_bits(std.bytes.load_u32_le(b, 8)), y: std.f32.from_bits(std.bytes.load_u32_le(b, 12)) }
+}
+
+// ---- the place
+
+/// Starts asking for places. Where it can't, `no_location` says why.
+pub fn Phone.start_locating(mut p: Phone, now: i64) needs { omacam.sys.Sys } {
+    if p.locating { return }
+    p.locating = true
+    p.until = now + PATIENCE_MS
+    if p.bus.fd() < 0 { p.fail_locating("no system bus"); return }
+    p.bus.listen("sender='$GEOCLUE',interface='$GEOCLUE.Client',member='LocationUpdated'")
+    p.asked.push((p.bus.call(GEOCLUE, "/org/freedesktop/GeoClue2/Manager", "$GEOCLUE.Manager", "GetClient", "", omacam.bus.Body.new()), .Client))
+    p.bus.flush()
+}
+
+pub fn Phone.stop_locating(mut p: Phone) needs { omacam.sys.Sys } {
+    if !p.locating { return }
+    p.locating = false
+    p.until = 0
+    p.fix = .None
+    if !p.client.is_empty() {
+        let _ = p.bus.call(GEOCLUE, p.client, "$GEOCLUE.Client", "Stop", "", omacam.bus.Body.new(), omacam.bus.NO_ANSWER)
+        p.bus.flush()
+        p.log.info("location tags: GeoClue stopped")
+    }
+    p.client = ""
+}
+
+priv fn Phone.fail_locating(mut p: Phone, why: str) {
+    p.locating = false
+    p.until = 0
+    p.client = ""
+    p.no_location = .Some(why.clone())
+}
+
+/// The last place, if it is recent enough to stand for where a photo is taken.
+pub fn Phone.place(p: Phone, now: i64) -> Option<Fix> {
+    if p.fix is .Some(f) && now - f.at <= MAX_AGE_MS { .Some(f) } else { .None }
+}
+
+/// When to call `tick`; 0 for never.
+pub fn Phone.due_at(p: Phone) -> i64 { p.until }
+
+/// Call when `due_at` has come.
+pub fn Phone.tick(mut p: Phone, now: i64) {
+    if p.until != 0 && now >= p.until { p.fail_locating("GeoClue doesn't answer") }
+}
+
+/// GeoClue's client is there: who asks, how exactly, and off it goes.
+priv fn Phone.set_up(mut p: Phone, client: str) {
+    p.client = client.clone()
+    for i in 0u32..3u32 {
+        let o = omacam.bus.Body.new()
+        o.text("$GEOCLUE.Client")
+        match i {
+            0 => { o.text("DesktopId"); o.variant("s"); o.text("omacam") },
+            1 => { o.text("RequestedAccuracyLevel"); o.variant("u"); o.number(8) }, // exact
+            // Every new place, however small the move: a photo should have the newest.
+            _ => { o.text("DistanceThreshold"); o.variant("u"); o.number(0) },
+        }
+        let serial = p.bus.call(GEOCLUE, client, PROPERTIES, "Set", "ssv", o)
+        if i < 2 { p.asked.push((serial, .Setup)) }
+    }
+    p.asked.push((p.bus.call(GEOCLUE, client, "$GEOCLUE.Client", "Start", "", omacam.bus.Body.new()), .Start))
+}
+
+// ---- what comes in
+
+/// Call when `fd` is readable. True when the phone is held another way now.
+pub fn Phone.receive(mut p: Phone, now: i64) -> bool needs { omacam.sys.Sys } {
+    let before = p.held
+    for m in p.bus.receive() {
+        if m.kind == omacam.bus.SIGNAL {
+            if m.member == "PropertiesChanged" && m.path == SENSORS_PATH {
+                let at: u64 = 0
+                let _ = omacam.bus.text(m.body, mut at)
+                p.read_held(m.body, mut at)
+            } else if m.member == "LocationUpdated" && m.path == p.client && p.locating {
+                let at: u64 = 0
+                let _ = omacam.bus.text(m.body, mut at)
+                let place = omacam.bus.text(m.body, mut at)
+                p.properties(.Place, GEOCLUE, place, "$GEOCLUE.Location")
+            }
+            continue
+        }
+        if m.kind != omacam.bus.ANSWER && m.kind != omacam.bus.ERROR { continue }
+        let i: u64 = 0
+        while i < p.asked.len() && p.asked[i].0 != m.reply_to { i += 1 }
+        if i == p.asked.len() { continue }
+        let why = p.asked[i].1
+        let _ = p.asked.swap_remove(i) ?? (0, .Setup)
+        p.answered(why, m.kind == omacam.bus.ANSWER, m.body, now)
+    }
+    p.bus.flush()
+    p.held != before
+}
+
+priv fn Phone.answered(mut p: Phone, why: Asked, ok: bool, body: [u8], now: i64) needs { omacam.sys.Sys } {
+    let at: u64 = 0
+    // What GeoClue says when it refuses.
+    let said = if ok { "" } else { omacam.bus.text(body, mut at) }
+    at = 0
+    match why {
+        .Held => {
+            if !ok { p.log.info("no accelerometer service"); return }
+            if !p.read_held(body, mut at) { p.log.info("no accelerometer"); return }
+            p.asked.push((p.bus.call(SENSORS, SENSORS_PATH, SENSORS, "ClaimAccelerometer", "", omacam.bus.Body.new()), .Claim))
+        },
+        .Claim => {
+            if ok { p.claimed = true; p.log.info("accelerometer claimed") } else { p.log.warn("accelerometer not claimed error=$said") }
+        },
+        .Gyro => {
+            let has = false
+            let fits = true
+            if ok {
+                omacam.bus.each(body, mut at) { name, value =>
+                    match value {
+                        .Number(v) => { if name == "HasGyroscope" { has = v != 0.0 } else if name == "RecordSize" { fits = fits && v == RECORD.to_f64() } },
+                        .Text(s) => if name == "TimestampClock" && s != "monotonic" { fits = false },
+                        .Nothing | .Other => {},
+                    }
+                }
+            }
+            p.has_gyro = has && fits
+            p.log.info("gyroscope has_gyro=${p.has_gyro}")
+        },
+        .GyroClaim => {
+            let fd = if ok { p.bus.take_fd() } else { -1 }
+            if !ok { p.log.warn("gyroscope not claimed error=$said") }
+            if fd < 0 { return }
+            if !p.want_gyro || p.gyro >= 0 { let _ = omacam.sys.Sys.close(fd); return }
+            let _ = omacam.sys.Sys.fcntl(fd, 4, omacam.sys.O_NONBLOCK) catch { std.os.Errno { .. } => 0i32 }
+            p.gyro = fd
+            let _ = omacam.bus.number(body, mut at) // which of the descriptors
+            p.log.info("gyroscope claimed rate=${omacam.bus.number(body, mut at)}")
+        },
+        .Client => {
+            if !p.locating { return }
+            if ok { p.set_up(omacam.bus.text(body, mut at)) } else { p.fail_locating("GeoClue gave no client: $said") }
+        },
+        .Setup => if !ok && p.locating { p.fail_locating("GeoClue client: $said") },
+        // Most often this fails because no agent runs for the user (the Location switch is off).
+        .Start => {
+            if !p.locating { return }
+            p.until = 0
+            if ok { p.log.info("location tags: GeoClue started") } else { p.fail_locating("GeoClue didn't start: $said") }
+        },
+        .Place => {
+            if !ok || !p.locating { return }
+            let v: [f64; 4] = [std.f64.NAN, std.f64.NAN, -1.0e300, std.f64.INFINITY]
+            omacam.bus.each(body, mut at) { name, value =>
+                if value is .Number(x) { match name { "Latitude" => v[0] = x, "Longitude" => v[1] = x, "Altitude" => v[2] = x, "Accuracy" => v[3] = x, _ => {} } }
+            }
+            if fix_from(v[0], v[1], v[2], v[3], now) is .Some(f) {
+                p.fix = .Some(f)
+                p.log.info("location fix accuracy_m=${f.accuracy.round()}")
+            }
+        },
+    }
+}
+
+/// Takes how the phone is held from a list of properties. True when it has an accelerometer.
+priv fn Phone.read_held(mut p: Phone, body: [u8], mut at: u64) -> bool {
+    let has = false
+    let held: Option<omacam.orientation.Held> = .None
+    omacam.bus.each(body, mut at) { name, value =>
+        match value {
+            .Number(v) => if name == "HasAccelerometer" { has = v != 0.0 },
+            .Text(s) => if name == "AccelerometerOrientation" { held = omacam.orientation.Held.from_sensor(s) },
+            .Nothing | .Other => {},
+        }
+    }
+    if held is .Some(h) { p.held = h }
+    has
+}
