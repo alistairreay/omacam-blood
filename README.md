@@ -38,8 +38,8 @@ folders, so either can take over from the other.
 Both ran on the same x86-64 virtual machine with four cores, a headless
 compositor, and four cameras that libcamera made up with the sizes and rates of
 the Pixel 7 Pro's. The viewfinder ran at 30 frames a second in both. CPU
-percentages are of one core. The program includes the
-bridge. The CPU for a frame includes the H.264 encoder, x264 in both.
+percentages are of one core. The program includes the bridge. The CPU for a
+frame includes the H.264 encoder, x264 in both.
 
 \* There was no GPU, so GTK drew in software. On a phone the GPU does that, and
 this number says nothing about it. Without the drawing, the original's camera
@@ -106,7 +106,8 @@ Not on a phone yet. On x86-64 the whole program ran, with a real compositor and
 with libcamera's made-up cameras: photos, Night, videos, all lenses, touch and
 keys. The gyroscope, the accelerometer and GeoClue were stand-ins. On aarch64
 and ARMv7 it ran under emulation and took photos and Night photos, the same as
-on x86-64 to the pixel. Videos were not tried there.
+on x86-64 to the pixel. Videos were not tried there. The tests also pass on an
+aarch64 machine, where the package is built.
 
 Not tried for lack of the hardware: real sensors and their autofocus,
 `--display dmabuf`, the encoder of the phone's video chip (V4L2), and sound from
