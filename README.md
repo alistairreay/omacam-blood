@@ -37,7 +37,8 @@ folders, so either can take over from the other.
 
 Both ran on the same x86-64 virtual machine with four cores, a headless
 compositor, and four cameras that libcamera made up with the sizes and rates of
-the Pixel 7 Pro's. CPU percentages are of one core. The program includes the
+the Pixel 7 Pro's. The viewfinder ran at 30 frames a second in both. CPU
+percentages are of one core. The program includes the
 bridge. The CPU for a frame includes the H.264 encoder, x264 in both.
 
 \* There was no GPU, so GTK drew in software. On a phone the GPU does that, and
@@ -149,6 +150,8 @@ original's, such as `--script "wait 2; zoom 5; shutter; wait 3; quit"`.
   phone on its side it stays on the screen.
 - JPEG files are written in strips, one per core, and have restart markers for
   it: some hundred bytes more for a photo of 12 MP.
+- A Night or HDR photo that is still being merged when the window closes is
+  saved first; the original loses it.
 - Merges use all cores, at low priority; the original leaves one free.
 - Rows near the lower edge of a merged photo get as many frames as the rest,
   also where the original leaves some out because of the picture's height.
