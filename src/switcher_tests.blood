@@ -1,0 +1,108 @@
+namespace omacam.switcher
+
+priv const MS: i64 = 1_000_000
+
+priv fn lens(i: u64) -> Option<Target> { .Some(Target { lens: .Some(i), camera: "lens$i" }) }
+
+priv fn started(a: Option<Action>) -> u64 { if a is .Some(x) && x is .Start(g) { g } else { 0 } }
+
+test "start, stream and first frame" {
+    let s = Switcher.new()
+    let g = started(s.request(lens(1), 0))
+    assert g > 0
+    assert s.is_switching()
+    assert s.on_frame(g, 0) == .Stale // not started yet
+    assert s.on_started(g) == .None
+    assert s.is_switching() // no frame yet
+    assert s.on_frame(g, 300 * MS) == .First
+    assert s.on_frame(g, 0) == .Current
+    assert !s.is_switching()
+    assert s.last_switch == .Some(300 * MS)
+}
+
+test "a switch starts the new lens and drops old frames" {
+    let s = Switcher.new()
+    let g1 = started(s.request(lens(1), 0))
+    let _ = s.on_started(g1)
+    let _ = s.on_frame(g1, 0)
+    let g2 = started(s.request(lens(2), 0))
+    assert g2 > g1
+    assert s.is_switching()
+    assert s.on_frame(g1, 0) == .Stale
+    let _ = s.on_started(g2)
+    assert s.on_frame(g2, 0) == .First
+    assert s.streaming() == .Some(g2)
+    assert s.target.lens == .Some(2)
+}
+
+test "requests during a start coalesce into one more start" {
+    let s = Switcher.new()
+    let g1 = started(s.request(lens(0), 0))
+    // A pinch passes through two more lenses while the first starts.
+    assert s.request(lens(1), 0) == .None
+    assert s.request(lens(2), 0) == .None
+    let g2 = started(s.on_started(g1))
+    assert g2 > g1
+    assert s.target.lens == .Some(2)
+    let _ = s.on_started(g2)
+    assert s.on_frame(g2, 0) == .First
+}
+
+test "asking for the streaming lens again costs nothing" {
+    let s = Switcher.new()
+    let g = started(s.request(lens(1), 0))
+    assert s.request(lens(2), 0) == .None
+    // Back to 1 before 1 even started: no further start.
+    assert s.request(lens(1), 0) == .None
+    assert s.on_started(g) == .None
+    assert s.request(lens(1), 0) == .None
+}
+
+test "stop and resume" {
+    let s = Switcher.new()
+    let g = started(s.request(lens(1), 0))
+    let _ = s.on_started(g)
+    assert s.request(.None, 0) == .Some(.Stop(g))
+    assert !s.is_switching()
+    // A resume while the stop is in flight waits for it.
+    assert s.request(lens(1), 0) == .None
+    assert started(s.on_stopped(g)) > g
+}
+
+test "a failed start keeps a newer wish" {
+    let s = Switcher.new()
+    let g = started(s.request(lens(1), 0))
+    assert s.request(lens(2), 0) == .None // waits for the start
+    assert started(s.on_error(.Some(g))) > g
+    assert s.wanted is .Some(w) && w.lens == .Some(2)
+}
+
+test "a stream the backend stops on its own starts again" {
+    let s = Switcher.new()
+    let g = started(s.request(lens(1), 0))
+    let _ = s.on_started(g)
+    // The camera went away and the backend stopped the stream: the wish still stands, so a new
+    // start goes out.
+    assert started(s.on_stopped(g)) > g
+    // An old generation's stop changes nothing.
+    assert s.on_stopped(g) == .None
+}
+
+test "errors go idle and ignore other generations" {
+    let s = Switcher.new()
+    let g = started(s.request(lens(1), 0))
+    assert s.on_error(.Some(g + 100)) == .None
+    assert s.wanted is .Some(_)
+    let _ = s.on_error(.Some(g))
+    assert !(s.wanted is .Some(_))
+    assert !s.is_switching()
+    // A retry starts a fresh generation.
+    assert started(s.request(lens(1), 0)) > g
+}
+
+test "still and preview of the same lens are different streams" {
+    let s = Switcher.new()
+    let g = started(s.request(lens(1), 0))
+    let _ = s.on_started(g)
+    assert started(s.request(.Some(Target { lens: .Some(1), camera: "lens1", purpose: .Still }), 0)) > g
+}

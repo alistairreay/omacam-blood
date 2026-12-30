@@ -1,0 +1,32 @@
+namespace omacam.orientation
+
+test "reads the sensor names" {
+    assert Held.from_sensor("left-up") == .Some(.LeftUp)
+    assert Held.from_sensor("right-up") == .Some(.RightUp)
+    assert Held.from_sensor("bottom-up") == .Some(.BottomUp)
+    assert Held.from_sensor("normal") == .Some(.Normal)
+    assert Held.from_sensor("undefined") == .None
+}
+
+test "back cameras turn with the phone" {
+    // The main camera: 270 clockwise for portrait.
+    assert turn(270, .Normal, false) == 270
+    assert turn(270, .LeftUp, false) == 0
+    assert turn(270, .RightUp, false) == 180
+    assert turn(270, .BottomUp, false) == 90
+    // The ultrawide: 90 for portrait.
+    assert turn(90, .LeftUp, false) == 180
+}
+
+test "the front camera turns the other way" {
+    assert turn(270, .Normal, true) == 270
+    assert turn(270, .LeftUp, true) == 180
+    assert turn(270, .RightUp, true) == 0
+    assert turn(270, .BottomUp, true) == 90
+}
+
+test "landscape is left or right up" {
+    assert Held.LeftUp.is_landscape()
+    assert Held.RightUp.is_landscape()
+    assert !Held.BottomUp.is_landscape()
+}

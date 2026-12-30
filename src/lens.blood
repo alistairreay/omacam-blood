@@ -1,0 +1,440 @@
+/// The lens table: what each camera is, how it relates to the others, and which modes to ask of it.
+///
+/// A table is a TOML file (`data/cheetah.toml`, for the Pixel 7 Pro, explains every key). It
+/// matches cameras by the library's id. Cameras the table doesn't know still work: the first back
+/// camera becomes the main one and the first front camera the selfie one, at the library's default
+/// mode.
+namespace omacam.lens
+
+/// What a camera does in the app.
+@derive(Copy, Eq)
+pub enum Role { Ultrawide, Main, Tele, Front }
+
+/// Which way the app looks.
+@derive(Copy, Eq)
+pub enum Facing { Back, Front }
+
+/// One camera.
+pub struct Lens {
+    pub role: Role,
+    pub name: str,
+    pub id: str,
+    /// Field of view relative to the main camera (the front camera's ladder is its own, so its
+    /// zoom is 1).
+    pub zoom: f64 = 1.0,
+    pub f_number: Option<f64> = .None,
+    pub focal_length_35mm: Option<u32> = .None,
+    /// The real focal length, millimetres.
+    pub focal_length_mm: Option<f64> = .None,
+    pub preview: Option<omacam.backend.Size> = .None,
+    pub still: Option<omacam.backend.Size> = .None,
+    /// A larger still mode for zoomed photos: a sensor that bins its whole-picture still (the main
+    /// camera's 12 megapixels out of 50) gives a crop more real pixels from its unbinned mode.
+    /// Used for a single photo at or past `zoom_still_from` times this lens's own field of view;
+    /// bursts keep the binned still.
+    pub zoom_still: Option<omacam.backend.Size> = .None,
+    pub zoom_still_from: f64 = DEFAULT_ZOOM_STILL_FROM,
+    /// `zoom_still` reads each 2x2 group of same-colour pixels as it sits (quad Bayer): the
+    /// software ISP can't debayer it, so the photo is taken from the raw frame and remosaiced.
+    pub zoom_still_quad_bayer: bool = false,
+    /// A larger preview mode for a zoomed view: a binned preview cropped 2x or 3x shows few real
+    /// pixels stretched over the screen. Streams at or past `zoom_preview_from` times this lens's
+    /// own field of view, at a lower frame rate.
+    pub zoom_preview: Option<omacam.backend.Size> = .None,
+    pub zoom_preview_from: f64 = DEFAULT_ZOOM_PREVIEW_FROM,
+    /// The table says it focuses, and the camera has autofocus.
+    pub autofocus: bool = false,
+    pub af_windows: bool = false,
+    pub crop_maximum: Option<omacam.backend.Rect> = .None,
+    pub caps: omacam.backend.Caps = omacam.backend.Caps {},
+    /// ISO at analog gain 1, for showing gain as ISO.
+    pub base_iso: f64 = DEFAULT_BASE_ISO,
+    pub mirror: bool = false,
+    /// The camera's Rotation in libcamera's sense, from the camera itself unless the table
+    /// overrides it. See `upright_clockwise`.
+    pub rotation: u32 = 0,
+    /// How much of the lens's whole field of view (its still mode's) the preview mode shows, along
+    /// the frame's width and height: a 16:9 mode of a 4:3 sensor keeps the width and crops the
+    /// height. From the table, else derived from the preview and still sizes.
+    pub coverage: (f64, f64) = WHOLE,
+    /// Where this lens's optical axis lands on the main camera's upright picture (0 to 1). The
+    /// lenses sit a centimetre or two apart, so a lens switch shifts the crop by the difference to
+    /// keep the subject still. The centre until calibrated.
+    pub axis: (f64, f64) = MIDDLE,
+    /// Draw a preview that covers less than the whole picture at its true size inside it. Off, it
+    /// fills the picture: see `shown_coverage`.
+    pub true_framing: bool = false,
+}
+
+priv const WHOLE: (f64, f64) = (1.0, 1.0)
+priv const MIDDLE: (f64, f64) = (0.5, 0.5)
+
+/// Highest zoom when the table doesn't say.
+pub const DEFAULT_MAX_ZOOM: f64 = 8.0
+/// ISO at gain 1 when the table doesn't say: phone sensors are about 50 at their base gain.
+pub const DEFAULT_BASE_ISO: f64 = 50.0
+/// A lens's own zoom from which its `zoom_still` is used when the table doesn't say: past 1.5 a
+/// crop of the binned still has under half its pixels, and the unbinned mode's crop has more.
+pub const DEFAULT_ZOOM_STILL_FROM: f64 = 1.5
+/// The same for its `zoom_preview`.
+pub const DEFAULT_ZOOM_PREVIEW_FROM: f64 = 1.5
+/// Highest digital zoom of the front camera.
+pub const FRONT_MAX_ZOOM: f64 = 4.0
+
+/// The coverage the preview is drawn with: its real one where it covers the lens's whole picture
+/// or the table asks for true framing; otherwise the whole picture, so the preview fills the view
+/// with no empty bands (the main camera's 16:9 preview until it has a 4:3 mode), at the cost of a
+/// tighter view than the photo's and a jump in framing at the switches to and from that lens.
+pub fn Lens.shown_coverage(l: Lens) -> (f64, f64) {
+    if l.true_framing || l.coverage.0 >= 0.999 && l.coverage.1 >= 0.999 { l.coverage } else { WHOLE }
+}
+
+/// Clockwise degrees that turn this camera's frames upright.
+pub fn Lens.upright_clockwise(l: Lens) -> u32 { upright_clockwise(l.rotation) }
+
+/// Clockwise degrees that turn a frame upright, for a camera whose libcamera `Rotation` is
+/// `rotation`. libcamera defines Rotation as the counter-clockwise difference between the sensor's
+/// reference system and the projected scene's, and says the image needs a correction of that many
+/// degrees counter-clockwise: 90 means 270 clockwise.
+pub fn upright_clockwise(rotation: u32) -> u32 { (360 - rotation % 360) % 360 }
+
+/// The share of a still mode's field of view that a preview mode shows, along the frame's width
+/// and height. Sensors bin by a whole factor and crop about the centre, so the binning factor is
+/// the still width over the preview width, rounded, and each side covers its binned size over the
+/// still's.
+pub fn derived_coverage(preview: Option<omacam.backend.Size>, still: Option<omacam.backend.Size>) -> (f64, f64) {
+    let .Some(p) = preview else { return WHOLE }
+    let .Some(s) = still else { return WHOLE }
+    if p.width == 0 || p.height == 0 || s.width == 0 || s.height == 0 { return WHOLE }
+    let bin = std.f64.max((s.width.to_f64() / p.width.to_f64()).round(), 1.0)
+    (
+        std.f64.min(p.width.to_f64() * bin / s.width.to_f64(), 1.0),
+        std.f64.min(p.height.to_f64() * bin / s.height.to_f64(), 1.0),
+    )
+}
+
+/// A lens as the table has it, before it meets its camera.
+@derive(Eq)
+priv struct Row {
+    role: Role,
+    /// `.None`: the camera's model.
+    name: Option<str>,
+    id: str,
+    zoom: f64,
+    f_number: Option<f64>,
+    focal_length_35mm: Option<u32>,
+    focal_length_mm: Option<f64>,
+    base_iso: f64,
+    preview: Option<omacam.backend.Size>,
+    still: Option<omacam.backend.Size>,
+    zoom_still: Option<omacam.backend.Size>,
+    zoom_still_from: f64,
+    zoom_still_quad_bayer: bool,
+    zoom_preview: Option<omacam.backend.Size>,
+    zoom_preview_from: f64,
+    autofocus: bool,
+    mirror: bool,
+    /// `.None`: the camera's own.
+    rotation: Option<u32>,
+    coverage: (f64, f64),
+    axis: (f64, f64),
+    true_framing: bool,
+}
+
+/// The lens table as written, before it meets the cameras.
+@derive(Eq)
+pub struct TableSpec {
+    priv max_zoom: f64 = DEFAULT_MAX_ZOOM,
+    priv rows: Vec<Row> = [],
+}
+
+/// An empty table: every camera gets a generic entry.
+pub fn TableSpec.empty() -> TableSpec { TableSpec {} }
+
+priv const KEYS: [str; 21] = [
+    "role", "name", "id", "zoom", "f_number", "focal_length_35mm", "focal_length_mm", "base_iso", "preview", "still",
+    "zoom_still", "zoom_still_from", "zoom_still_quad_bayer", "zoom_preview", "zoom_preview_from", "autofocus", "mirror",
+    "rotation", "coverage", "axis", "true_framing",
+]
+
+pub fn TableSpec.parse(text: str) -> TableSpec fails { omacam.toml.Bad } {
+    let spec = TableSpec {}
+    for t in omacam.toml.parse(text)? {
+        if t.name.is_empty() {
+            t.only(["device", "max_zoom"])?
+            let _ = t.text("device")?
+            spec.max_zoom = t.number("max_zoom")? ?? DEFAULT_MAX_ZOOM
+            if !(std.f64.is_finite(spec.max_zoom) && spec.max_zoom >= 1.0) { fail omacam.toml.Bad { line: t.line, what: "max_zoom must be >= 1" } }
+        } else if t.name == "lens" && t.repeated {
+            spec.rows.push(row(t)?)
+        } else {
+            fail omacam.toml.Bad { line: t.line, what: "unknown table [${t.name}]" }
+        }
+    }
+    spec
+}
+
+priv fn row(t: omacam.toml.Table) -> Row fails { omacam.toml.Bad } {
+    t.only(KEYS)?
+    let .Some(word) = t.text("role")? else { fail omacam.toml.Bad { line: t.line, what: "this lens has no role" } }
+    let role: Role = match word {
+        "ultrawide" => .Ultrawide,
+        "main" => .Main,
+        "tele" => .Tele,
+        "front" => .Front,
+        _ => fail omacam.toml.Bad { line: t.line, what: "role must be main, ultrawide, tele or front, not \"$word\"" },
+    }
+    let .Some(id) = t.text("id")? else { fail omacam.toml.Bad { line: t.line, what: "this lens has no id" } }
+    let .Some(zoom) = t.number("zoom")? else { fail omacam.toml.Bad { line: t.line, what: "$id: no zoom" } }
+    let preview = size(t.counts("preview")?)
+    let still = size(t.counts("still")?)
+    let r = Row {
+        role, name: t.text("name")?, id, zoom,
+        f_number: t.number("f_number")?,
+        focal_length_35mm: t.count("focal_length_35mm")?,
+        focal_length_mm: t.number("focal_length_mm")?,
+        base_iso: t.number("base_iso")? ?? DEFAULT_BASE_ISO,
+        preview, still,
+        zoom_still: size(t.counts("zoom_still")?),
+        zoom_still_from: t.number("zoom_still_from")? ?? DEFAULT_ZOOM_STILL_FROM,
+        zoom_still_quad_bayer: t.flag("zoom_still_quad_bayer")? ?? false,
+        zoom_preview: size(t.counts("zoom_preview")?),
+        zoom_preview_from: t.number("zoom_preview_from")? ?? DEFAULT_ZOOM_PREVIEW_FROM,
+        autofocus: t.flag("autofocus")? ?? false,
+        mirror: t.flag("mirror")? ?? false,
+        rotation: t.count("rotation")?,
+        coverage: t.numbers("coverage")? ?? derived_coverage(preview, still),
+        axis: t.numbers("axis")? ?? MIDDLE,
+        true_framing: t.flag("true_framing")? ?? false,
+    }
+    // Written so that a NaN fails each of them.
+    let wrong: str = if !(r.zoom > 0.0 && std.f64.is_finite(r.zoom)) {
+        "zoom must be > 0"
+    } else if !(r.coverage.0 > 0.0 && r.coverage.0 <= 1.0 && r.coverage.1 > 0.0 && r.coverage.1 <= 1.0) {
+        "coverage must be in (0, 1]"
+    } else if !(r.axis.0 >= 0.0 && r.axis.0 <= 1.0 && r.axis.1 >= 0.0 && r.axis.1 <= 1.0) {
+        "axis must be in [0, 1]"
+    } else if !(r.zoom_still_from >= 1.0 && std.f64.is_finite(r.zoom_still_from)) {
+        "zoom_still_from must be >= 1"
+    } else if !(r.zoom_preview_from >= 1.0 && std.f64.is_finite(r.zoom_preview_from)) {
+        "zoom_preview_from must be >= 1"
+    } else if r.rotation is .Some(d) && (d % 90 != 0 || d >= 360) {
+        "rotation must be 0, 90, 180 or 270"
+    } else { "" }
+    if !wrong.is_empty() { fail omacam.toml.Bad { line: t.line, what: "${r.id}: $wrong" } }
+    r
+}
+
+priv fn size(pair: Option<(u32, u32)>) -> Option<omacam.backend.Size> {
+    if pair is .Some(p) { .Some(omacam.backend.size(p.0, p.1)) } else { .None }
+}
+
+/// The built-in table for the device whose device tree has these `compatible` strings (the Pixel 7
+/// Pro's when none matches).
+pub fn TableSpec.builtin(compatible: [str]) -> TableSpec {
+    let text = CHEETAH
+    for c in compatible { if c == "google,zumapro-tegu" { text = TEGU } }
+    for c in compatible { if c == "google,zumapro-komodo" { text = KOMODO } }
+    TableSpec.parse(text) catch { omacam.toml.Bad { .. } => TableSpec {} }
+}
+
+/// Matches the table against the cameras present.
+pub fn TableSpec.resolve(spec: TableSpec, cameras: [omacam.backend.CameraInfo]) -> LensTable {
+    let out = LensTable { max_zoom: spec.max_zoom }
+    for cam in cameras {
+        for e in spec.rows {
+            if e.id != cam.id { continue }
+            out.lenses.push(Lens {
+                role: e.role, name: e.name.clone() ?? cam.model.clone(), id: cam.id.clone(), zoom: e.zoom,
+                f_number: e.f_number, focal_length_35mm: e.focal_length_35mm, focal_length_mm: e.focal_length_mm,
+                preview: e.preview, still: e.still,
+                zoom_still: e.zoom_still, zoom_still_from: e.zoom_still_from, zoom_still_quad_bayer: e.zoom_still_quad_bayer,
+                zoom_preview: e.zoom_preview, zoom_preview_from: e.zoom_preview_from,
+                autofocus: e.autofocus && cam.autofocus, af_windows: cam.af_windows, crop_maximum: cam.crop_maximum,
+                caps: cam.caps, base_iso: e.base_iso, mirror: e.mirror, rotation: e.rotation ?? cam.rotation % 360,
+                coverage: e.coverage, axis: e.axis, true_framing: e.true_framing,
+            })
+            break
+        }
+    }
+    // Cameras the table doesn't know: one main and one front, at most.
+    for cam in cameras {
+        if out.index_of(cam.id) is .Some(_) { continue }
+        let role: Role = if cam.location == .Front { .Front } else { .Main }
+        if out.by_role(role) is .Some(_) { continue }
+        out.lenses.push(Lens {
+            role, name: cam.model.clone(), id: cam.id.clone(),
+            autofocus: cam.autofocus, af_windows: cam.af_windows, crop_maximum: cam.crop_maximum,
+            caps: cam.caps, mirror: role == .Front, rotation: cam.rotation % 360,
+        })
+    }
+    out
+}
+
+/// The lenses present on this device.
+pub struct LensTable {
+    pub lenses: Vec<Lens> = [],
+    priv max_zoom: f64 = DEFAULT_MAX_ZOOM,
+}
+
+pub fn LensTable.index_of(t: LensTable, id: str) -> Option<u64> {
+    for i in 0..t.lenses.len() { if t.lenses[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn LensTable.by_role(t: LensTable, role: Role) -> Option<u64> {
+    for i in 0..t.lenses.len() { if t.lenses[i].role == role { return .Some(i) } }
+    .None
+}
+
+pub fn LensTable.has(t: LensTable, facing: Facing) -> bool {
+    for l in t.lenses { if (l.role == .Front) == (facing == .Front) { return true } }
+    false
+}
+
+/// The lenses of one side, ordered by zoom: indices into `lenses`.
+pub fn LensTable.ladder(t: LensTable, facing: Facing) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..t.lenses.len() {
+        if (t.lenses[i].role == .Front) != (facing == .Front) { continue }
+        let at = out.len()
+        while at > 0 && t.lenses[out[at - 1]].zoom > t.lenses[i].zoom { at -= 1 }
+        out.insert(at, i) ?? ()
+    }
+    out
+}
+
+pub fn LensTable.max_zoom(t: LensTable, facing: Facing) -> f64 { if facing == .Front { FRONT_MAX_ZOOM } else { t.max_zoom } }
+
+// The built-in tables: data/*.toml without their comments. A test holds them to those files.
+
+/// For the Pixel 7 Pro.
+pub const CHEETAH: str = """
+    device = "cheetah"
+    max_zoom = 15.0
+    [[lens]]
+    role = "main"
+    name = "Main"
+    id = "/base/soc@0/usi@109000c0/i2c@10900000/camera-sensor@3d"
+    zoom = 1.0
+    f_number = 1.85
+    focal_length_35mm = 25
+    focal_length_mm = 7.05
+    base_iso = 50
+    preview = [2016, 1136]
+    still = [4080, 3072]
+    autofocus = true
+    [[lens]]
+    role = "ultrawide"
+    name = "Ultrawide"
+    id = "/base/soc@0/usi@109200c0/i2c@10920000/camera-sensor@1a"
+    zoom = 0.45
+    f_number = 2.2
+    focal_length_35mm = 11
+    focal_length_mm = 1.61
+    base_iso = 50
+    preview = [2016, 1508]
+    still = [4032, 3016]
+    autofocus = true
+    [[lens]]
+    role = "tele"
+    name = "Telephoto"
+    id = "/base/soc@0/usi@109300c0/i2c@10930000/camera-sensor@2d"
+    zoom = 4.78
+    f_number = 3.5
+    focal_length_35mm = 119
+    focal_length_mm = 19.26
+    base_iso = 50
+    preview = [2016, 1512]
+    still = [4032, 3024]
+    autofocus = false
+    [[lens]]
+    role = "front"
+    name = "Front"
+    id = "/base/soc@0/usi@109100c0/i2c@10910000/camera-sensor@10"
+    zoom = 1.0
+    f_number = 2.2
+    focal_length_35mm = 21
+    focal_length_mm = 2.74
+    base_iso = 50
+    preview = [1912, 1368]
+    still = [3840, 2736]
+    autofocus = false
+    mirror = true
+    """
+
+/// For the Pixel 9a.
+pub const TEGU: str = """
+    device = "tegu"
+    max_zoom = 8.0
+    [[lens]]
+    role = "main"
+    name = "Main"
+    id = "/base/soc/usi@108c00c0/i2c@108c0000/camera@56"
+    zoom = 1.0
+    f_number = 1.7
+    focal_length_35mm = 25
+    preview = [2000, 1500]
+    still = [4000, 3000]
+    autofocus = false
+    [[lens]]
+    role = "ultrawide"
+    name = "Ultrawide"
+    id = "/base/soc/usi@108900c0/i2c@10890000/camera@1a"
+    zoom = 0.5
+    f_number = 2.2
+    focal_length_35mm = 12
+    preview = [2104, 1536]
+    still = [4208, 3072]
+    autofocus = false
+    [[lens]]
+    role = "front"
+    name = "Front"
+    id = "/base/soc/usi@108a00c0/i2c@108a0000/camera@1a"
+    zoom = 1.0
+    f_number = 2.2
+    focal_length_35mm = 19
+    preview = [2104, 1536]
+    still = [4208, 3072]
+    autofocus = false
+    mirror = true
+    """
+
+/// For the Pixel 9 Pro XL.
+pub const KOMODO: str = """
+    device = "komodo"
+    max_zoom = 8.0
+    [[lens]]
+    role = "main"
+    name = "Main"
+    id = "/base/soc/usi@108c00c0/i2c@108c0000/camera@3d"
+    zoom = 1.0
+    preview = [2024, 1536]
+    still = [4072, 3072]
+    autofocus = true
+    zoom_still = [8160, 6144]
+    zoom_still_quad_bayer = true
+    zoom_preview = [4072, 3072]
+    [[lens]]
+    role = "ultrawide"
+    name = "Ultrawide"
+    id = "/base/soc/usi@108900c0/i2c@10890000/camera@1a"
+    zoom = 0.5
+    preview = [2008, 1512]
+    still = [4024, 3024]
+    autofocus = false
+    [[lens]]
+    role = "front"
+    name = "Front"
+    id = "/base/soc/usi@108a00c0/i2c@108a0000/camera@1a"
+    zoom = 1.0
+    autofocus = false
+    mirror = true
+    rotation = 270
+    [[lens]]
+    role = "tele"
+    name = "Telephoto"
+    id = "/base/soc/usi@108800c0/i2c@10880000/camera@33"
+    zoom = 5.0
+    autofocus = false
+    """

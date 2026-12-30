@@ -1,0 +1,30 @@
+/// Carrying exposure from one camera to the next at a lens switch, so the new camera's first
+/// frames start near the right brightness instead of at its algorithm's default.
+///
+/// The light a pixel collects scales with exposure time and with the aperture's area, 1/N². So to
+/// keep the image as bright through a lens with f-number N_new, exposure times gain must grow by
+/// (N_new/N_old)². Time is kept under the frame budget, and the rest goes to gain.
+namespace omacam.exposure
+
+/// Exposure as time and analog gain.
+@derive(Copy, Eq)
+pub struct Exposure { pub time_us: f64, pub gain: f64 }
+
+/// Limits of the camera the exposure moves to.
+@derive(Copy, Eq)
+pub struct Limits {
+    /// The longest exposure that keeps the frame rate: 30 frames a second.
+    pub max_time_us: f64 = 33_333.0,
+    pub min_time_us: f64 = 100.0,
+    pub max_gain: f64 = 16.0,
+}
+
+/// The exposure for the new camera. `sensitivity` is any further measured ratio of the new
+/// sensor's response to the old one's (1 when unknown).
+pub fn transfer(old: Exposure, f_old: f64, f_new: f64, sensitivity: f64, limits: Limits) -> Exposure {
+    let stop = f_new / f_old
+    let ratio = stop * stop / std.f64.max(sensitivity, std.f64.EPSILON)
+    let total = old.time_us * std.f64.max(old.gain, 1.0) * ratio
+    let time_us = std.f64.clamp(total, limits.min_time_us, limits.max_time_us)
+    Exposure { time_us, gain: std.f64.clamp(total / time_us, 1.0, limits.max_gain) }
+}

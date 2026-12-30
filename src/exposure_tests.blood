@@ -1,0 +1,32 @@
+namespace omacam.exposure
+
+priv fn close(a: f64, b: f64) -> bool { (a - b).abs() < 1e-6 * std.f64.max(b.abs(), 1.0) }
+
+test "main to tele needs 3.6 times the light" {
+    // f/1.85 main to f/3.5 tele: (3.5/1.85)² = 3.579
+    let new = transfer(Exposure { time_us: 5_000.0, gain: 2.0 }, 1.85, 3.5, 1.0, Limits {})
+    assert close(new.time_us * new.gain, 10_000.0 * 3.5 * 3.5 / (1.85 * 1.85))
+    assert close(new.time_us, 33_333.0) // time fills the frame first
+}
+
+test "time stays under the frame budget and the rest is gain" {
+    let new = transfer(Exposure { time_us: 30_000.0, gain: 4.0 }, 1.85, 2.2, 1.0, Limits {})
+    assert close(new.time_us, 33_333.0)
+    assert new.gain > 4.0 && new.gain < 16.0
+}
+
+test "gain is clamped at the ceiling" {
+    let new = transfer(Exposure { time_us: 33_000.0, gain: 15.0 }, 1.85, 3.5, 1.0, Limits {})
+    assert new.gain == 16.0
+}
+
+test "a brighter lens shortens the exposure before the gain drops to 1" {
+    let new = transfer(Exposure { time_us: 10_000.0, gain: 1.0 }, 3.5, 1.85, 1.0, Limits {})
+    assert new.gain == 1.0
+    assert close(new.time_us, 10_000.0 * (1.85 / 3.5) * (1.85 / 3.5))
+}
+
+test "sensitivity divides the needed light" {
+    let new = transfer(Exposure { time_us: 1_000.0, gain: 1.0 }, 2.0, 2.0, 2.0, Limits {})
+    assert close(new.time_us, 500.0)
+}

@@ -1,0 +1,855 @@
+namespace omacam.controller
+
+priv const MS: i64 = 1_000_000
+
+priv fn cameras() -> Vec<omacam.backend.CameraInfo> {
+    [
+        omacam.backend.CameraInfo { id: "main", rotation: 90, model: "sensor", autofocus: true },
+        omacam.backend.CameraInfo { id: "uw", rotation: 270, model: "sensor", autofocus: true },
+        omacam.backend.CameraInfo { id: "tele", rotation: 90, model: "sensor", autofocus: true },
+        omacam.backend.CameraInfo { id: "front", location: .Front, rotation: 90, model: "sensor", autofocus: true },
+    ]
+}
+
+/// The same cameras, able to focus on a window.
+priv fn focusing() -> Vec<omacam.backend.CameraInfo> {
+    let cams = cameras()
+    for c in mut cams { c.af_windows = true; c.crop_maximum = .Some(omacam.backend.Rect { width: 4080, height: 3072 }) }
+    cams
+}
+
+/// The same cameras, taking everything by hand.
+priv fn by_hand() -> Vec<omacam.backend.CameraInfo> {
+    let cams = cameras()
+    for c in mut cams {
+        c.caps = omacam.backend.Caps {
+            ev: .Some((-8.0, 8.0)), exposure_time: .Some((100, 66_000)), gain: .Some((1.0, 16.0)), manual_exposure: true,
+            awb_modes: true, color_temperature: .Some((2500, 7500)), lens_position: .Some((0.0, 1.0)),
+        }
+    }
+    cams
+}
+
+priv const TABLE: str = """
+    max_zoom = 15.0
+    [[lens]]
+    role = "main"
+    id = "main"
+    zoom = 1.0
+    f_number = 1.85
+    preview = [2016, 1136]
+    still = [4080, 3072]
+    autofocus = true
+    [[lens]]
+    role = "ultrawide"
+    id = "uw"
+    zoom = 0.45
+    f_number = 2.2
+    preview = [2016, 1508]
+    [[lens]]
+    role = "tele"
+    id = "tele"
+    zoom = 4.78
+    f_number = 3.5
+    preview = [2016, 1512]
+    [[lens]]
+    role = "front"
+    id = "front"
+    zoom = 1.0
+    mirror = true
+    """
+
+/// The main camera with a 50 megapixel unbinned mode for zoomed photos.
+priv const ZOOM_STILL: str = """
+    max_zoom = 15.0
+    [[lens]]
+    role = "main"
+    id = "main"
+    zoom = 1.0
+    preview = [2016, 1136]
+    still = [4080, 3072]
+    zoom_still = [8160, 6144]
+    zoom_still_quad_bayer = true
+    [[lens]]
+    role = "tele"
+    id = "tele"
+    zoom = 4.78
+    preview = [2016, 1512]
+    """
+
+priv fn table(text: str) -> omacam.lens.TableSpec { omacam.lens.TableSpec.parse(text) catch { omacam.toml.Bad { .. } => omacam.lens.TableSpec.empty() } }
+
+priv fn standard() -> Controller { Controller.new(table(TABLE), cameras(), Options {}) }
+
+priv fn with(cams: Vec<omacam.backend.CameraInfo>) -> Controller { Controller.new(table(TABLE), cams, Options {}) }
+
+priv fn px(width: u32, height: u32) -> Option<omacam.backend.Size> { .Some(omacam.backend.size(width, height)) }
+
+/// What the controller said since the last look, without log lines and frames given back.
+priv fn said(mut c: Controller) -> Vec<Output> {
+    let out: Vec<Output> = []
+    for o in move std.mem.take(mut c.out) {
+        match move o { .Dropped(_) | .Log(_) => {}, other => out.push(other) }
+    }
+    out
+}
+
+priv fn commands_in(move out: Vec<Output>) -> Vec<omacam.backend.Command> {
+    let cmds: Vec<omacam.backend.Command> = []
+    for o in move out { if move o is .Backend(cmd) { cmds.push(cmd) } }
+    cmds
+}
+
+priv fn commands(mut c: Controller) -> Vec<omacam.backend.Command> { commands_in(said(mut c)) }
+
+priv struct Start { generation: u64, camera: str, stream: omacam.backend.StreamRequest, controls: omacam.backend.Controls }
+
+/// The only command, a start.
+priv fn start_in(move cmds: Vec<omacam.backend.Command>) -> Start fails { std.NotFound } {
+    if cmds.len() != 1 { fail std.NotFound {} }
+    match move cmds.pop()? {
+        .Start { generation, camera, stream, controls } => Start { generation, camera, stream, controls },
+        _ => fail std.NotFound {},
+    }
+}
+
+priv fn start_of(mut c: Controller) -> Start fails { std.NotFound } { start_in(commands(mut c))? }
+
+/// The only command, controls: for which generation, and which.
+priv fn controls_of(mut c: Controller) -> (u64, omacam.backend.Controls) fails { std.NotFound } {
+    let cmds = commands(mut c)
+    if cmds.len() != 1 { fail std.NotFound {} }
+    match cmds[0] { .SetControls { generation, controls } => (generation, controls), _ => fail std.NotFound {} }
+}
+
+priv fn settings_of(mut c: Controller) -> omacam.backend.ExposureSettings fails { std.NotFound } {
+    let .Some(s) = controls_of(mut c)?.1.settings else { fail std.NotFound {} }
+    s
+}
+
+/// The only thing said, a picture.
+priv fn picture_of(mut c: Controller) -> Picture fails { std.NotFound } {
+    let out = said(mut c)
+    if out.len() != 1 { fail std.NotFound {} }
+    match move out.pop()? { .Picture(p) => p, _ => fail std.NotFound {} }
+}
+
+priv fn meta(exposure: i32, gain: f32) -> omacam.backend.FrameMeta { omacam.backend.FrameMeta { exposure_us: .Some(exposure), analog_gain: .Some(gain) } }
+
+priv fn frame_with(generation: u64, camera: str, m: omacam.backend.FrameMeta) -> omacam.backend.Event {
+    .Frame(omacam.backend.Frame { generation, camera: camera.clone(), size: omacam.backend.size(4, 2), stride: 16, meta: m })
+}
+
+priv fn frame(generation: u64, camera: str, exposure: i32) -> omacam.backend.Event { frame_with(generation, camera, meta(exposure, 1.0)) }
+
+/// A frame whose exposure says the scene is too dim for the tele: on the main at 1/30 s and gain
+/// 6, the tele would need gain 21.
+priv fn dim_frame(generation: u64, camera: str) -> omacam.backend.Event { frame_with(generation, camera, meta(33_333, 6.0)) }
+
+priv fn started_at(generation: u64, camera: str, max_fps: Option<f64>) -> omacam.backend.Event {
+    .Started { generation, camera: camera.clone(), size: omacam.backend.size(4, 2), stride: 16, layout: .Xrgb8888, max_fps }
+}
+
+priv fn started(generation: u64, camera: str) -> omacam.backend.Event { started_at(generation, camera, .None) }
+
+/// The stream starts and shows its first frame.
+priv fn runs(mut c: Controller, generation: u64, camera: str, now: i64) {
+    c.on_event(started(generation, camera), now)
+    c.on_event(frame(generation, camera, 10_000), now)
+    let _ = said(mut c)
+}
+
+/// Opens on the main camera; its generation.
+priv fn open(mut c: Controller, now: i64) -> u64 fails { std.NotFound } {
+    c.resume(now)
+    let s = start_of(mut c)?
+    assert s.camera == "main"
+    runs(mut c, s.generation, "main", now)
+    s.generation
+}
+
+priv fn scale(c: Controller, camera: str) -> f64 { if c.transform(camera) is .Some(t) { t.scale } else { 0.0 } }
+
+priv fn ring(c: Controller) -> Option<omacam.focus.Status> { if c.view().focus is .Some(i) { .Some(i.status) } else { .None } }
+
+test "opens on the main camera at 1x" {
+    let c = standard()
+    c.resume(0)
+    let s = start_of(mut c)?
+    assert s.camera == "main"
+    assert s.stream.size == px(2016, 1136)
+    assert s.stream.buffers == 4
+    assert s.controls.af_continuous
+    let v = c.view()
+    assert v.zoom == 1.0
+    assert v.presets == [0.45, 1.0, 2.0, 5.0] // the .5 button is the full ultrawide
+    assert v.can_flip
+    assert c.lens_name() == "sensor"
+}
+
+test "the 5x preset switches to the tele with exposure carried" {
+    let c = standard()
+    let g = open(mut c, 0)?
+    c.set_zoom(5.0, .Preset, 0)
+    let s = start_of(mut c)?
+    assert s.generation > g
+    assert s.camera == "tele"
+    // 10 ms at f/1.85 needs 35.8 ms at f/3.5: time capped at 33.3 ms, the rest in gain.
+    assert s.controls.exposure_us == .Some(33_333)
+    assert s.controls.analog_gain is .Some(gain) && gain > 1.0
+    assert !s.controls.af_continuous // the tele has no AF
+    assert c.view().switching
+    // The main's frames still arriving are given back.
+    c.on_event(frame(g, "main", 10_000), 0)
+    assert c.out.len() == 1 && c.out[0] is .Dropped(_)
+    assert said(mut c).is_empty()
+    assert (scale(c, "tele") - 5.0 / 4.78).abs() < 1e-9
+    // The frozen main frame is drawn at 5x meanwhile.
+    assert scale(c, "main") == 5.0
+}
+
+test "a pinch switches after it settles" {
+    let c = standard()
+    let _ = open(mut c, 0)?
+    c.set_zoom(0.6, .Gesture, 0)
+    assert commands(mut c).is_empty()
+    assert c.next_tick() == 150 * MS
+    c.tick(50 * MS)
+    assert commands(mut c).is_empty()
+    c.tick(160 * MS)
+    assert start_of(mut c)?.camera == "uw"
+}
+
+test "transforms turn each camera upright" {
+    // Main 90, uw 270, tele 90 (this test's table), front 90: turn counter-clockwise by Rotation,
+    // so clockwise by 360 - Rotation.
+    let c = standard()
+    assert c.transform("main") is .Some(a) && a.rotation == 270
+    assert c.transform("uw") is .Some(b) && b.rotation == 90
+    assert c.transform("tele") is .Some(t) && t.rotation == 270
+    assert c.transform("front") is .Some(f) && f.rotation == 270 && f.mirror
+}
+
+test "frames are never drawn below their own field of view" {
+    let c = standard()
+    let _ = open(mut c, 0)?
+    let ids: [str; 3] = ["main", "uw", "tele"]
+    let z: f64 = 0.45
+    while z <= 10.0 {
+        c.set_zoom(z, .Gesture, 0)
+        for id in ids { assert scale(c, id) >= 1.0 }
+        // The lens that should be streaming crops exactly zoom/factor.
+        let .Some(i) = c.view().lens else { fail std.NotFound {} }
+        assert (scale(c, c.table.lenses[i].id) - std.f64.max(z / c.table.lenses[i].zoom, 1.0)).abs() < 1e-9
+        z += 0.01
+    }
+    // The frozen main frame while the ultrawide starts for 0.6x: full view, not shrunk.
+    c.set_zoom(0.6, .Preset, 0)
+    assert scale(c, "main") == 1.0
+    assert (scale(c, "uw") - 0.6 / 0.45).abs() < 1e-9
+}
+
+test "a still in the preview mode reuses the running stream" {
+    // The ultrawide's still mode is its preview mode (the full one waits for the kernel): no stop,
+    // no start, the next frame.
+    let text = "[[lens]]\nrole = \"main\"\nid = \"main\"\nzoom = 1.0\npreview = [2016, 1508]\nstill = [2016, 1508]\n"
+    let c = Controller.new(table(text), cameras(), Options {})
+    let g = open(mut c, 0)?
+    c.shutter(0)
+    assert commands(mut c).is_empty() // no restart
+    c.on_event(frame(g, "main", 10_000), 0)
+    assert picture_of(mut c)?.crop == 1.0
+    assert !c.view().capturing
+}
+
+test "bursts survive default and matching stream sizes" {
+    let sizes: [str; 2] = ["", "preview = [640, 480]\nstill = [640, 480]"]
+    let bursts: [omacam.capture.BurstSpec; 2] = [omacam.capture.HDR, omacam.capture.NIGHT]
+    for s in sizes {
+        for burst in bursts {
+            let c = Controller.new(table("[[lens]]\nrole = \"main\"\nid = \"main\"\nzoom = 1.0\n$s\n"), cameras(), Options {})
+            c.set_capture_mode(.Burst(burst))
+            let now: i64 = 0
+            let _ = open(mut c, now)?
+            c.shutter(now)
+            let still = start_of(mut c)?
+            assert still.stream.purpose == .Still
+            c.on_event(started(still.generation, "main"), now)
+            // Let exposure settle, then echo the lock requested by the controller.
+            let exposure: i32 = 10_000
+            let kept: u32 = 0
+            for _ in 0..40 {
+                now += 200 * MS
+                c.on_event(frame(still.generation, "main", exposure), now)
+                let out = said(mut c)
+                let done = false
+                for o in out {
+                    match o {
+                        .Backend(cmd) => if cmd is .SetControls { controls, .. } { exposure = controls.exposure_us ?? 0i32 },
+                        .BurstFrame(_) => kept += 1,
+                        .BurstDone => done = true,
+                        .Picture(_) | .Error(_) => assert false,
+                        _ => {}
+                    }
+                }
+                if done {
+                    let preview = start_in(commands_in(out))?
+                    assert preview.stream.purpose == .Preview
+                    runs(mut c, preview.generation, "main", now)
+                    break
+                }
+            }
+            assert kept == burst.frames
+            assert !c.view().capturing
+        }
+    }
+}
+
+test "the half button shows the whole ultrawide" {
+    let c = standard()
+    let _ = open(mut c, 0)?
+    c.set_zoom(c.view().presets[0], .Preset, 0)
+    assert scale(c, "uw") == 1.0
+}
+
+test "a tap focuses the streaming lens and continuous AF returns" {
+    let c = with(focusing())
+    let g = open(mut c, 0)?
+    c.tap(0.25, 0.25, .None, 0)
+    let sent = controls_of(mut c)?
+    assert sent.0 == g
+    assert sent.1.focus is .Some(f) && f.window is .Some(_)
+    assert ring(c) == .Some(.Scanning)
+    c.tick(omacam.focus.SCAN_TIMEOUT)
+    c.tick(omacam.focus.SCAN_TIMEOUT + omacam.focus.NOTICE)
+    assert controls_of(mut c)?.1.af_continuous
+}
+
+test "taps on a fixed focus lens meter only and off send nothing" {
+    let c = standard()
+    let _ = open(mut c, 0)?
+    c.set_zoom(5.0, .Preset, 0)
+    let g = start_of(mut c)?.generation
+    runs(mut c, g, "tele", 0)
+    c.tap(0.5, 0.5, .None, 0)
+    assert controls_of(mut c)?.1.focus == .None
+    assert ring(c) == .Some(.FixedFocus)
+    c.set_tap_to_focus(false)
+    c.set_zoom(1.0, .Preset, 0)
+    let _ = said(mut c)
+    c.tap(0.5, 0.5, .None, 0)
+    assert said(mut c).is_empty()
+}
+
+test "cameras that appear late start and a removed one stops" {
+    let c = with([])
+    assert !c.has_cameras()
+    c.resume(0)
+    assert commands(mut c).is_empty() // nothing to start yet
+    assert c.is_running()
+    // The drivers load: the main camera starts.
+    c.set_cameras(table(TABLE), cameras(), 0)
+    let first = start_of(mut c)?
+    assert first.camera == "main"
+    runs(mut c, first.generation, "main", 0)
+    // The main camera goes away: its stream stops; the ultrawide is what's left at 1x on the back.
+    // A start replaces the old stream; generations carry on.
+    let left = cameras()
+    left.retain() { l => l.id != "main" }
+    c.set_cameras(table(TABLE), left, 0)
+    let second = start_of(mut c)?
+    assert second.generation > first.generation
+    assert second.camera == "uw"
+    // The backend reports the main stream stopped (its camera went): nothing more to do.
+    c.on_event(.Stopped(first.generation), 0)
+    assert said(mut c).is_empty()
+    // All gone: stopped, nothing to start, still running (waiting).
+    c.on_event(started(second.generation, "uw"), 0)
+    c.set_cameras(table(TABLE), [], 0)
+    let cmds = commands(mut c)
+    assert cmds.len() == 1 && cmds[0] is .Stop(g) && g == second.generation
+    assert !c.has_cameras()
+    c.on_event(.Stopped(second.generation), 0)
+    assert said(mut c).is_empty()
+}
+
+test "a new camera leaves the streaming one alone" {
+    let cams = cameras()
+    let front = cams.pop()?
+    let c = with(cams)
+    let g = open(mut c, 0)?
+    cams.push(front)
+    c.set_cameras(table(TABLE), cams, 0)
+    assert commands(mut c).is_empty() // main keeps streaming
+    c.on_event(frame(g, "main", 10_000), 0)
+    let out = said(mut c)
+    assert out.len() == 1 && out[0] is .Show(_) // its frames still show
+}
+
+test "late cameras while suspended wait for resume" {
+    let c = with([])
+    c.set_cameras(table(TABLE), cameras(), 0)
+    assert commands(mut c).is_empty()
+    c.resume(0)
+    assert start_of(mut c)?.camera == "main"
+}
+
+test "while recording lenses switch but flip and photos wait" {
+    let c = standard()
+    let _ = open(mut c, 0)?
+    assert c.recording_source() == .Some("main")
+    c.set_recording(true)
+    assert !c.view().recording // only in video mode
+    c.set_mode(.Video, 0)
+    c.set_recording(true)
+    assert c.view().recording
+    c.set_mode(.Photo, 0)
+    assert c.view().mode == .Video // no mode change mid-recording
+    let _ = said(mut c)
+    // The zoom picks lenses as ever: the recorder follows the camera.
+    c.set_zoom(6.0, .Preset, 0)
+    let s = start_of(mut c)?
+    assert s.camera == "tele"
+    runs(mut c, s.generation, "tele", 0)
+    c.set_zoom(0.5, .Preset, 0)
+    assert start_of(mut c)?.camera == "uw"
+    c.flip(0)
+    c.shutter(0)
+    assert said(mut c).is_empty()
+}
+
+test "in low light the main camera stands in for the tele" {
+    let c = standard()
+    let g = open(mut c, 0)?
+    // Dim, on the main at 1x: judged, but nothing to switch.
+    for n in 0i64..17 {
+        c.on_event(dim_frame(g, "main"), n * 100 * MS)
+        assert commands(mut c).is_empty()
+    }
+    assert !c.view().low_light
+    // 5x in the dark: the main crops 5x instead of starting the tele.
+    c.set_zoom(5.0, .Preset, 1700 * MS)
+    assert commands(mut c).is_empty()
+    let v = c.view()
+    assert v.low_light
+    assert v.lens_role == .Some(.Main)
+    assert scale(c, "main") == 5.0
+    // Bright again for three seconds: back to the tele.
+    let back: i64 = 0
+    for n in 18i64..51 {
+        c.on_event(frame(g, "main", 5_000), n * 100 * MS)
+        let cmds = commands(mut c)
+        if cmds.is_empty() { continue }
+        assert start_in(cmds)?.camera == "tele"
+        back = n * 100
+        break
+    }
+    assert back >= 4800 // after the dwell
+    assert !c.view().low_light
+}
+
+test "low light on the tele falls back and Pro or the setting prevent it" {
+    let c = standard()
+    let _ = open(mut c, 0)?
+    c.set_zoom(5.0, .Preset, 0)
+    let s = start_of(mut c)?
+    assert s.camera == "tele"
+    c.on_event(started(s.generation, "tele"), 0)
+    // The tele at 1/30 s and gain 12.
+    let at: i64 = 0
+    let g: u64 = 0
+    for n in 0i64..30 {
+        c.on_event(frame_with(s.generation, "tele", meta(33_333, 12.0)), n * 100 * MS)
+        let cmds = commands(mut c)
+        if cmds.is_empty() { continue }
+        let main = start_in(cmds)?
+        assert main.camera == "main"
+        at = n * 100
+        g = main.generation
+        break
+    }
+    assert at >= 1500
+    c.on_event(started(g, "main"), 3500 * MS)
+    // The Pro panel puts the tele back, and keeps it while open.
+    c.set_pro(true, 4000 * MS)
+    let tele = start_of(mut c)?
+    assert tele.camera == "tele"
+    c.on_event(started(tele.generation, "tele"), 4000 * MS)
+    c.set_pro(false, 4100 * MS)
+    let main = start_of(mut c)?
+    assert main.camera == "main"
+    c.on_event(started(main.generation, "main"), 4000 * MS)
+    // So does turning the setting off.
+    c.set_low_light(false, 4200 * MS)
+    assert start_of(mut c)?.camera == "tele"
+}
+
+test "the ultrawide has no low light fallback" {
+    let c = standard()
+    let g = open(mut c, 0)?
+    for n in 0i64..30 { c.on_event(dim_frame(g, "main"), n * 100 * MS) }
+    let _ = said(mut c)
+    c.set_zoom(0.5, .Preset, 0)
+    assert start_of(mut c)?.camera == "uw"
+    assert !c.view().low_light
+}
+
+test "60 frames a second only where the mode allows and only for video" {
+    let c = Controller.new(table(TABLE), cameras(), Options { video_fps: 60 })
+    // No frame durations reported: nothing asked, 60 not offered.
+    let _ = open(mut c, 0)?
+    assert !c.view().can_60fps
+    c.set_mode(.Video, 0)
+    assert commands(mut c).is_empty()
+    c.set_mode(.Photo, 0)
+    // A mode that reaches 60.
+    c.set_zoom(0.5, .Preset, 0)
+    let g = start_of(mut c)?.generation
+    c.on_event(started_at(g, "uw", .Some(60.0)), 0)
+    c.on_event(frame(g, "uw", 10_000), 0)
+    let _ = said(mut c)
+    assert c.view().can_60fps
+    c.set_mode(.Video, 0)
+    assert controls_of(mut c)?.1.frame_duration_us == .Some(16_667)
+    c.set_video_fps(30)
+    assert controls_of(mut c)?.1.frame_duration_us == .Some(33_333)
+    c.set_video_fps(60)
+    assert controls_of(mut c)?.1.frame_duration_us == .Some(16_667)
+    c.set_mode(.Photo, 0)
+    assert controls_of(mut c)?.1.frame_duration_us == .Some(33_333)
+}
+
+test "a video tap moves continuous AF to the window" {
+    let c = with(focusing())
+    let _ = open(mut c, 0)?
+    c.set_mode(.Video, 0)
+    c.tap(0.5, 0.5, .None, 0)
+    let sent = controls_of(mut c)?.1
+    assert sent.af_continuous
+    assert sent.af_window is .Some(_)
+    assert sent.focus == .None // no one-shot scan
+    assert ring(c) == .Some(.Following)
+}
+
+/// Where the view's centre is in the main camera's picture, seen from a lens's frame.
+priv fn in_main(c: Controller, camera: str, zoom: f64, axis: (f64, f64)) -> (f64, f64) {
+    let t = c.transform(camera) ?? omacam.framing.Transform {}
+    (axis.0 + (t.center.0 - 0.5) / zoom, axis.1 + (t.center.1 - 0.5) / zoom)
+}
+
+test "every lens frames the view alike" {
+    // With axes off centre, at each switch the old and the new lens look at the same point of the
+    // scene.
+    let text = """
+        max_zoom = 15.0
+        [[lens]]
+        role = "main"
+        id = "main"
+        zoom = 1.0
+        [[lens]]
+        role = "ultrawide"
+        id = "uw"
+        zoom = 0.45
+        axis = [0.47, 0.5]
+        [[lens]]
+        role = "tele"
+        id = "tele"
+        zoom = 4.78
+        axis = [0.56, 0.48]
+        """
+    let c = Controller.new(table(text), cameras(), Options {})
+    // Between 1x and 4.78x the tele can't show the view.
+    let zooms: [f64; 2] = [0.99, 4.78]
+    for z in zooms {
+        c.set_zoom(z, .Preset, 0)
+        let a = in_main(c, "main", 1.0, (0.5, 0.5))
+        let b = if z < 1.0 { in_main(c, "uw", 0.45, (0.47, 0.5)) } else { in_main(c, "tele", 4.78, (0.56, 0.48)) }
+        assert (a.0 - b.0).abs() < 2e-3 && (a.1 - b.1).abs() < 2e-3
+    }
+}
+
+test "a tap meters and the slider adds and a lens switch resets" {
+    let c = with(by_hand())
+    let _ = open(mut c, 0)?
+    // A dark area: +2 EV.
+    c.tap(0.5, 0.5, .Some(29.5), 0)
+    assert (settings_of(mut c)?.ev - 2.0).abs() < 1e-3
+    c.set_ev(-1.0)
+    assert (settings_of(mut c)?.ev - 1.0).abs() < 1e-3
+    assert c.view().exposure.ev_user == -1.0
+    // Switching to the tele: a fresh start, EV back to 0.
+    c.set_zoom(5.0, .Preset, 0)
+    assert start_of(mut c)?.controls.settings is .Some(s) && s.ev == 0.0
+    assert c.view().exposure.ev_user == 0.0
+}
+
+test "lock holds what the camera reported and a tap releases it" {
+    let c = with(by_hand())
+    let _ = open(mut c, 0)? // its frame reported 10 ms at gain 1
+    c.lock()
+    let s = settings_of(mut c)?
+    assert s.shutter == .Some(10_000)
+    assert s.gain == .Some(1.0)
+    assert c.view().exposure.locked
+    c.tap(0.5, 0.5, .None, 0)
+    assert settings_of(mut c)?.shutter == .None
+    assert !c.view().exposure.locked
+}
+
+test "without the controls lock explains and Pro values stay automatic" {
+    let c = standard()
+    let _ = open(mut c, 0)?
+    c.lock()
+    let out = said(mut c)
+    assert out.len() == 1 && out[0] is .Error(_)
+    c.set_shutter(.Some(4_000))
+    assert settings_of(mut c)?.shutter == .None // libcamera 4.8 offers no exposure by hand
+    assert c.view().exposure.pro.shutter == .Some(4_000) // kept for when it does
+}
+
+test "Pro values reach stills and keep across lenses" {
+    let c = with(by_hand())
+    let _ = open(mut c, 0)?
+    c.set_shutter(.Some(4_000))
+    let _ = said(mut c)
+    c.set_iso(.Some(400))
+    assert settings_of(mut c)?.gain == .Some(8.0) // ISO 400 at base 50
+    c.set_lens_position(.Some(0.3))
+    assert settings_of(mut c)?.lens == .Some(0.3)
+    c.shutter(0)
+    let still = start_of(mut c)?
+    assert still.stream.purpose == .Still
+    assert still.controls.settings is .Some(s) && s.shutter == .Some(4_000) && s.lens == .Some(0.3)
+    assert !still.controls.af_continuous
+
+    c = with(by_hand())
+    let _ = open(mut c, 0)?
+    c.set_shutter(.Some(4_000))
+    let _ = said(mut c)
+    c.set_zoom(0.5, .Preset, 0)
+    let uw = start_of(mut c)?
+    assert uw.controls.settings is .Some(u) && u.shutter == .Some(4_000)
+    runs(mut c, uw.generation, "uw", 0)
+    c.reset_exposure()
+    assert settings_of(mut c)? == omacam.backend.ExposureSettings {}
+}
+
+test "flip goes to the front camera and back" {
+    let c = standard()
+    let _ = open(mut c, 0)?
+    c.flip(0)
+    let s = start_of(mut c)?
+    assert s.camera == "front"
+    assert c.view().presets == [1.0, 2.0, 0.0, 0.0]
+    runs(mut c, s.generation, "front", 0)
+    assert c.transform("front") is .Some(t) && t.mirror
+    c.flip(0)
+    assert start_of(mut c)?.camera == "main"
+}
+
+test "full still capture reconfigures and comes back" {
+    let c = standard()
+    let _ = open(mut c, 0)?
+    c.shutter(0)
+    let s = start_of(mut c)?
+    assert s.camera == "main"
+    assert s.stream.purpose == .Still
+    assert s.stream.size == px(4080, 3072)
+    assert s.stream.buffers == 2
+    assert s.stream.fallbacks == [omacam.backend.size(2016, 1136)]
+    assert c.view().capturing
+    c.on_event(started(s.generation, "main"), 0)
+    // No AeState in these frames: a fixed wait (frames and time; the full mode at 5 a second), then
+    // one is kept.
+    let last = omacam.capture.FIXED_DISCARD.to_i64()
+    for i in 0..last {
+        c.on_event(frame(s.generation, "main", 10_000), i * 200 * MS)
+        assert c.out.len() == 1 && c.out[0] is .Dropped(_)
+        assert said(mut c).is_empty()
+    }
+    c.on_event(frame(s.generation, "main", 10_000), last * 200 * MS)
+    let out = said(mut c)
+    assert out[0] is .Picture(_)
+    let p = start_in(commands_in(out))?
+    assert p.stream.purpose == .Preview
+    c.on_event(started(p.generation, "main"), 0)
+    c.on_event(frame(p.generation, "main", 10_000), 0)
+    let shown = said(mut c)
+    assert shown[0] is .Show(_)
+    assert !c.view().capturing
+}
+
+test "a zoomed view streams the larger preview mode" {
+    let text = """
+        max_zoom = 15.0
+        [[lens]]
+        role = "main"
+        id = "main"
+        zoom = 1.0
+        preview = [2032, 1536]
+        zoom_preview = [4080, 3072]
+        [[lens]]
+        role = "tele"
+        id = "tele"
+        zoom = 4.78
+        preview = [2016, 1512]
+        """
+    let c = Controller.new(table(text), cameras(), Options {})
+    let _ = open(mut c, 0)?
+    // Under 1.5x the binned preview keeps streaming.
+    c.set_zoom(1.4, .Preset, 0)
+    assert commands(mut c).is_empty()
+    c.set_zoom(2.0, .Preset, 0)
+    let s = start_of(mut c)?
+    assert s.stream.purpose == .Preview && s.stream.size == px(4080, 3072)
+    runs(mut c, s.generation, "main", 0)
+    // Within the zoomed range: the same stream.
+    c.set_zoom(3.0, .Preset, 0)
+    assert commands(mut c).is_empty()
+    // Video keeps its frame rate in the binned mode.
+    c.set_mode(.Video, 0)
+    s = start_of(mut c)?
+    assert s.stream.size == px(2032, 1536)
+    runs(mut c, s.generation, "main", 0)
+    c.set_mode(.Photo, 0)
+    s = start_of(mut c)?
+    assert s.stream.size == px(4080, 3072)
+    runs(mut c, s.generation, "main", 0)
+    c.set_zoom(1.0, .Preset, 0)
+    s = start_of(mut c)?
+    assert s.stream.size == px(2032, 1536)
+    runs(mut c, s.generation, "main", 0)
+    // A pinch past 1.5x switches once it ends.
+    c.set_zoom(2.5, .Gesture, 0)
+    assert commands(mut c).is_empty()
+    c.zoom_released(0)
+    assert start_of(mut c)?.stream.size == px(4080, 3072)
+}
+
+test "a zoomed photo uses the unbinned still mode" {
+    let c = Controller.new(table(ZOOM_STILL), cameras(), Options {})
+    let _ = open(mut c, 0)?
+    c.set_zoom(2.0, .Preset, 0)
+    c.shutter(0)
+    let s = start_of(mut c)?.stream
+    assert s.purpose == .Still
+    assert s.size == px(8160, 6144)
+    assert s.raw // a quad-Bayer still is developed from raw
+    assert s.raw_required // and is no use without it
+    assert s.fallbacks == [omacam.backend.size(4080, 3072), omacam.backend.size(2016, 1136)]
+}
+
+test "a quad-Bayer still holds the preview exposure and keeps its first match" {
+    let c = Controller.new(table(ZOOM_STILL), cameras(), Options {})
+    let _ = open(mut c, 0)?
+    c.set_zoom(2.0, .Preset, 0)
+    c.shutter(0)
+    let s = start_of(mut c)?
+    assert s.controls.settings is .Some(set) && set.shutter == .Some(10_000) && set.gain == .Some(1.0)
+    c.on_event(started(s.generation, "main"), 0)
+    // No AE state and no wait: the first frame that shows the held exposure is the picture.
+    c.on_event(frame(s.generation, "main", 10_000), 0)
+    let out = said(mut c)
+    assert out[0] is .Picture(_)
+}
+
+test "a quad-Bayer still carries the preview digital gain" {
+    let c = Controller.new(table(ZOOM_STILL), cameras(), Options {})
+    c.resume(0)
+    let g = start_of(mut c)?.generation
+    c.on_event(started(g, "main"), 0)
+    // A dark preview: the ISP adds 4x past the sensor's gain.
+    c.on_event(frame_with(g, "main", omacam.backend.FrameMeta { digital_gain: .Some(4.0), ..meta(10_000, 1.0) }), 0)
+    c.set_zoom(2.0, .Preset, 0)
+    let _ = said(mut c)
+    c.shutter(0)
+    let s = start_of(mut c)?.generation
+    c.on_event(started(s, "main"), 0)
+    c.on_event(.Frame(omacam.backend.Frame {
+        generation: s, camera: "main", size: omacam.backend.size(4, 2), stride: 16,
+        meta: omacam.backend.FrameMeta { digital_gain: .Some(1.0), ..meta(10_000, 1.0) },
+        raw: .Some(omacam.backend.RawFrame { size: omacam.backend.size(8160, 6144), stride: 10200, first_red: (1, 0), data: [] }),
+    }), 0)
+    let out = said(mut c)
+    assert out[0] is .Picture(p) && p.frame.meta.digital_gain == .Some(4.0)
+}
+
+test "an unzoomed photo keeps the binned still mode" {
+    let c = Controller.new(table(ZOOM_STILL), cameras(), Options {})
+    let _ = open(mut c, 0)?
+    c.set_zoom(1.4, .Preset, 0)
+    c.shutter(0)
+    let s = start_of(mut c)?.stream
+    assert s.size == px(4080, 3072)
+    assert !s.raw
+    assert s.fallbacks == [omacam.backend.size(2016, 1136)]
+}
+
+test "a zoomed burst keeps the binned still mode" {
+    let c = Controller.new(table(ZOOM_STILL), cameras(), Options { capture_mode: .Burst(omacam.capture.NIGHT) })
+    let _ = open(mut c, 0)?
+    c.set_zoom(3.0, .Preset, 0)
+    c.shutter(0)
+    assert start_of(mut c)?.stream.size == px(4080, 3072)
+}
+
+test "quick capture takes the next preview frame with the zoom crop" {
+    let c = Controller.new(table(TABLE), cameras(), Options { capture_mode: .Quick })
+    let g = open(mut c, 0)?
+    c.set_zoom(2.0, .Preset, 0)
+    c.shutter(0)
+    assert commands(mut c).is_empty()
+    c.on_event(frame(g, "main", 10_000), 0)
+    let p = picture_of(mut c)?
+    assert p.crop == 2.0
+    assert p.rotation == 270 // main: Rotation 90 is 270 clockwise
+}
+
+test "a busy camera is retried" {
+    let c = standard()
+    c.resume(0)
+    let g = start_of(mut c)?.generation
+    c.on_event(.Error { generation: .Some(g), message: "busy" }, 0)
+    let out = said(mut c)
+    assert out[out.len() - 1] is .Error(_)
+    assert c.next_tick() == RETRY_AFTER
+    c.tick(1000 * MS)
+    assert commands(mut c).is_empty()
+    c.tick(RETRY_AFTER)
+    let s = start_of(mut c)?
+    assert s.generation > g
+    assert s.camera == "main"
+}
+
+test "suspend stops and releases and resume restarts" {
+    let c = standard()
+    let g = open(mut c, 0)?
+    c.suspend(0)
+    let cmds = commands(mut c)
+    assert cmds.len() == 2 && cmds[0] is .Stop(s) && s == g && cmds[1] is .Release
+    // Zoom while suspended changes the zoom but starts nothing.
+    c.set_zoom(5.0, .Preset, 0)
+    assert commands(mut c).is_empty()
+    c.on_event(.Stopped(g), 0)
+    c.resume(0)
+    assert start_of(mut c)?.camera == "tele"
+}
+
+test "a phone without a tele zooms the main digitally" {
+    let cams = cameras()
+    cams.retain() { cam => cam.id != "tele" }
+    let c = with(cams)
+    let _ = open(mut c, 0)?
+    c.set_zoom(5.0, .Preset, 0)
+    assert commands(mut c).is_empty()
+    assert scale(c, "main") == 5.0
+}
+
+test "a pinch cut short by a photo doesn't keep the program awake" {
+    let c = standard()
+    let _ = open(mut c, 0)?
+    c.set_zoom(0.6, .Gesture, 0)
+    c.shutter(10 * MS)
+    assert c.view().capturing
+    assert c.next_tick() == 10 * MS + omacam.capture.STILL_TIMEOUT
+}

@@ -1,0 +1,178 @@
+namespace omacam.lens
+
+priv fn camera(id: str, location: omacam.backend.Location, rotation: u32) -> omacam.backend.CameraInfo {
+    omacam.backend.CameraInfo { id: id.clone(), location, rotation, model: "sensor", autofocus: true }
+}
+
+priv fn cheetah_cameras() -> Vec<omacam.backend.CameraInfo> {
+    [
+        camera("/base/soc@0/usi@109100c0/i2c@10910000/camera-sensor@10", .Front, 90),
+        camera("/base/soc@0/usi@109000c0/i2c@10900000/camera-sensor@3d", .Back, 90),
+        camera("/base/soc@0/usi@109200c0/i2c@10920000/camera-sensor@1a", .Back, 270),
+        camera("/base/soc@0/usi@109300c0/i2c@10930000/camera-sensor@2d", .Back, 270),
+    ]
+}
+
+priv fn cheetah() -> LensTable { TableSpec.builtin([]).resolve(cheetah_cameras()) }
+
+priv fn lens(t: LensTable, role: Role) -> Lens fails { std.NotFound } {
+    let .Some(i) = t.by_role(role) else { fail std.NotFound {} }
+    t.lenses[i].clone()
+}
+
+priv fn refused(text: str) -> bool {
+    let _ = TableSpec.parse(text) catch { omacam.toml.Bad { .. } => { return true } }
+    false
+}
+
+priv const BASE: str = "[[lens]]\nrole = \"main\"\nid = \"a\"\nzoom = 1.0\n"
+
+test "the built-in tables are those in data" {
+    provide { std.sys.Host } {
+        assert TableSpec.parse(std.sys.Fs.read_text("data/cheetah.toml")?)? == TableSpec.parse(CHEETAH)?
+        assert TableSpec.parse(std.sys.Fs.read_text("data/tegu.toml")?)? == TableSpec.parse(TEGU)?
+        assert TableSpec.parse(std.sys.Fs.read_text("data/komodo.toml")?)? == TableSpec.parse(KOMODO)?
+    }
+}
+
+test "the tegu table matches its three cameras" {
+    let cams = [
+        camera("/base/soc/usi@108c00c0/i2c@108c0000/camera@56", .Back, 0),
+        camera("/base/soc/usi@108900c0/i2c@10890000/camera@1a", .Back, 0),
+        camera("/base/soc/usi@108a00c0/i2c@108a0000/camera@1a", .Front, 0),
+    ]
+    let t = TableSpec.builtin(["google,zumapro-tegu", "google,zumapro"]).resolve(cams)
+    assert t.lenses.len() == 3
+    assert t.by_role(.Main) is .Some(_)
+    assert t.by_role(.Ultrawide) is .Some(_)
+    assert t.by_role(.Front) is .Some(_)
+}
+
+test "komodo matches rear sensors by path and keeps the reported rotation" {
+    let cams = [
+        camera("/base/soc/usi@108900c0/i2c@10890000/camera@1a", .Back, 270),
+        camera("/base/soc/usi@108c00c0/i2c@108c0000/camera@3d", .Back, 90),
+    ]
+    let spec = TableSpec.builtin(["google,zumapro-komodo", "google,zumapro"])
+    let t = spec.resolve(cams)
+    assert t.lenses.len() == 2
+    let main = lens(t, .Main)?
+    let wide = lens(t, .Ultrawide)?
+    assert main.id == cams[1].id
+    assert wide.id == cams[0].id
+    assert main.rotation == 90 && wide.rotation == 270
+    assert main.zoom == 1.0 && wide.zoom == 0.5
+    assert main.preview == .Some(omacam.backend.size(2024, 1536))
+    assert main.still == .Some(omacam.backend.size(4072, 3072))
+    assert wide.preview == .Some(omacam.backend.size(2008, 1512))
+    assert wide.still == .Some(omacam.backend.size(4024, 3024))
+    // Only the main camera focuses (checked on the phone).
+    assert main.autofocus && !wide.autofocus
+    let only_main = spec.resolve([cams[1].clone()])
+    assert only_main.lenses.len() == 1
+    assert only_main.by_role(.Ultrawide) == .None
+    assert spec.resolve([]).lenses.is_empty()
+}
+
+test "cheetah is the table elsewhere" {
+    assert TableSpec.builtin(["google,gs201-cheetah", "google,gs201"]).resolve(cheetah_cameras()).lenses.len() == 4
+}
+
+test "the built-in table matches all four cameras" {
+    let t = cheetah()
+    assert t.lenses.len() == 4
+    let back = t.ladder(.Back)
+    assert back.len() == 3
+    assert t.lenses[back[0]].role == .Ultrawide
+    assert t.lenses[back[1]].role == .Main
+    assert t.lenses[back[2]].role == .Tele
+    assert t.ladder(.Front).len() == 1
+    let uw = lens(t, .Ultrawide)?
+    assert uw.zoom == 0.45
+    assert uw.rotation == 270 // from the camera
+    assert uw.still == .Some(omacam.backend.size(4032, 3016)) // the full mode
+    let tele = lens(t, .Tele)?
+    assert tele.zoom == 4.78
+    assert !tele.autofocus
+    assert lens(t, .Front)?.mirror
+    assert t.max_zoom(.Back) == 15.0
+}
+
+// What the Pixel 7 Pro's cameras report, and how far each frame must turn clockwise to be upright:
+// main and front Rotation 90, ultrawide and telephoto 270.
+test "cheetah frames turn upright counter-clockwise by Rotation" {
+    let t = cheetah()
+    assert lens(t, .Main)?.upright_clockwise() == 270
+    assert lens(t, .Ultrawide)?.upright_clockwise() == 90
+    assert lens(t, .Tele)?.upright_clockwise() == 90
+    assert lens(t, .Front)?.upright_clockwise() == 270
+}
+
+test "upright_clockwise inverts libcamera's Rotation" {
+    assert upright_clockwise(0) == 0
+    assert upright_clockwise(90) == 270
+    assert upright_clockwise(180) == 180
+    assert upright_clockwise(270) == 90
+    assert upright_clockwise(360) == 0
+}
+
+test "coverage is derived from the modes" {
+    let t = cheetah()
+    // The main camera's 2016x1136 is the 2x2-binned centre of its 4080x3072: nearly the whole
+    // width, 74 % of the height.
+    let main = lens(t, .Main)?
+    assert (main.coverage.0 - 4032.0 / 4080.0).abs() < 1e-9
+    assert (main.coverage.1 - 2272.0 / 3072.0).abs() < 1e-9
+    assert lens(t, .Ultrawide)?.coverage == (1.0, 1.0)
+    // Shown filling the view until the main camera has a 4:3 preview.
+    assert main.shown_coverage() == (1.0, 1.0)
+    main.true_framing = true
+    assert main.shown_coverage() == main.coverage
+    assert lens(t, .Tele)?.coverage == (1.0, 1.0)
+    let vga: Option<omacam.backend.Size> = .Some(omacam.backend.size(640, 480))
+    assert derived_coverage(.None, .Some(omacam.backend.size(4, 3))) == (1.0, 1.0)
+    assert derived_coverage(vga, vga) == (1.0, 1.0)
+}
+
+test "coverage and axis from the table are checked" {
+    let t = TableSpec.parse("${BASE}coverage = [1.0, 0.75]\naxis = [0.52, 0.49]\n")?.resolve([omacam.backend.CameraInfo { id: "a" }])
+    assert t.lenses[0].coverage == (1.0, 0.75)
+    assert t.lenses[0].axis == (0.52, 0.49)
+    assert refused("${BASE}coverage = [0.0, 1.0]\n")
+    assert refused("${BASE}coverage = [1.2, 1.0]\n")
+    assert refused("${BASE}axis = [-0.1, 0.5]\n")
+}
+
+test "missing cameras drop out of the ladder" {
+    let cams = cheetah_cameras()
+    let _ = cams.pop()?
+    let t = TableSpec.builtin([]).resolve(cams)
+    assert t.ladder(.Back).len() == 2
+    assert t.by_role(.Tele) == .None
+}
+
+test "unknown cameras get generic roles" {
+    let cams = [
+        omacam.backend.CameraInfo { id: "usb-1", location: .External, model: "Webcam", autofocus: true },
+        omacam.backend.CameraInfo { id: "usb-2", location: .External, model: "Second", autofocus: true },
+    ]
+    let t = TableSpec.builtin([]).resolve(cams)
+    assert t.lenses.len() == 1 // only one generic main camera
+    assert t.lenses[0].role == .Main
+    assert t.lenses[0].name == "Webcam"
+    assert !t.has(.Front)
+}
+
+test "a table overrides the rotation and is validated" {
+    let spec = TableSpec.parse("${BASE}rotation = 180\n")?
+    assert spec.resolve([camera("a", .Back, 90)]).lenses[0].rotation == 180
+    assert refused("[[lens]]\nrole = \"main\"\nid = \"a\"\nzoom = 0\n")
+    assert refused("[[lens]]\nrole = \"main\"\nid = \"a\"\nzoom = 1\nrotation = 45\n")
+    assert refused("[[lens]]\nrole = \"side\"\nid = \"a\"\nzoom = 1\n")
+    // A misspelt key and an unknown table are refused, a whole zoom is not.
+    assert !refused("max_zoom = 4\n[[lens]]\nrole = \"main\"\nid = \"a\"\nzoom = 1\n")
+    assert refused("${BASE}zom_still = [1, 2]\n")
+    assert refused("${BASE}[camera]\n")
+    assert refused("max_zoom = 0.5\n")
+    assert refused("[[lens]]\nrole = \"main\"\nzoom = 1\n")
+}

@@ -1,0 +1,148 @@
+namespace omacam.metering
+
+priv fn full() -> omacam.backend.Caps {
+    omacam.backend.Caps {
+        ev: .Some((-8.0, 8.0)), exposure_time: .Some((100, 66_000)), gain: .Some((1.0, 16.0)), manual_exposure: true,
+        awb_modes: true, color_temperature: .Some((2500, 7500)), lens_position: .Some((0.0, 1.0)),
+    }
+}
+
+/// The table libcamera 4.10 offers on the main camera: no presets or temperature, gains instead;
+/// AeEnable for the lock; spot metering.
+priv fn libcamera_4_10_main() -> omacam.backend.Caps {
+    omacam.backend.Caps {
+        ev: .Some((-2.0, 2.0)), exposure_time: .Some((10, 33_000)), gain: .Some((1.0, 16.0)), manual_exposure: true,
+        lens_position: .Some((0.0, 1.0)), ae_enable: true, ae_metering: true, af_pause: true, color_gains: .Some((0.25, 4.0)),
+    }
+}
+
+test "on libcamera 4.10 a tap spot meters and the lock uses AeEnable" {
+    let caps = libcamera_4_10_main()
+    let e = Metering.new()
+    let _ = e.tap(.Some(29.5), caps)
+    let s = e.effective(caps)
+    assert s.spot
+    assert s.ev == 0.0 // no brightness EV when the camera meters
+    // Lock without metadata: AeEnable holds; focus pauses.
+    assert e.lock(.None, caps)
+    s = e.effective(caps)
+    assert s.ae_hold && s.af_hold
+    assert s.shutter == .None
+    // With a reported lens position: held as focus by hand instead.
+    let _ = e.lock(.Some(omacam.backend.FrameMeta { lens_position: .Some(0.42) }), caps)
+    s = e.effective(caps)
+    assert s.ae_hold && !s.af_hold
+    assert s.lens == .Some(0.42)
+    let _ = e.tap(.None, caps)
+    assert !e.effective(caps).ae_hold
+}
+
+test "presets become gains where there is no temperature" {
+    let caps = libcamera_4_10_main()
+    let e = Metering.new()
+    e.pro.white_balance = .Some(.Preset(.Incandescent))
+    let g = omacam.backend.AwbPreset.Incandescent.gains()
+    assert e.effective(caps).white_balance == .Some(.Gains(g.0, g.1))
+    // The ultrawide offers a temperature: the preset's 2850 K clamped into 2890 to 7900.
+    let uw = omacam.backend.Caps { color_temperature: .Some((2890, 7900)), ..caps }
+    assert e.effective(uw).white_balance == .Some(.Kelvin(2890))
+}
+
+test "automatic by default and where nothing is offered" {
+    let e = Metering.new()
+    assert e.effective(full()) == omacam.backend.ExposureSettings {}
+    // libcamera 4.8: none of the controls by hand are offered.
+    assert e.effective(omacam.backend.Caps {}) == omacam.backend.ExposureSettings {}
+}
+
+test "a tap meters the area to mid-grey" {
+    let e = Metering.new()
+    // A dark area (29.5, two stops under) brightens by 2 EV.
+    assert e.tap(.Some(29.5), full())
+    assert (e.effective(full()).ev - 2.0).abs() < 1e-3
+    // A bright area darkens, but not past -2 EV.
+    let _ = e.tap(.Some(255.0), full())
+    assert (e.effective(full()).ev + 1.11).abs() < 0.01
+    let _ = e.tap(.Some(1000.0), full())
+    assert e.effective(full()).ev == -2.0
+    // Without ExposureValue: no metering.
+    let _ = e.tap(.Some(29.5), omacam.backend.Caps {})
+    assert e.effective(omacam.backend.Caps {}).ev == 0.0
+}
+
+test "the slider adds to the metering and a tap resets it" {
+    let e = Metering.new()
+    let _ = e.tap(.Some(MID_GREY), full())
+    e.set_ev(1.3, full())
+    assert (e.effective(full()).ev - 1.3).abs() < 1e-6
+    e.set_ev(9.0, full())
+    assert e.ev_user == 2.0
+    let _ = e.tap(.Some(MID_GREY), full())
+    assert e.ev_user == 0.0
+    // A narrow camera range caps the sum.
+    let narrow = omacam.backend.Caps { ev: .Some((-1.0, 1.0)), ..full() }
+    e.set_ev(2.0, narrow)
+    assert e.effective(narrow).ev == 1.0
+}
+
+test "a lock holds the reported exposure and a tap releases it" {
+    let e = Metering.new()
+    let meta = omacam.backend.FrameMeta { exposure_us: .Some(10_000), analog_gain: .Some(2.5), lens_position: .Some(0.4) }
+    assert e.lock(.Some(meta), full())
+    let s = e.effective(full())
+    assert s.shutter == .Some(10_000)
+    assert s.gain == .Some(2.5)
+    assert s.lens == .Some(0.4)
+    assert e.is_locked()
+    let _ = e.tap(.None, full())
+    assert !e.is_locked()
+    assert e.effective(full()).shutter == .None
+    // No exposure by hand, or no metadata: no lock.
+    assert !e.lock(.Some(meta), omacam.backend.Caps {})
+    assert !e.lock(.Some(omacam.backend.FrameMeta {}), full())
+}
+
+test "Pro values apply only where offered and inside ranges" {
+    let e = Metering.new()
+    e.pro.shutter = .Some(1_000_000)
+    e.pro.gain = .Some(0.5)
+    e.pro.lens = .Some(3.0)
+    e.pro.white_balance = .Some(.Preset(.Cloudy))
+    let s = e.effective(full())
+    assert s.shutter == .Some(66_000)
+    assert s.gain == .Some(1.0)
+    assert s.lens == .Some(1.0)
+    assert s.white_balance == .Some(.Preset(.Cloudy))
+    // A fixed-focus camera with a temperature but no presets.
+    s = e.effective(omacam.backend.Caps { lens_position: .None, awb_modes: false, ..full() })
+    assert s.lens == .None
+    assert s.white_balance == .Some(.Kelvin(6500))
+    // libcamera 4.8: all of it stays automatic.
+    assert e.effective(omacam.backend.Caps {}) == omacam.backend.ExposureSettings {}
+}
+
+test "a lens switch resets EV and lock but keeps Pro values" {
+    let e = Metering.new()
+    e.pro.shutter = .Some(4_000)
+    let _ = e.tap(.Some(29.5), full())
+    e.set_ev(-1.0, full())
+    e.lens_switched()
+    let s = e.effective(full())
+    assert s.ev == 0.0
+    assert s.shutter == .Some(4_000)
+}
+
+test "ISO and shutter dials" {
+    assert iso(2.0, 50.0) == 100
+    assert (gain_for_iso(400, 50.0) - 8.0).abs() < 1e-6
+    assert iso_stops(50.0, (1.0, 16.0)) == [50, 100, 200, 400, 800]
+    assert iso_stops(50.0, (1.0, 12.0)) == [50, 100, 200, 400, 600]
+    let s = shutter_stops((100, 33_333))
+    assert s[0] == 125
+    assert s[s.len() - 1] == 33_333
+    assert format_shutter(8_333) == "1/120"
+    assert format_shutter(33_333) == "1/30"
+    assert format_shutter(1_000_000) == "1 s"
+    assert format_shutter(500_000) == "1/2"
+    assert format_shutter(1_500_000) == "1.5 s"
+}

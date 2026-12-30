@@ -1,0 +1,206 @@
+namespace omacam.capture
+
+priv const MS: i64 = 1_000_000
+
+priv fn meta(exposure: i32, gain: f32, af: Option<omacam.backend.AfState>) -> omacam.backend.FrameMeta {
+    omacam.backend.FrameMeta { exposure_us: .Some(exposure), analog_gain: .Some(gain), af_state: af }
+}
+
+priv fn converged(exposure: i32, gains: Option<(f32, f32)>, ae: omacam.backend.AeState) -> omacam.backend.FrameMeta {
+    omacam.backend.FrameMeta { color_gains: gains, ae_state: .Some(ae), ..meta(exposure, 1.0, .None) }
+}
+
+priv fn settled(exposure: i32, gain: f32) -> omacam.backend.FrameMeta {
+    omacam.backend.FrameMeta { color_gains: .Some((1.8, 1.5)), ae_state: .Some(.Converged), ..meta(exposure, gain, .None) }
+}
+
+/// The `i`th frame of a stream whose frames come every `ms`.
+priv fn at(i: u32, ms: i64) -> i64 { i.to_i64() * ms * MS }
+
+/// Feeds still frames every `ms` until one is kept; its index, or 200.
+priv fn kept_at(mut c: Capture, ms: i64, m: omacam.backend.FrameMeta) -> u32 {
+    for i in 0u32..200 {
+        let step = c.on_still_frame(m, at(i, ms))
+        if step is .KeepAndRestore(_) { return i }
+        assert step == .Discard
+    }
+    200
+}
+
+test "quick mode keeps the next preview frame" {
+    let c = Capture.new()
+    assert c.begin(.Quick, true, .None, 0) == .Nothing
+    assert c.is_busy()
+    assert c.on_preview_frame(omacam.backend.FrameMeta {}, 0) == .Keep
+    assert !c.is_busy()
+}
+
+test "full mode waits for AE converged then keeps and restores" {
+    let c = Capture.new()
+    let step = c.begin(.Full, true, .Some(meta(10_000, 2.0, .Some(.Focused))), 0)
+    assert step is .StartStill(locked) && locked.exposure_us == .Some(10_000)
+    assert c.wants_still_stream()
+    // Converged in the first two frames still waits the minimum.
+    assert c.on_still_frame(converged(9_000, .None, .Converged), 0) == .Discard
+    assert c.on_still_frame(converged(9_000, .None, .Converged), 0) == .Discard
+    assert c.on_still_frame(converged(9_000, .None, .Searching), 0) == .Discard
+    assert c.on_still_frame(converged(9_000, .None, .Converged), 0) == .KeepAndRestore(c.locked)
+    assert c.locked.exposure_us == .Some(10_000)
+    assert c.is_busy() // until the preview is back
+    assert c.on_preview_frame(omacam.backend.FrameMeta {}, 0) == .Nothing
+    assert !c.is_busy()
+}
+
+test "without AE state it waits a fixed number of frames" {
+    let c = Capture.new()
+    let _ = c.begin(.Full, false, .Some(meta(10_000, 1.0, .None)), 0)
+    // A full-resolution mode at 5 frames a second: the frames take 1.6 s.
+    assert kept_at(mut c, 200, meta(10_000, 1.0, .None)) == FIXED_DISCARD
+}
+
+test "the still waits for white balance to return" {
+    // The telephoto's preview had R 1.09 / B 1.56; the fresh still mode starts at the AWB's
+    // defaults and walks back, while AE already says Converged.
+    let c = Capture.new()
+    let _ = c.begin(.Full, false, .Some(omacam.backend.FrameMeta { color_gains: .Some((1.09, 1.56)), ..meta(20_000, 1.0, .None) }), 0)
+    assert c.locked.color_gains == .Some((1.09, 1.56))
+    let early: [(f32, f32); 4] = [(1.0, 1.0), (1.0, 1.0), (1.05, 1.2), (1.08, 1.38)]
+    for g in early { assert c.on_still_frame(converged(20_000, .Some(g), .Converged), 0) == .Discard }
+    assert c.on_still_frame(converged(20_000, .Some((1.09, 1.55)), .Converged), 0) is .KeepAndRestore(_)
+}
+
+test "exposure that never converges is kept after frames and time" {
+    let searching = converged(90_000, .None, .Searching)
+    // At 30 frames a second ten frames pass in a third of a second: the wait goes on to 1.5 s.
+    let c = Capture.new()
+    let _ = c.begin(.Full, false, .Some(meta(10_000, 1.0, .None)), 0)
+    let i = kept_at(mut c, 33, searching)
+    assert at(i, 33) >= SETTLE_MIN
+    assert at(i - 1, 33) < SETTLE_MIN
+    assert c.last_still is .Some(r) && !r.settled && r.frames == i + 1
+    // At 5 a second the frames take longer: ten of them, 2 s.
+    c = Capture.new()
+    let _ = c.begin(.Full, false, .None, 0)
+    assert kept_at(mut c, 200, searching) == MAX_DISCARD
+    // At 2 a second the wait stops at 3 s, before ten frames.
+    c = Capture.new()
+    let _ = c.begin(.Full, false, .None, 0)
+    let j = kept_at(mut c, 500, searching)
+    assert at(j, 500) == SETTLE_MAX
+    assert j < MAX_DISCARD
+}
+
+test "a slow mode keeps waiting for the AGC past ten frames" {
+    // The telephoto's full mode at about 7.7 frames a second: the AGC converges on the 12th frame,
+    // after ten.
+    let c = Capture.new()
+    let _ = c.begin(.Full, false, .None, 0)
+    for i in 0u32..11 { assert c.on_still_frame(converged(33_000, .None, .Searching), at(i, 130)) == .Discard }
+    assert c.on_still_frame(converged(33_000, .None, .Converged), at(11, 130)) is .KeepAndRestore(_)
+    assert c.last_still is .Some(r) && r.settled && r.frames == 12 && r.elapsed == 1430 * MS && r.meta.ae_state == .Some(.Converged)
+}
+
+test "waits for autofocus but not forever" {
+    let c = Capture.new()
+    let scanning = meta(10_000, 1.0, .Some(.Scanning))
+    assert c.begin(.Full, true, .Some(scanning), 0) == .Nothing
+    assert c.on_preview_frame(scanning, 0) == .Nothing
+    let step = c.on_preview_frame(meta(12_000, 1.0, .Some(.Focused)), 0)
+    assert step is .StartStill(controls) && controls.exposure_us == .Some(12_000)
+
+    c = Capture.new()
+    let _ = c.begin(.Full, true, .Some(scanning), 0)
+    assert c.tick(.Some(scanning), 0) == .Nothing
+    assert c.tick(.Some(scanning), FOCUS_WAIT) is .StartStill(_)
+}
+
+test "a lens without autofocus does not wait" {
+    let c = Capture.new()
+    assert c.begin(.Full, false, .Some(meta(10_000, 1.0, .Some(.Scanning))), 0) is .StartStill(_)
+}
+
+test "a missing still frame times out" {
+    let c = Capture.new()
+    let _ = c.begin(.Full, false, .None, 0)
+    assert c.tick(.None, 1000 * MS) == .Nothing
+    assert c.tick(.None, STILL_TIMEOUT) is .Fail(_)
+    assert c.is_busy() // restoring the preview
+}
+
+test "a second shutter press while busy is ignored" {
+    let c = Capture.new()
+    let _ = c.begin(.Full, false, .None, 0)
+    assert c.begin(.Full, false, .None, 0) == .Nothing
+    assert c.wants_still_stream()
+}
+
+test "no metadata means no lock and the fixed wait" {
+    let c = Capture.new()
+    assert c.begin(.Full, false, .None, 0) == .StartStill(omacam.backend.Controls {})
+    // At 5 frames a second, the fixed wait's frames and time end together.
+    assert kept_at(mut c, 200, omacam.backend.FrameMeta {}) == FIXED_DISCARD
+    // At 30 a second the time decides: 1.5 s, not 9 frames.
+    c = Capture.new()
+    let _ = c.begin(.Full, false, .None, 0)
+    let i = kept_at(mut c, 33, omacam.backend.FrameMeta {})
+    assert at(i, 33) >= SETTLE_MIN && i > FIXED_DISCARD
+}
+
+test "a burst caps the shutter and makes it up with gain" {
+    // Night in a dim room: the AGC wants 1/5 s at gain 2.
+    let night = NIGHT.exposure(200_000, 2.0)
+    assert night.0 == 66_000
+    assert (night.1 - 2.0 * 200.0 / 66.0).abs() < 1e-3
+    // HDR outdoors: 1.5 stops under 1/50 s, gain unchanged.
+    assert HDR.exposure(20_000, 1.0) == (7071, 1.0)
+}
+
+test "a burst keeps its gain within the camera" {
+    let night = BurstSpec { max_gain: .Some(16.0), ..NIGHT }
+    // A dark room at the AGC's limit: 80 ms at the highest gain. The shutter cap would ask for
+    // gain 19.4; the camera stops at 16.
+    assert night.exposure(80_000, 16.0) == (80_000, 16.0)
+    // Below the camera's limit nothing changes.
+    assert night.exposure(100_000, 8.0) == NIGHT.exposure(100_000, 8.0)
+}
+
+test "a burst locks its exposure then keeps its frames" {
+    let spec = BurstSpec { frames: 3, under_stops: 1.0, max_exposure_us: 66_000 }
+    let c = Capture.new()
+    assert c.begin(.Burst(spec), false, .Some(settled(20_000, 2.0)), 0) is .StartStill(_)
+    // The still mode settles at 20 ms, gain 2 (after the first drops).
+    for i in 0..MIN_DISCARD { assert c.on_still_frame(settled(20_000, 2.0), at(i, 100)) == .Discard }
+    let lock = c.on_still_frame(settled(20_000, 2.0), 300 * MS)
+    assert lock is .Apply(l) && l.exposure_us == .Some(10_000) && l.analog_gain == .Some(2.0) && l.color_gains == .Some((1.8, 1.5))
+    assert c.wants_still_stream()
+    // A frame still at the old exposure is dropped.
+    assert c.on_still_frame(settled(20_000, 2.0), 400 * MS) == .Discard
+    // Three at the burst's exposure: two kept, the third ends the burst and the preview comes back
+    // at the settled exposure.
+    assert c.on_still_frame(settled(10_000, 2.0), 500 * MS) == .KeepBurst
+    assert c.on_still_frame(settled(10_050, 2.0), 600 * MS) == .KeepBurst
+    let done = c.on_still_frame(settled(10_000, 2.0), 700 * MS)
+    assert done is .KeepAndRestore(r) && r.exposure_us == .Some(20_000) && r.analog_gain == .Some(2.0)
+    assert c.burst == .Some(spec)
+    assert !c.wants_still_stream()
+    // The preview's first frame puts the exposure settings back.
+    assert c.on_preview_frame(settled(20_000, 2.0), 800 * MS) == .Unlock
+    assert !c.is_busy()
+}
+
+test "a burst gives up when the camera ignores its exposure" {
+    let c = Capture.new()
+    let _ = c.begin(.Burst(HDR), false, .Some(settled(20_000, 2.0)), 0)
+    let failed = false
+    for i in 0u32..MIN_DISCARD + 1 + BURST_APPLY_MAX + 1 {
+        if c.on_still_frame(settled(20_000, 2.0), at(i, 100)) is .Fail(_) { failed = true; break }
+    }
+    assert failed
+}
+
+test "full mode still keeps one frame" {
+    let c = Capture.new()
+    let _ = c.begin(.Full, false, .Some(settled(20_000, 2.0)), 0)
+    assert kept_at(mut c, 100, settled(20_000, 2.0)) == MIN_DISCARD
+    assert c.burst == .None
+}

@@ -1,0 +1,181 @@
+/// Tap to focus: from a tap on the picture to a focus window on the sensor, and the state of the
+/// scan it starts.
+///
+/// A tap is mapped back through the zoom crop, the mirror and the turn to a point on the frame,
+/// and from there to `ScalerCropMaximum`, the coordinates `AfWindows` uses. The processed frame is
+/// taken to show all of `ScalerCropMaximum`; the sensor drivers don't report their modes' crops
+/// yet, so on a cropped mode (the main camera's 16:9) the window lands slightly off vertically.
+///
+/// Cameras whose autofocus takes no `AfWindows` still scan when tapped, on their own fixed window,
+/// and the ring shows there, not where the tap was. A camera without autofocus shows that it's
+/// fixed-focus. A scan that reports no AF state at all, as when the lens doesn't answer, ends as
+/// unavailable instead of spinning forever.
+namespace omacam.focus
+
+/// Side of the focus window, as a fraction of the shorter frame side.
+pub const WINDOW_FRACTION: f64 = 0.15
+/// Longest a scan may take before it counts as failed.
+pub const SCAN_TIMEOUT: i64 = 2_500_000_000
+/// How long a tapped focus holds before continuous AF takes over again.
+pub const HOLD: i64 = 5_000_000_000
+/// How long the "fixed focus" or "unavailable" ring stays.
+pub const NOTICE: i64 = 1_500_000_000
+/// How long after a tap a "focused" may still be from before it.
+priv const STALE: i64 = 300_000_000
+
+/// A tap on the drawn picture as a point on the frame, both 0 to 1 (kept on the frame where the
+/// tap falls on part of the picture the frame's mode doesn't cover).
+pub fn picture_to_frame(u: f64, v: f64, t: omacam.framing.Transform) -> (f64, f64) {
+    let p = omacam.framing.upright_to_frame_point(omacam.framing.view_to_upright(u, v, t), t.rotation, t.mirror)
+    (std.f64.clamp(p.0, 0.0, 1.0), std.f64.clamp(p.1, 0.0, 1.0))
+}
+
+/// The inverse of `picture_to_frame`: where a frame point is drawn.
+pub fn frame_to_picture(x: f64, y: f64, t: omacam.framing.Transform) -> (f64, f64) {
+    let (u, v) = match t.rotation % 360 {
+        90 => (1.0 - y, x),
+        180 => (1.0 - x, 1.0 - y),
+        270 => (y, 1.0 - x),
+        _ => (x, y),
+    }
+    omacam.framing.upright_to_view(if t.mirror { 1.0 - u } else { u }, v, t)
+}
+
+/// A focus window centred on a frame point, inside `area`: a square of `WINDOW_FRACTION` of the
+/// shorter side, but at least 10 % of each side (libcamera 4.10's minimum for AfWindows).
+pub fn window(x: f64, y: f64, area: omacam.backend.Rect) -> omacam.backend.Rect {
+    let base = std.f64.max(std.num.min(area.width, area.height).to_f64() * WINDOW_FRACTION, 1.0)
+    let across = span(x, base, area.x, area.width)
+    let down = span(y, base, area.y, area.height)
+    omacam.backend.Rect { x: across.0, y: down.0, width: across.1, height: down.1 }
+}
+
+/// One side of the window: where it starts and its length.
+priv fn span(at: f64, base: f64, from: i32, length: u32) -> (i32, u32) {
+    let side = length.to_f64()
+    let n = std.num.min(std.f64.max(base, side * 0.1).to_u32(), length)
+    let start = (from.to_f64() + at * side - n.to_f64() / 2.0).round().to_i32()
+    (std.num.clamp(start, from, from + (length - n).to_i32()), n)
+}
+
+/// What the focus ring shows.
+@derive(Copy, Eq)
+pub enum Status {
+    Scanning,
+    Focused,
+    Failed,
+    /// The camera has no autofocus.
+    FixedFocus,
+    /// The scan reported nothing (the lens didn't answer).
+    Unavailable,
+    /// Continuous autofocus follows the tapped window (video).
+    Following,
+}
+
+/// The ring: where on the picture (0 to 1) and how it went.
+@derive(Copy, Eq)
+pub struct Indicator { pub u: f64, pub v: f64, pub status: Status }
+
+@derive(Copy, Eq)
+priv enum State {
+    Idle,
+    Scanning { since: i64, saw_state: bool },
+    /// A tapped focus overrides continuous AF until then.
+    Holding { until: i64 },
+    /// Only the ring stays until then.
+    Notice { until: i64 },
+}
+
+/// What a lens can do about focus.
+@derive(Copy, Eq)
+pub struct Capability {
+    pub autofocus: bool = false,
+    pub af_windows: bool = false,
+    /// `ScalerCropMaximum`, where windows are placed.
+    pub area: Option<omacam.backend.Rect> = .None,
+}
+
+@derive(Copy)
+pub struct Focus {
+    pub indicator: Option<Indicator> = .None,
+    priv state: State = .Idle,
+}
+
+pub fn Focus.new() -> Focus { Focus {} }
+
+/// True while a tapped focus overrides continuous AF.
+pub fn Focus.is_active(f: Focus) -> bool { match f.state { .Scanning { .. } | .Holding { .. } => true, _ => false } }
+
+/// When `tick` has something to do.
+pub fn Focus.next_tick(f: Focus) -> Option<i64> {
+    match f.state { .Scanning { since, .. } => .Some(since + SCAN_TIMEOUT), .Holding { until } | .Notice { until } => .Some(until), .Idle => .None }
+}
+
+/// A tap at picture point (u, v) on a lens. Returns the request to send, `.None` for a fixed-focus
+/// lens.
+pub fn Focus.tap(mut f: Focus, u: f64, v: f64, t: omacam.framing.Transform, lens: Capability, now: i64) -> Option<omacam.backend.FocusRequest> {
+    if !lens.autofocus {
+        f.state = .Notice(now + NOTICE)
+        f.indicator = .Some(Indicator { u, v, status: .FixedFocus })
+        return .None
+    }
+    f.state = .Scanning { since: now, saw_state: false }
+    if lens.af_windows && lens.area is .Some(area) {
+        let (x, y) = picture_to_frame(u, v, t)
+        f.indicator = .Some(Indicator { u, v, status: .Scanning })
+        return .Some(omacam.backend.FocusRequest { window: .Some(window(x, y, area)) })
+    }
+    // No windows: the camera scans its own centre window, so the ring shows there.
+    let (ru, rv) = frame_to_picture(0.5, 0.5, t)
+    f.indicator = .Some(Indicator { u: ru, v: rv, status: .Scanning })
+    .Some(omacam.backend.FocusRequest {})
+}
+
+/// A tap that moves continuous autofocus's window there (video): the ring shows a moment, and
+/// continuous AF never stops.
+pub fn Focus.follow(mut f: Focus, u: f64, v: f64, now: i64) {
+    f.state = .Notice(now + NOTICE)
+    f.indicator = .Some(Indicator { u, v, status: .Following })
+}
+
+/// Metadata of a frame from the current stream.
+pub fn Focus.on_meta(mut f: Focus, meta: omacam.backend.FrameMeta, now: i64) {
+    let .Scanning { since, saw_state } = f.state else { return }
+    let .Some(af) = meta.af_state else { return }
+    // The first frames may predate the trigger: wait for Scanning or a result after it.
+    if af == .Scanning {
+        f.state = .Scanning { since, saw_state: true }
+    } else if af == .Focused && (saw_state || now - since > STALE) {
+        f.finish(.Focused, now + HOLD)
+    } else if af == .Failed && saw_state {
+        f.finish(.Failed, now + HOLD)
+    }
+}
+
+priv fn Focus.finish(mut f: Focus, status: Status, until: i64) {
+    f.state = .Holding(until)
+    if f.indicator is .Some(i) { f.indicator = .Some(Indicator { status, ..i }) }
+}
+
+/// Lets time pass. True when a hold is over: go back to continuous autofocus.
+pub fn Focus.tick(mut f: Focus, now: i64) -> bool {
+    match f.state {
+        .Scanning { since, saw_state } => {
+            if now - since >= SCAN_TIMEOUT { f.finish(if saw_state { .Failed } else { .Unavailable }, now + NOTICE) }
+            false
+        }
+        .Holding { until } => {
+            if now < until { return false }
+            f.reset()
+            true
+        }
+        .Notice { until } => {
+            if now >= until { f.reset() }
+            false
+        }
+        .Idle => false,
+    }
+}
+
+/// The stream changed (lens switch, flip, still): its AF starts afresh.
+pub fn Focus.reset(mut f: Focus) { f = Focus {} }

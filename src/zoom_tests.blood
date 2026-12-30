@@ -1,0 +1,134 @@
+namespace omacam.zoom
+
+/// The Pixel 7 Pro's rear ladder: 0.45x ultrawide, 1x main, 4.78x tele.
+priv fn cheetah() -> Ladder { Ladder.new([0.45, 1.0, 4.78], 15.0) }
+
+priv const UW: u64 = 0
+priv const MAIN: u64 = 1
+priv const TELE: u64 = 2
+priv const MS: i64 = 1_000_000
+
+test "natural thresholds follow the lens factors" {
+    let l = cheetah()
+    assert l.natural(0.45) == UW
+    assert l.natural(0.5) == UW
+    assert l.natural(0.99) == UW
+    assert l.natural(1.0) == MAIN
+    assert l.natural(2.0) == MAIN
+    assert l.natural(4.77) == MAIN
+    assert l.natural(4.78) == TELE
+    assert l.natural(5.0) == TELE
+    assert l.natural(15.0) == TELE
+}
+
+test "presets land on the planned lenses and crops" {
+    let l = cheetah()
+    // 0.5x is a 10 % crop of the ultrawide.
+    assert (l.scale(0.5, l.natural(0.5)) - 1.111).abs() < 0.001
+    assert l.scale(1.0, l.natural(1.0)) == 1.0
+    // 2x is a centre crop of the main.
+    assert l.scale(2.0, l.natural(2.0)) == 2.0
+    // 5x is the tele cropped by 5/4.78.
+    assert (l.scale(5.0, l.natural(5.0)) - 1.046).abs() < 0.001
+    // 15x is a 3.1x crop of the tele.
+    assert (l.scale(15.0, TELE) - 3.138).abs() < 0.001
+}
+
+test "switching up waits for the hysteresis band" {
+    let l = cheetah()
+    // From the ultrawide, 1.0x to 1.06x stays on it.
+    assert l.sticky(1.0, UW) == UW
+    assert l.sticky(1.05, UW) == UW
+    assert l.sticky(1.061, UW) == MAIN
+    // From the main, up to 4.78 * 1.06 = 5.067 stays on it.
+    assert l.sticky(5.0, MAIN) == MAIN
+    assert l.sticky(5.07, MAIN) == TELE
+    // A jump past two thresholds goes straight to the longest lens.
+    assert l.sticky(8.0, UW) == TELE
+}
+
+test "switching down happens at the lens factor" {
+    let l = cheetah()
+    assert l.sticky(4.78, TELE) == TELE
+    assert l.sticky(4.77, TELE) == MAIN
+    assert l.sticky(1.0, MAIN) == MAIN
+    assert l.sticky(0.99, MAIN) == UW
+    assert l.sticky(0.6, TELE) == UW
+}
+
+test "a pinch back and forth across 1x does not flap" {
+    let l = cheetah()
+    let step = MAIN
+    let switches: u32 = 0
+    // Wobbling between 1.0 and 1.05 on the main never switches, except once when it drops below 1.0.
+    let above: Vec<f64> = [1.02, 1.04, 1.01, 1.03, 1.05, 1.02]
+    for z in above {
+        let next = l.sticky(z, step)
+        if next != step { switches += 1; step = next }
+    }
+    assert switches == 0
+    let across: Vec<f64> = [0.98, 1.02, 1.04, 1.01, 1.05]
+    for z in across {
+        let next = l.sticky(z, step)
+        if next != step { switches += 1; step = next }
+    }
+    assert switches == 1 // down at 0.98, then held in the band
+    assert step == UW
+}
+
+test "the slider is logarithmic and round trips" {
+    let l = cheetah()
+    assert l.to_slider(0.45) == 0.0
+    assert (l.to_slider(15.0) - 1.0).abs() < 1e-12
+    let mid = l.from_slider(0.5)
+    assert (mid - (0.45f64 * 15.0).sqrt()).abs() < 1e-9
+    let zooms: Vec<f64> = [0.45, 0.7, 1.0, 2.0, 4.78, 9.0, 15.0]
+    for z in zooms { assert (l.from_slider(l.to_slider(z)) - z).abs() < 1e-9 }
+    assert l.clamp(100.0) == 15.0
+    assert l.clamp(0.1) == 0.45
+    assert l.clamp(std.f64.NAN) == 1.0
+}
+
+test "a gesture switches only after settling" {
+    let p = Planner.new(cheetah(), 1.0)
+    assert p.target == MAIN
+    assert p.set(6.0, .Gesture, 0) == .None
+    assert p.is_settling()
+    assert p.tick(100 * MS) == .None
+    // Still moving: the settle timer restarts.
+    let _ = p.set(6.5, .Gesture, 120 * MS)
+    assert p.tick(200 * MS) == .None
+    assert p.tick(271 * MS) == .Some(TELE)
+    assert !p.is_settling()
+    assert p.tick(400 * MS) == .None
+}
+
+test "releasing a gesture decides at once" {
+    let p = Planner.new(cheetah(), 1.0)
+    let _ = p.set(0.6, .Gesture, 0)
+    assert p.release(10 * MS) == .Some(UW)
+}
+
+test "presets switch now without hysteresis" {
+    let p = Planner.new(cheetah(), 1.0)
+    // 5x is inside main's hysteresis band, but a preset takes the tele.
+    assert p.set(5.0, .Preset, 0) == .Some(TELE)
+    assert p.set(2.0, .Preset, 0) == .Some(MAIN)
+    assert p.set(2.5, .Preset, 0) == .None
+    assert p.set(0.5, .Preset, 0) == .Some(UW)
+}
+
+test "next_tick is when the zoom has settled" {
+    let p = Planner.new(cheetah(), 1.0)
+    assert p.next_tick() == .None
+    let _ = p.set(3.0, .Gesture, 50 * MS)
+    assert p.next_tick() == .Some(200 * MS)
+}
+
+test "a ladder of one lens zooms digitally" {
+    let l = Ladder.new([1.0], 4.0)
+    assert l.natural(0.5) == 0
+    assert l.sticky(3.0, 0) == 0
+    assert l.clamp(0.5) == 1.0
+    assert l.scale(3.0, 0) == 3.0
+}

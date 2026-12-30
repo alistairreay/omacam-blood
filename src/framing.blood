@@ -1,0 +1,155 @@
+/// Which part of a lens's frame the picture shows at a zoom, so that every lens frames the same
+/// scene the same way.
+///
+/// Three coordinate spaces meet here:
+///
+/// - the frame: the pixels a camera delivers, in its sensor's axes;
+/// - a lens's picture: its whole field of view (the still mode's), turned upright and, for the
+///   selfie camera, mirrored. A preview mode may show only part of it (`omacam.lens.Lens`'s
+///   `coverage`): the main camera's 16:9 mode crops the height of its 4:3 sensor;
+/// - the view: what the screen, the photo and the video show: a window of the picture, `1 / scale`
+///   of its size about a centre.
+///
+/// Zoom is measured on the picture, against the main camera's, so a frame from any lens at the
+/// same zoom shows the same part of the scene, whatever its mode crops. The view's centre follows
+/// the lenses' optical axes (`view_center`): it slides from one lens's axis to the next lens's as
+/// the zoom goes from the one's factor to the other's, so at a switch the new lens's view is
+/// centred where the old one's was.
+namespace omacam.framing
+
+priv const MIDDLE: (f64, f64) = (0.5, 0.5)
+priv const WHOLE: (f64, f64) = (1.0, 1.0)
+
+/// How to draw a frame of one lens.
+@derive(Copy, Eq)
+pub struct Transform {
+    /// Magnification of the picture about `center` (the zoom crop), never below 1.
+    pub scale: f64 = 1.0,
+    /// Clockwise degrees that turn the frame upright.
+    pub rotation: u32 = 0,
+    /// Mirror left to right after turning upright: the selfie preview.
+    pub mirror: bool = false,
+    /// The view's centre on the picture (upright, mirrored as shown, 0 to 1).
+    pub center: (f64, f64) = MIDDLE,
+    /// The share of the picture the frame covers, upright (width, height): below 1 where the
+    /// frame's mode crops the field of view.
+    pub coverage: (f64, f64) = WHOLE,
+}
+
+/// A lens as the view's centre needs it: its zoom factor and its optical axis on the main camera's
+/// upright picture.
+@derive(Copy, Eq)
+pub struct Axis { pub zoom: f64, pub at: (f64, f64) }
+
+/// A pair along the frame's axes (width, height) turned upright by `rotation`.
+pub fn upright_pair(pair: (f64, f64), rotation: u32) -> (f64, f64) {
+    if rotation % 180 == 90 { (pair.1, pair.0) } else { pair }
+}
+
+/// The view's centre on the main camera's upright picture at `zoom`, for the lenses of one side,
+/// ascending: from each lens's axis at its own factor to the next lens's at the next factor, along
+/// the logarithm of the zoom. Past the longest lens it stays on that lens's axis.
+pub fn view_center(zoom: f64, lenses: [Axis]) -> (f64, f64) {
+    if lenses.len() == 0 { return (0.5, 0.5) }
+    if !std.f64.is_finite(zoom) || zoom <= lenses[0].zoom { return lenses[0].at }
+    for i in 1..lenses.len() {
+        let a = lenses[i - 1]
+        let b = lenses[i]
+        if zoom < b.zoom && b.zoom > a.zoom {
+            let t = unit(std.f64.ln(zoom / a.zoom) / std.f64.ln(b.zoom / a.zoom))
+            return (a.at.0 + t * (b.at.0 - a.at.0), a.at.1 + t * (b.at.1 - a.at.1))
+        }
+    }
+    lenses[lenses.len() - 1].at
+}
+
+/// The view's centre on one lens's own picture: `main_center` (on the main camera's picture) moved
+/// into the lens's picture, which spans `1 / lens_zoom` of the main one's about `lens_axis`; then
+/// held where the view, `1 / scale` of the picture, stays inside it.
+pub fn lens_center(main_center: (f64, f64), lens_zoom: f64, lens_axis: (f64, f64), scale: f64) -> (f64, f64) {
+    let half = 0.5 / std.f64.max(scale, 1.0)
+    let x = 0.5 + (main_center.0 - lens_axis.0) * lens_zoom
+    let y = 0.5 + (main_center.1 - lens_axis.1) * lens_zoom
+    (std.f64.clamp(x, half, 1.0 - half), std.f64.clamp(y, half, 1.0 - half))
+}
+
+/// A point on the view (0 to 1) as the same point on the upright, mirrored-as-shown frame (outside
+/// 0 to 1 where the frame's mode doesn't cover the picture).
+pub fn view_to_upright(u: f64, v: f64, t: Transform) -> (f64, f64) {
+    let s = std.f64.max(t.scale, 1.0)
+    let x = t.center.0 + (u - 0.5) / s
+    let y = t.center.1 + (v - 0.5) / s
+    (0.5 + (x - 0.5) / t.coverage.0, 0.5 + (y - 0.5) / t.coverage.1)
+}
+
+/// The inverse of `view_to_upright`.
+pub fn upright_to_view(x: f64, y: f64, t: Transform) -> (f64, f64) {
+    let s = std.f64.max(t.scale, 1.0)
+    let px = 0.5 + (x - 0.5) * t.coverage.0
+    let py = 0.5 + (y - 0.5) * t.coverage.1
+    (0.5 + (px - t.center.0) * s, 0.5 + (py - t.center.1) * s)
+}
+
+/// A point of the upright, mirrored-as-shown picture (0 to 1) on the frame's own axes.
+pub fn upright_to_frame_point(p: (f64, f64), rotation: u32, mirror: bool) -> (f64, f64) {
+    let u = if mirror { 1.0 - p.0 } else { p.0 }
+    let v = p.1
+    match rotation % 360 {
+        90 => (v, 1.0 - u),
+        180 => (1.0 - u, 1.0 - v),
+        270 => (1.0 - v, u),
+        _ => (u, v),
+    }
+}
+
+/// A move on the upright picture (shares of its sides) as a move on the frame's own axes.
+pub fn upright_to_frame_vector(d: (f64, f64), rotation: u32, mirror: bool) -> (f64, f64) {
+    let a = upright_to_frame_point((0.5, 0.5), rotation, mirror)
+    let b = upright_to_frame_point((0.5 + d.0, 0.5 + d.1), rotation, mirror)
+    (b.0 - a.0, b.1 - a.1)
+}
+
+/// A rectangle in fractional pixels.
+@derive(Copy, Eq)
+pub struct Window { pub x: f64 = 0.0, pub y: f64 = 0.0, pub width: f64 = 0.0, pub height: f64 = 0.0 }
+
+/// The part of a frame of `size` that the view shows, in frame pixels: the view's window of the
+/// picture (shaped `aspect`, width over height upright, or the picture's own shape), inside the
+/// frame. Where the frame doesn't cover the whole window (the main camera's 16:9 mode in a 4:3
+/// view, near 1x) it is the part the frame does cover.
+pub fn frame_window(t: Transform, size: omacam.backend.Size, aspect: Option<f64>) -> Window {
+    let fw = size.width.to_f64()
+    let fh = size.height.to_f64()
+    if fw <= 0.0 || fh <= 0.0 { return Window {} }
+    // The upright frame, and the picture it covers part of.
+    let (uw, uh) = upright_pair((fw, fh), t.rotation)
+    let pw = uw / t.coverage.0
+    let ph = uh / t.coverage.1
+    let w = pw
+    let h = ph
+    if aspect is .Some(a) && std.f64.is_finite(a) && a > 0.0 {
+        if pw / ph > a { w = ph * a } else { h = pw / a }
+    }
+    let s = std.f64.max(t.scale, 1.0)
+    w /= s
+    h /= s
+    // The window on the upright frame, then inside it.
+    let x = t.center.0 * pw - w / 2.0 - (pw - uw) / 2.0
+    let y = t.center.1 * ph - h / 2.0 - (ph - uh) / 2.0
+    let right = std.f64.min(x + w, uw)
+    let bottom = std.f64.min(y + h, uh)
+    x = std.f64.max(x, 0.0)
+    y = std.f64.max(y, 0.0)
+    w = std.f64.max(right - x, 0.0)
+    h = std.f64.max(bottom - y, 0.0)
+    if t.mirror { x = uw - x - w }
+    // Back from upright to the frame: the inverse of a clockwise turn.
+    match t.rotation % 360 {
+        90 => Window { x: y, y: uw - x - w, width: h, height: w },
+        180 => Window { x: uw - x - w, y: uh - y - h, width: w, height: h },
+        270 => Window { x: uh - y - h, y: x, width: h, height: w },
+        _ => Window { x, y, width: w, height: h },
+    }
+}
+
+priv fn unit(x: f64) -> f64 { std.f64.clamp(x, 0.0, 1.0) }

@@ -1,0 +1,181 @@
+/// What the user does to exposure, white balance and focus: tap to meter, the EV slider, AE/AF
+/// lock, and the Pro panel's values. `effective` is what the controller sends to the camera.
+///
+/// - Tap to meter: a tap meters its window where the camera has spot metering. Where it has not,
+///   the tapped area's mean brightness is brought to mid-grey through ExposureValue. A camera
+///   without either only focuses.
+/// - The EV slider adds to that, -2 to +2 EV, and resets at the next tap or lens switch.
+/// - AE/AF lock (long press) holds the exposure and the lens position; a tap releases it.
+/// - Pro values (shutter, ISO, white balance, focus by hand) hold until set back to Auto, across
+///   lens switches; each applies only where the lens's camera offers the control.
+namespace omacam.metering
+
+/// The brightness a metered area is brought to: 18 % grey in sRGB.
+pub const MID_GREY: f64 = 118.0
+/// The EV range of the tap metering and the slider.
+pub const EV_LIMIT: f32 = 2.0
+
+/// A held exposure (AE/AF lock).
+@derive(Copy, Eq)
+priv struct Lock {
+    /// AeEnable=false: the camera holds its exposure.
+    ae_hold: bool,
+    /// Otherwise the reported exposure time and gain, held as if set by hand.
+    held: Option<(i32, f32)>,
+    /// The reported lens position, held as focus by hand...
+    lens: Option<f32>,
+    /// ...or continuous focus paused (AfPause).
+    af_pause: bool,
+}
+
+@derive(Copy, Eq)
+pub struct Metering {
+    /// The Pro values. Their `ev` is unused: EV is metering plus slider.
+    pub pro: omacam.backend.ExposureSettings = omacam.backend.ExposureSettings {},
+    /// What the slider adds, EV.
+    pub ev_user: f32 = 0.0,
+    priv ev_meter: f32 = 0.0,
+    priv held: Option<Lock> = .None,
+    /// The last tap metered its window (AeMeteringMode Spot).
+    priv spot: bool = false,
+}
+
+pub fn Metering.new() -> Metering { Metering {} }
+pub fn Metering.is_locked(m: Metering) -> bool { m.held is .Some(_) }
+
+/// The settings to send to a camera with `caps`: what it can't do stays automatic, and values are
+/// kept inside its ranges.
+pub fn Metering.effective(m: Metering, caps: omacam.backend.Caps) -> omacam.backend.ExposureSettings {
+    let held = m.held ?? Lock { ae_hold: false, held: .None, lens: .None, af_pause: false }
+    let shutter = m.pro.shutter
+    let gain = m.pro.gain
+    if held.held is .Some(h) { shutter = .Some(h.0); gain = .Some(h.1) }
+    let lens = clamped(omacam.backend.either(held.lens, m.pro.lens), caps.lens_position)
+    omacam.backend.ExposureSettings {
+        ev: if caps.ev is .Some(_) { clamp_ev(m.ev_meter + m.ev_user, caps) } else { 0.0 },
+        shutter: if shutter is .Some(t) && caps.manual_exposure && caps.exposure_time is .Some(r) { .Some(std.num.clamp(t, r.0, std.num.max(r.0, r.1))) } else { .None },
+        gain: if caps.manual_exposure { clamped(gain, caps.gain) } else { .None },
+        white_balance: if m.pro.white_balance is .Some(w) { balance(w, caps) } else { .None },
+        lens,
+        ae_hold: held.ae_hold && caps.ae_enable,
+        af_hold: held.af_pause && caps.af_pause && !(lens is .Some(_)),
+        spot: m.spot && caps.ae_metering,
+    }
+}
+
+/// White balance as the camera can take it: a preset where it has none becomes the preset's
+/// temperature, or its gains.
+priv fn balance(w: omacam.backend.Awb, caps: omacam.backend.Caps) -> Option<omacam.backend.Awb> {
+    match w {
+        .Preset(p) => {
+            if caps.awb_modes { return .Some(w) }
+            if caps.color_temperature is .Some(_) { return balance(.Kelvin(p.kelvin()), caps) }
+            let g = p.gains()
+            balance(.Gains(g.0, g.1), caps)
+        }
+        .Kelvin(k) => {
+            let .Some(r) = caps.color_temperature else { return .None }
+            .Some(.Kelvin(std.num.clamp(k.to_i32(), r.0, std.num.max(r.0, r.1)).to_u32()))
+        }
+        .Gains(red, blue) => {
+            let .Some(r) = caps.color_gains else { return .None }
+            .Some(.Gains(within(red, r), within(blue, r)))
+        }
+    }
+}
+
+/// A tap: releases a lock, resets the slider, and meters the tapped area (its mean luma, 0 to 255)
+/// when the camera has ExposureValue. Returns whether anything changed.
+pub fn Metering.tap(mut m: Metering, luma: Option<f64>, caps: omacam.backend.Caps) -> bool {
+    let before = m
+    m.held = .None
+    m.ev_user = 0.0
+    // Spot metering where the camera offers it; else the area's brightness, through EV.
+    m.spot = caps.ae_metering
+    m.ev_meter = 0.0
+    if luma is .Some(l) && l > 0.5 && caps.ev is .Some(_) && !m.spot { m.ev_meter = clamp_ev(std.f64.log2(MID_GREY / l).to_f32(), caps) }
+    m != before
+}
+
+/// The EV slider. Metering plus slider stays inside the camera's range.
+pub fn Metering.set_ev(mut m: Metering, ev: f32, caps: omacam.backend.Caps) {
+    let user = std.f32.clamp(ev, -EV_LIMIT, EV_LIMIT)
+    m.ev_user = clamp_ev(m.ev_meter + user, caps) - m.ev_meter
+}
+
+/// AE/AF lock. With AeEnable the camera holds its own exposure; else the exposure time and gain
+/// the last frame reported are held as if set by hand (which needs them in the metadata, and a
+/// camera that takes them). Focus holds at the reported lens position, or through AfPause. False
+/// when the camera can't.
+pub fn Metering.lock(mut m: Metering, meta: Option<omacam.backend.FrameMeta>, caps: omacam.backend.Caps) -> bool {
+    let last = meta ?? omacam.backend.FrameMeta {}
+    let held: Option<(i32, f32)> = .None
+    if last.exposure_us is .Some(t) && last.analog_gain is .Some(g) && caps.manual_shutter() && caps.manual_gain() { held = .Some((t, g)) }
+    if !caps.ae_enable && !(held is .Some(_)) { return false }
+    let lens: Option<f32> = if caps.lens_position is .Some(_) { last.lens_position } else { .None }
+    m.held = .Some(Lock {
+        ae_hold: caps.ae_enable,
+        held: if caps.ae_enable { .None } else { held },
+        lens,
+        af_pause: caps.af_pause && !(lens is .Some(_)),
+    })
+    true
+}
+
+pub fn Metering.unlock(mut m: Metering) { m.held = .None }
+
+/// Another lens: metering, the slider and a lock start over; Pro values stay.
+pub fn Metering.lens_switched(mut m: Metering) { m = Metering { pro: m.pro } }
+
+/// Back to fully automatic.
+pub fn Metering.reset(mut m: Metering) { m = Metering {} }
+
+priv fn within(x: f32, range: (f32, f32)) -> f32 { std.f32.clamp(x, range.0, std.f32.max(range.0, range.1)) }
+
+priv fn clamped(x: Option<f32>, range: Option<(f32, f32)>) -> Option<f32> {
+    if x is .Some(v) && range is .Some(r) { .Some(within(v, r)) } else { .None }
+}
+
+/// Inside the camera's EV range and ours; 0 where it has none.
+priv fn clamp_ev(ev: f32, caps: omacam.backend.Caps) -> f32 {
+    let .Some(r) = caps.ev else { return 0.0 }
+    within(ev, (std.f32.max(r.0, -EV_LIMIT), std.f32.min(r.1, EV_LIMIT)))
+}
+
+/// Gain to ISO for a sensor whose ISO at gain 1 is `base`.
+pub fn iso(gain: f64, base: f64) -> u32 { std.f64.max((gain * base).round(), 1.0).to_u32() }
+
+pub fn gain_for_iso(iso: u32, base: f64) -> f32 { (iso.to_f64() / std.f64.max(base, 1.0)).to_f32() }
+
+/// Whole stops from 1/8000 s to 1 s, in microseconds.
+priv const STOPS: [i32; 14] = [125, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_667, 33_333, 66_667, 125_000, 250_000, 500_000, 1_000_000]
+
+/// Shutter speeds a dial offers inside `range`, in microseconds.
+pub fn shutter_stops(range: (i32, i32)) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for t in STOPS { if t >= range.0 && t <= range.1 { out.push(t) } }
+    out
+}
+
+/// ISO values a dial offers: whole stops from the base up to the most the gain range allows.
+pub fn iso_stops(base: f64, gain: (f32, f32)) -> Vec<u32> {
+    let hi = (base * gain.1.to_f64()).round().to_u32()
+    let v = std.num.max((base * std.f32.max(gain.0, 1.0).to_f64()).round().to_u64(), 1)
+    let out: Vec<u32> = []
+    while v <= hi.to_u64() {
+        out.push(v.to_u32())
+        v *= 2
+    }
+    if out.len() > 0 && out[out.len() - 1] != hi { out.push(hi) }
+    out
+}
+
+/// A shutter speed as photographers write it: "1/120", "1/4", "1 s".
+pub fn format_shutter(us: i32) -> str {
+    if us <= 0 { return "-" }
+    if us < 1_000_000 { return "1/${(1e6 / us.to_f64()).round().to_i64()}" }
+    let s = us.to_f64() / 1e6
+    if (s - s.round()).abs() < 0.05 { return "${s.round().to_i64()} s" }
+    let tenths = (s * 10.0).round().to_i64()
+    "${tenths / 10}.${tenths % 10} s"
+}

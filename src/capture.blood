@@ -1,0 +1,350 @@
+/// The still-capture sequence.
+///
+/// The software ISP gives one processed stream, so a full-resolution still is a short
+/// reconfiguration into the camera's large mode:
+///
+/// 1. Shutter: if autofocus is still scanning, wait for it (at most `FOCUS_WAIT`); then read the
+///    last exposure, gain and colour gains.
+/// 2. Reconfigure to the still mode, with those values as start hints.
+/// 3. Drop frames until the auto-exposure says Converged (libcamera 4.10's AeState) and the white
+///    balance is back near the preview's, or, on a libcamera without AeState, `FIXED_DISCARD`
+///    frames and `SETTLE_MIN`; at least `MIN_DISCARD` frames. If that doesn't come, keep a frame
+///    anyway once both `MAX_DISCARD` frames and `SETTLE_MIN` have passed, or at `SETTLE_MAX`. The
+///    wait is by time as well as frames because the full-resolution modes run at 5 to 13 frames a
+///    second: ten frames could end before the AGC had converged, and the telephoto's stills came
+///    out dark. A freshly started mode also begins with the AWB's default gains; a still kept on
+///    its first frames came out yellow on the telephoto. Times count from the still stream's first
+///    frame.
+/// 4. Reconfigure back to the preview mode with the same hints.
+///
+/// Quick mode keeps the next preview frame instead, with no reconfiguring.
+///
+/// Burst mode (Night and HDR, merged by `omacam.merge`) settles the same way, then locks one
+/// exposure for the whole burst: the settled one, the mode's stops under it, with the shutter
+/// capped for a handheld phone and the analog gain making up the rest. It drops frames until the
+/// camera reports that exposure, keeps `BurstSpec.frames` of them, and goes back to the preview at
+/// the settled exposure.
+///
+/// The machine is pure: the controller feeds it frames and time, and acts on the `Step`s it
+/// returns.
+namespace omacam.capture
+
+/// Longest wait for autofocus to finish before taking the picture anyway.
+pub const FOCUS_WAIT: i64 = 500_000_000
+/// Frames to drop at least after the still mode starts (the sensor applies controls two late).
+pub const MIN_DISCARD: u32 = 2
+/// Frames to see before keeping one that hasn't settled (with `SETTLE_MIN`).
+pub const MAX_DISCARD: u32 = 10
+/// The least time the still stream runs before a frame that hasn't settled (or, without AeState,
+/// any frame) is kept.
+pub const SETTLE_MIN: i64 = 1_500_000_000
+/// The longest wait for the exposure to settle: past it the next frame is kept whatever it says.
+pub const SETTLE_MAX: i64 = 3_000_000_000
+/// On a libcamera that reports no AeState: the frames to drop before keeping one, a fixed wait for
+/// exposure and white balance to settle.
+pub const FIXED_DISCARD: u32 = 8
+/// Longest wait for the still frame before giving up.
+pub const STILL_TIMEOUT: i64 = 6_000_000_000
+/// How close each colour gain must be to the preview's.
+pub const GAINS_WITHIN: f64 = 0.10
+/// Without the preview's gains to compare: how little they may change from one frame to the next
+/// to count as settled.
+pub const GAINS_STEADY: f64 = 0.03
+/// How close a burst frame's exposure time and gain must be to the burst's.
+pub const BURST_WITHIN: f64 = 0.06
+/// Frames to wait for the camera to apply the burst's exposure.
+pub const BURST_APPLY_MAX: u32 = 8
+
+/// A burst: how many frames, how far under the settled exposure, and the longest shutter a frame
+/// may have.
+@derive(Copy, Eq)
+pub struct BurstSpec {
+    pub frames: u32,
+    /// Stops under the settled exposure (0 keeps it).
+    pub under_stops: f32,
+    /// The longest exposure time a frame (hand shake); gain makes up the rest.
+    pub max_exposure_us: i32,
+    /// The camera's highest analog gain, when known: past it the shutter grows back instead, as
+    /// the camera can't take more gain.
+    pub max_gain: Option<f32> = .None,
+}
+
+/// Many frames at the settled brightness, each at most 1/15 s.
+pub const NIGHT: BurstSpec = BurstSpec { frames: 12, under_stops: 0.0, max_exposure_us: 66_000 }
+/// Fewer frames, 1.5 stops under so the highlights don't clip.
+pub const HDR: BurstSpec = BurstSpec { frames: 8, under_stops: 1.5, max_exposure_us: 33_000 }
+
+/// The burst's exposure time and analog gain, from the settled ones.
+pub fn BurstSpec.exposure(b: BurstSpec, settled_us: i32, settled_gain: f32) -> (i32, f32) {
+    let longest = b.max_exposure_us.to_f64()
+    let t = settled_us.to_f64() * std.f64.pow(2.0, -b.under_stops.to_f64())
+    let g = std.f32.max(settled_gain, 1.0).to_f64()
+    if t > longest {
+        g *= t / longest
+        t = longest
+    }
+    // A gain the camera can't take would be clamped, and the burst would wait for it in vain:
+    // lengthen the shutter instead.
+    if b.max_gain is .Some(m) && m >= 1.0 && g > m.to_f64() {
+        t *= g / m.to_f64()
+        g = m.to_f64()
+    }
+    (std.f64.max(t.round(), 1.0).to_i32(), g.to_f32())
+}
+
+@derive(Copy, Eq)
+pub enum Mode {
+    /// A preview frame, at preview resolution.
+    Quick,
+    /// A frame from the still mode, at full resolution.
+    Full,
+    /// Several frames from the still mode at one locked exposure.
+    Burst(BurstSpec),
+}
+
+/// What the controller should do next.
+@derive(Eq)
+pub enum Step {
+    Nothing,
+    /// Switch the current lens to its still mode with these hints.
+    StartStill(omacam.backend.Controls),
+    /// Keep the frame just given as the picture.
+    Keep,
+    /// Hold this exposure and colour on the still stream (a burst's lock); drop this frame.
+    Apply(omacam.backend.Controls),
+    /// Keep this frame as one of a burst; more follow.
+    KeepBurst,
+    /// Keep this frame and go back to the preview with these hints.
+    KeepAndRestore(omacam.backend.Controls),
+    /// Drop this frame.
+    Discard,
+    /// Give up and go back to the preview.
+    Fail(str),
+    /// The preview is back after a burst: put the exposure settings back. The burst's lock set
+    /// them by hand, and the controls a stream starts with don't reach the camera's exposure loop,
+    /// so the preview would keep the burst's exposure.
+    Unlock,
+}
+
+@derive(Copy, Eq)
+priv enum State {
+    Idle,
+    QuickWait,
+    WaitFocus,
+    Still,
+    /// Waiting for the camera to apply the burst's exposure.
+    BurstApply,
+    BurstKeep,
+    Restoring,
+}
+
+/// How a still was chosen, for the log.
+@derive(Copy, Eq)
+pub struct Report {
+    /// Still frames seen, the kept one included.
+    pub frames: u32,
+    /// From the still stream's first frame to the kept one.
+    pub elapsed: i64,
+    /// The exposure settled (Converged, or the fixed wait), rather than the wait running out.
+    pub settled: bool,
+    pub meta: omacam.backend.FrameMeta,
+}
+
+@derive(Copy)
+pub struct Capture {
+    priv state: State = .Idle,
+    /// When the wait for focus, or for the still's frames, is over.
+    priv deadline: i64 = 0,
+    /// Still frames seen.
+    priv seen: u32 = 0,
+    /// When the still stream's first frame arrived.
+    priv first: Option<i64> = .None,
+    priv last_gains: Option<(f32, f32)> = .None,
+    /// The still runs at the preview's exposure, gain and colour, set by hand (`hold_still`).
+    priv held: bool = false,
+    /// The burst's exposure and gain, the frames that didn't have it yet, and those kept.
+    priv burst_time: i32 = 0,
+    priv burst_gain: f32 = 0.0,
+    priv waited: u32 = 0,
+    priv kept: u32 = 0,
+    /// What the preview comes back with.
+    pub locked: omacam.backend.Controls = omacam.backend.Controls {},
+    /// How the last still was chosen.
+    pub last_still: Option<Report> = .None,
+    /// The burst the current (or last) capture takes, if it is one.
+    pub burst: Option<BurstSpec> = .None,
+}
+
+/// The controls that hold the exposure and colour of `meta`.
+pub fn lock_from(meta: Option<omacam.backend.FrameMeta>) -> omacam.backend.Controls {
+    let .Some(m) = meta else { return omacam.backend.Controls {} }
+    omacam.backend.Controls {
+        exposure_us: m.exposure_us, analog_gain: m.analog_gain, color_gains: m.color_gains, lens_position: m.lens_position,
+    }
+}
+
+pub fn Capture.new() -> Capture { Capture {} }
+
+pub fn Capture.is_busy(c: Capture) -> bool { c.state != .Idle }
+
+/// When `tick` has something to do.
+pub fn Capture.next_tick(c: Capture) -> Option<i64> { if c.state == .WaitFocus || c.wants_still_stream() { .Some(c.deadline) } else { .None } }
+
+/// True while frames belong to the still stream (the preview should stay frozen).
+pub fn Capture.wants_still_stream(c: Capture) -> bool { c.state == .Still || c.state == .BurstApply || c.state == .BurstKeep }
+
+/// The shutter was pressed. `last` is what the preview's last frame reported.
+pub fn Capture.begin(mut c: Capture, mode: Mode, autofocus: bool, last: Option<omacam.backend.FrameMeta>, now: i64) -> Step {
+    if c.is_busy() { return .Nothing }
+    c.burst = if mode is .Burst(spec) { .Some(spec) } else { .None }
+    if mode == .Quick {
+        c.state = .QuickWait
+        return .Nothing
+    }
+    if autofocus && last is .Some(m) && m.af_state == .Some(.Scanning) {
+        c.state = .WaitFocus
+        c.deadline = now + FOCUS_WAIT
+        return .Nothing
+    }
+    c.go_still(last, now)
+}
+
+priv fn Capture.go_still(mut c: Capture, last: Option<omacam.backend.FrameMeta>, now: i64) -> Step {
+    c.locked = lock_from(last)
+    c.state = .Still
+    c.deadline = now + STILL_TIMEOUT
+    c.seen = 0
+    c.first = .None
+    c.last_gains = .None
+    c.held = false
+    .StartStill(c.locked)
+}
+
+/// The still just started holds the preview's exposure, gain and colour by hand (a mode whose own
+/// statistics mislead the ISP, as a quad-Bayer one does its white balance): its first frame that
+/// shows them is kept, with no wait for the AE.
+pub fn Capture.hold_still(mut c: Capture) { if c.state == .Still { c.held = true } }
+
+/// A frame from the preview stream.
+pub fn Capture.on_preview_frame(mut c: Capture, meta: omacam.backend.FrameMeta, now: i64) -> Step {
+    match c.state {
+        .QuickWait => {
+            c.state = .Idle
+            .Keep
+        }
+        .WaitFocus => if meta.af_state == .Some(.Focused) || meta.af_state == .Some(.Failed) || now >= c.deadline { c.go_still(.Some(meta), now) } else { .Nothing },
+        .Restoring => {
+            c.state = .Idle
+            if c.burst is .Some(_) { .Unlock } else { .Nothing }
+        }
+        _ => .Nothing,
+    }
+}
+
+/// A frame from the still stream, arriving at `now`.
+pub fn Capture.on_still_frame(mut c: Capture, meta: omacam.backend.FrameMeta, now: i64) -> Step {
+    if c.state == .BurstApply || c.state == .BurstKeep { return c.on_burst_frame(meta, now) }
+    if c.state != .Still { return .Discard }
+    c.seen += 1
+    let first = c.first ?? now
+    c.first = .Some(first)
+    let elapsed = std.num.max(now - first, 0)
+    let previous = c.last_gains
+    c.last_gains = meta.color_gains
+    // A held still's frames say whether they have its settings; others drop the first few, which
+    // may still have the old ones.
+    if c.seen <= MIN_DISCARD && !c.held { return .Discard }
+    let color = if meta.color_gains is .Some(got) {
+        if c.locked.color_gains is .Some(want) { close(got, want, GAINS_WITHIN) } else if previous is .Some(p) { close(got, p, GAINS_STEADY) } else { false }
+    } else { true } // the camera reports no gains: nothing to wait for
+    let settled = if c.held {
+        color && agree(time(meta.exposure_us), time(c.locked.exposure_us)) && agree(meta.analog_gain, c.locked.analog_gain)
+    } else if meta.ae_state is .Some(ae) {
+        // libcamera 4.10 says when its AE has converged (also when it sits at a limit).
+        ae == .Converged && color
+    } else {
+        // Older: a fixed wait, by frames and by time.
+        c.seen > FIXED_DISCARD && elapsed >= SETTLE_MIN
+    }
+    let out_of_time = c.seen > MAX_DISCARD && elapsed >= SETTLE_MIN || elapsed >= SETTLE_MAX
+    if !settled && !out_of_time { return .Discard }
+    c.last_still = .Some(Report { frames: c.seen, elapsed, settled, meta })
+    if c.burst is .Some(spec) { return c.lock_burst(spec, meta, now) }
+    c.state = .Restoring
+    .KeepAndRestore(c.locked)
+}
+
+/// Locks the burst's exposure on the settled frame's values; the preview comes back at the settled
+/// ones.
+priv fn Capture.lock_burst(mut c: Capture, spec: BurstSpec, meta: omacam.backend.FrameMeta, now: i64) -> Step {
+    let before = c.locked
+    let time = omacam.backend.either(meta.exposure_us, before.exposure_us) ?? 10_000i32
+    let gain = omacam.backend.either(meta.analog_gain, before.analog_gain) ?? 1.0f32
+    let e = spec.exposure(time, gain)
+    c.burst_time = e.0
+    c.burst_gain = e.1
+    c.locked = lock_from(.Some(meta))
+    c.locked.lens_position = omacam.backend.either(meta.lens_position, before.lens_position)
+    c.state = .BurstApply
+    c.waited = 0
+    c.kept = 0
+    c.deadline = now + STILL_TIMEOUT
+    .Apply(omacam.backend.Controls {
+        exposure_us: .Some(e.0), analog_gain: .Some(e.1), color_gains: meta.color_gains, lens_position: c.locked.lens_position,
+    })
+}
+
+/// A still-stream frame while a burst locks or keeps its frames.
+priv fn Capture.on_burst_frame(mut c: Capture, meta: omacam.backend.FrameMeta, now: i64) -> Step {
+    c.seen += 1
+    let applied = meta.exposure_us is .Some(t) && meta.analog_gain is .Some(g)
+        && near(t.to_f64(), c.burst_time.to_f64(), BURST_WITHIN) && near(g.to_f64(), c.burst_gain.to_f64(), BURST_WITHIN)
+    if !applied {
+        // Once it was applied, a frame off the burst's exposure (rare: a control re-applied late)
+        // would merge badly: leave it out.
+        if c.state == .BurstKeep { return .Discard }
+        c.waited += 1
+        if c.waited <= BURST_APPLY_MAX { return .Discard }
+        c.state = .Restoring
+        return .Fail("the camera didn't take the burst's exposure")
+    }
+    c.state = .BurstKeep
+    c.kept += 1
+    if c.burst is .Some(spec) && c.kept < spec.frames { return .KeepBurst }
+    c.last_still = .Some(Report { frames: c.seen, elapsed: std.num.max(now - (c.first ?? now), 0), settled: true, meta })
+    c.state = .Restoring
+    .KeepAndRestore(c.locked)
+}
+
+/// Lets time pass.
+pub fn Capture.tick(mut c: Capture, last: Option<omacam.backend.FrameMeta>, now: i64) -> Step {
+    if now < c.deadline { return .Nothing }
+    match c.state {
+        .WaitFocus => c.go_still(last, now),
+        .Still => {
+            c.state = .Restoring
+            .Fail("the still frame didn't arrive")
+        }
+        .BurstApply | .BurstKeep => {
+            c.state = .Restoring
+            .Fail("the burst didn't finish")
+        }
+        _ => .Nothing,
+    }
+}
+
+/// The stream broke or the program stopped: forgets the capture.
+pub fn Capture.abort(mut c: Capture) { c.state = .Idle }
+
+priv fn near(got: f64, want: f64, within: f64) -> bool { want > 0.0 && ((got - want) / want).abs() <= within }
+
+priv fn close(got: (f32, f32), want: (f32, f32), within: f64) -> bool {
+    want.0 > 0.0 && want.1 > 0.0 && ((got.0 - want.0) / want.0).abs().to_f64() <= within && ((got.1 - want.1) / want.1).abs().to_f64() <= within
+}
+
+/// Near each other, as far as both are known.
+priv fn agree(got: Option<f32>, want: Option<f32>) -> bool {
+    if got is .Some(g) && want is .Some(w) { near(g.to_f64(), w.to_f64(), BURST_WITHIN) } else { true }
+}
+
+priv fn time(us: Option<i32>) -> Option<f32> { if us is .Some(t) { .Some(t.to_f32()) } else { .None } }

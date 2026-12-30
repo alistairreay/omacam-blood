@@ -1,0 +1,316 @@
+/// Fake cameras: a test card, a scripted start delay and faults to order. They let the tests drive
+/// the controller over the same commands and events as real cameras, and the program run on a
+/// machine without any.
+///
+/// There is no thread and no clock in here: whoever owns the fake hands it commands and the time.
+namespace omacam.fake
+
+@derive(Copy, Eq)
+pub struct Options {
+    /// Time from Start to Started (sensor power-up and stream start).
+    pub start_delay: i64 = 200_000_000,
+    pub frame_interval: i64 = 33_000_000,
+    /// Size used when a start asks for none.
+    pub default_size: omacam.backend.Size = omacam.backend.Size { width: 640, height: 480 },
+    /// Largest frame rendered; bigger requests are scaled down to stay fast. The size reported is
+    /// the rendered one.
+    pub max_size: omacam.backend.Size = omacam.backend.Size { width: 1008, height: 760 },
+    /// How bright the scene is: 1 needs 10 ms at gain 1 on the main camera's aperture; 0.05 is a
+    /// dim room, where the tele runs out of exposure and gain.
+    pub scene_light: f64 = 1.0,
+    /// The highest frame rate every camera's modes report; `.None` reports none.
+    pub max_fps: Option<f64> = .None,
+}
+
+pub struct Fake {
+    pub options: Options,
+    /// Cameras whose start fails with "busy".
+    pub busy: Vec<str> = [],
+    /// Streams bigger than this many pixels fail for lack of memory, as the CMA pool does on the
+    /// phone; the request's fallbacks are tried.
+    pub memory_limit_pixels: Option<u64> = .None,
+    /// A restarted stream keeps the exposure settings the last one had and ignores the ones it
+    /// starts with, as the phone's exposure loop does.
+    pub sticky_settings: bool = false,
+    /// The settings the last stream had.
+    pub last_settings: Option<omacam.backend.ExposureSettings> = .None,
+    priv present: Vec<omacam.backend.CameraInfo>,
+    /// The stream, while `live`.
+    priv live: bool = false,
+    priv stream: Stream = Stream {},
+}
+
+priv struct Stream {
+    generation: u64 = 0,
+    camera: str = "",
+    size: omacam.backend.Size = omacam.backend.Size {},
+    started: bool = false,
+    /// When it starts, or its next frame is due.
+    due: i64 = 0,
+    notice: Option<str> = .None,
+    sequence: u32 = 0,
+    exposure_hint: Option<i32> = .None,
+    /// The exposure settings in force (kept across partial updates).
+    settings: omacam.backend.ExposureSettings = omacam.backend.ExposureSettings {},
+    tint: [u8; 3] = [0; 3],
+    /// Light lost to the lens's aperture against the main camera's.
+    aperture: f64 = 1.0,
+    /// Give each frame a raw picture too.
+    raw: bool = false,
+}
+
+/// The controls by hand that a camera might offer: all of them.
+pub fn full_caps(movable_lens: bool) -> omacam.backend.Caps {
+    omacam.backend.Caps {
+        ev: .Some((-8.0, 8.0)), exposure_time: .Some((100, 66_666)), gain: .Some((1.0, 16.0)), manual_exposure: true,
+        awb_modes: true, color_temperature: .Some((2500, 8000)), lens_position: if movable_lens { .Some((0.0, 1.0)) } else { .None },
+        ae_enable: true, ae_metering: true, af_pause: true, color_gains: .Some((0.25, 4.0)),
+    }
+}
+
+/// The Pixel 7 Pro's four cameras, as libcamera names them. Main and ultrawide focus (and, here,
+/// take focus windows); the telephoto's lens doesn't answer and the front is fixed-focus. Each
+/// offers everything libcamera can, so the Pro panel can be tried; the phone may offer less.
+pub fn cheetah_cameras() -> Vec<omacam.backend.CameraInfo> {
+    [
+        camera("/base/soc@0/usi@109100c0/i2c@10910000/camera-sensor@10", .Front, 90, "s5k3j1", false),
+        camera("/base/soc@0/usi@109000c0/i2c@10900000/camera-sensor@3d", .Back, 90, "s5kgn1", true),
+        camera("/base/soc@0/usi@109200c0/i2c@10920000/camera-sensor@1a", .Back, 270, "imx386", true),
+        camera("/base/soc@0/usi@109300c0/i2c@10930000/camera-sensor@2d", .Back, 270, "s5kgm5", false),
+    ]
+}
+
+priv fn camera(id: str, location: omacam.backend.Location, rotation: u32, model: str, focuses: bool) -> omacam.backend.CameraInfo {
+    omacam.backend.CameraInfo {
+        id: id.clone(), location, rotation, model: model.clone(), autofocus: focuses, af_windows: focuses,
+        crop_maximum: .Some(omacam.backend.Rect { width: 4080, height: 3072 }), caps: full_caps(focuses),
+    }
+}
+
+/// The Pixel 7 Pro, unless `set_cameras` says otherwise.
+pub fn Fake.new(options: Options) -> Fake { Fake { options, present: cheetah_cameras() } }
+
+/// The cameras present now.
+pub fn Fake.cameras(f: Fake) -> Vec<omacam.backend.CameraInfo> { f.present.clone() }
+
+/// Changes the cameras present, as when drivers load late or one goes away: a stream on a camera
+/// that's gone stops, and the new list goes out.
+pub fn Fake.set_cameras(mut f: Fake, move cameras: Vec<omacam.backend.CameraInfo>, mut out: Vec<omacam.backend.Event>) {
+    f.present = cameras
+    if f.live && f.find(f.stream.camera) == .None { f.stop(mut out) }
+    out.push(.Cameras(f.present.clone()))
+}
+
+/// Index of a camera in `present`.
+priv fn Fake.find(f: Fake, id: str) -> Option<u64> {
+    for i in 0..f.present.len() { if f.present[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// When `step` has something to do; 0 for never.
+pub fn Fake.next_wake(f: Fake) -> i64 { if f.live { std.num.max(f.stream.due, 1) } else { 0 } }
+
+priv fn Fake.stop(mut f: Fake, mut out: Vec<omacam.backend.Event>) {
+    if !f.live { return }
+    f.live = false
+    out.push(.Stopped { generation: f.stream.generation })
+}
+
+pub fn Fake.handle(mut f: Fake, move cmd: omacam.backend.Command, now: i64, mut out: Vec<omacam.backend.Event>) {
+    match move cmd {
+        .Start { generation, camera, stream, controls } => {
+            f.stop(mut out)
+            f.start(generation, camera, stream, controls, now) catch { Refused { why } => out.push(.Error { generation: .Some(generation), message: why }) }
+        }
+        .Stop { generation } => {
+            // One that is already gone is said to be stopped too, so nobody waits for it.
+            if f.live && f.stream.generation == generation { f.stop(mut out) } else { out.push(.Stopped { generation }) }
+        }
+        .SetControls { generation, controls } => {
+            if !f.live || f.stream.generation != generation { return }
+            f.stream.exposure_hint = controls.exposure_us
+            if controls.settings is .Some(s) {
+                f.stream.settings = s
+                f.last_settings = .Some(s)
+            }
+        }
+        .Release => f.stop(mut out),
+        // Every frame is a copy of its own: nothing was lent.
+        .GiveBack { .. } => {}
+    }
+}
+
+/// Why a camera didn't start.
+priv struct Refused { why: str }
+
+priv fn Fake.fits(f: Fake, size: omacam.backend.Size) -> bool {
+    if f.memory_limit_pixels is .Some(limit) { fit(size, f.options.max_size).pixels() <= limit } else { true }
+}
+
+priv fn Fake.start(mut f: Fake, generation: u64, move camera: str, move request: omacam.backend.StreamRequest, controls: omacam.backend.Controls, now: i64) fails { Refused } {
+    let .Some(i) = f.find(camera) else { fail Refused { why: "no camera $camera" } }
+    if f.busy.contains(camera) { fail Refused { why: "$camera is busy" } }
+    let size = request.size ?? f.options.default_size
+    let notice: Option<str> = .None
+    if !f.fits(size) {
+        let smaller: Option<omacam.backend.Size> = .None
+        for s in request.fallbacks { if smaller == .None && f.fits(s) { smaller = .Some(s) } }
+        let .Some(s) = smaller else { fail Refused { why: "Cannot allocate memory (os error 12)" } }
+        size = s
+        notice = .Some("Not enough camera memory for the full mode: used ${s.text()} instead")
+    }
+    let settings = controls.settings ?? omacam.backend.ExposureSettings {}
+    if f.sticky_settings && f.last_settings is .Some(kept) { settings = kept }
+    f.last_settings = .Some(settings)
+    let colour = tint(camera)
+    f.stream = Stream {
+        generation, camera, size: fit(size, f.options.max_size), due: now + f.options.start_delay, notice,
+        exposure_hint: controls.exposure_us, settings, tint: colour, aperture: aperture_factor(f.present[i].model), raw: request.raw,
+    }
+    f.live = true
+}
+
+/// Does what is due: says the stream started, or gives its next frame. One at most.
+pub fn Fake.step(mut f: Fake, now: i64, mut out: Vec<omacam.backend.Event>) {
+    if !f.live || now < f.stream.due { return }
+    let stride = f.stream.size.width * 4
+    if !f.stream.started {
+        f.stream.started = true
+        f.stream.due = now
+        out.push(.Started {
+            generation: f.stream.generation, camera: f.stream.camera.clone(), size: f.stream.size, stride, layout: .Xrgb8888, max_fps: f.options.max_fps,
+        })
+        if std.mem.replace(mut f.stream.notice, .None) is .Some(message) { out.push(.Notice(message)) }
+        return
+    }
+    // An auto-exposure that walks from the start hint towards what the scene needs over a few
+    // frames, like the soft ISP's AGC.
+    let (settled, gain, digital) = auto_exposure(10_000.0 * f.stream.aperture / std.f64.max(f.options.scene_light, 1e-4))
+    let first = (f.stream.exposure_hint ?? settled).to_f64()
+    let left = 1.0 / (1u32 << std.num.min(f.stream.sequence, 30)).to_f64()
+    let exposure = (settled.to_f64() + (first - settled.to_f64()) * left).to_i32()
+    let set = f.stream.settings
+    out.push(.Frame(omacam.backend.Frame {
+        generation: f.stream.generation, camera: f.stream.camera.clone(), size: f.stream.size, stride,
+        pixels: .Memory(render(f.stream.size, f.stream.sequence, f.stream.tint, set)),
+        meta: omacam.backend.FrameMeta {
+            sequence: f.stream.sequence, timestamp_ns: now,
+            exposure_us: .Some(set.shutter ?? exposure), analog_gain: .Some(set.gain ?? gain), digital_gain: .Some(digital),
+            lens_position: .Some(set.lens ?? 0.5f32),
+        },
+        raw: if f.stream.raw { .Some(grey(f.stream.size)) } else { .None },
+    }))
+    f.stream.sequence += 1
+    f.stream.due += f.options.frame_interval
+}
+
+/// A flat mid-grey raw picture, 10-bit packed.
+priv fn grey(size: omacam.backend.Size) -> omacam.backend.RawFrame {
+    let stride = size.width / 4 * 5
+    let data: Vec<u8> = []
+    data.resize_u8(stride.to_u64() * size.height.to_u64(), 128)
+    omacam.backend.RawFrame { size, stride, first_red: (1, 0), data, isp: omacam.backend.IspMeta { sensor_model: .Some("fake") } }
+}
+
+/// How much more exposure a Pixel 7 Pro camera needs than its main one, by the sensor's model:
+/// (f / 1.85)².
+priv fn aperture_factor(model: str) -> f64 {
+    let f: f64 = if model == "s5kgm5" { 3.5 } else if model == "imx386" || model == "s5k3j1" { 2.2 } else { 1.85 }
+    f / 1.85 * (f / 1.85)
+}
+
+/// What a simple AE settles on for `demand` (microseconds at gain 1): exposure up to a frame's
+/// time, then analog gain up to 16, then digital gain.
+priv fn auto_exposure(demand: f64) -> (i32, f32, f32) {
+    let time = std.f64.clamp(demand, 100.0, 33_333.0)
+    let gain = std.f64.max(demand / time, 1.0)
+    let analog = std.f64.min(gain, 16.0)
+    (time.to_i32(), analog.to_f32(), (gain / analog).to_f32())
+}
+
+/// A colour of its own for each camera, from its id's FNV hash.
+@overflow(wrap)
+priv fn tint(id: str) -> [u8; 3] {
+    let h: u32 = 2_166_136_261
+    for i in 0..id.len() { h = (h ^ id.byte(i).to_u32()) * 16_777_619 }
+    [(80 + (h & 0x7f)).to_u8(), (80 + (h >> 8 & 0x7f)).to_u8(), (80 + (h >> 16 & 0x7f)).to_u8()]
+}
+
+/// `size` within `max`, in its shape and even.
+priv fn fit(size: omacam.backend.Size, max: omacam.backend.Size) -> omacam.backend.Size {
+    if size.width <= max.width && size.height <= max.height { return size }
+    let s = std.f64.min(max.width.to_f64() / size.width.to_f64(), max.height.to_f64() / size.height.to_f64())
+    omacam.backend.size(even(size.width.to_f64() * s), even(size.height.to_f64() * s))
+}
+
+priv fn even(x: f64) -> u32 { std.num.max(x.to_u32(), 2) & 0xffff_fffe }
+
+priv const WHITE: u32 = 0xffff_ffff
+priv const BAR: u32 = 0xff14_1414
+
+/// A test card: a tinted gradient, a centre cross (to check crop and rotation), a block in the top
+/// left corner (to check orientation) and a bar that moves with the frame count. Red changes only
+/// along a row and green only from row to row, so a row is one of three patterns plus its green.
+priv fn render(size: omacam.backend.Size, sequence: u32, tint: [u8; 3], set: omacam.backend.ExposureSettings) -> Vec<u8> {
+    // What the settings would do to a real picture: EV and an exposure by hand brighten or darken
+    // it, white balance shifts its colour.
+    let light = std.f64.pow(2.0, set.ev.to_f64()).to_f32()
+    if set.shutter is .Some(t) { light *= t.to_f32() / 10_000.0 }
+    if set.gain is .Some(g) { light *= g }
+    let (red, blue) = balance(set.white_balance)
+    let w = size.width
+    let h = size.height
+    let b = tone(tint[2].to_f32(), light, blue)
+    // `keep` is all ones where a pixel takes the row's green, `base` the rest of it.
+    let base: Vec<u32> = std.Vec.with_capacity(w.to_u64())
+    let keep: Vec<u32> = std.Vec.with_capacity(w.to_u64())
+    let bar = sequence % w * 8 % w
+    for x in 0..w {
+        let r = tone(tint[0].to_f32() * (0.4 + 0.6 * (x.to_f32() / w.to_f32())), light, red)
+        let cross = apart(x, w / 2) < 3
+        base.push(if apart(x, bar) < 4 { BAR } else if cross { WHITE } else { 0xff00_0000 | r << 16 | b })
+        keep.push(if cross || apart(x, bar) < 4 { 0 } else { 0xff00 })
+    }
+    let row = w.to_u64() * 4
+    let px = std.Vec.zeroed_u8(row * h.to_u64())
+    let at: u64 = 0
+    for y in 0..h {
+        let across = apart(y, h / 2) < 3
+        let g = if across { WHITE } else { tone(tint[1].to_f32() * (0.4 + 0.6 * (y.to_f32() / h.to_f32())), light, 1.0) * 0x0101_0101 }
+        fill(mut px, at, base, keep, g)
+        // The cross's bar and the corner are white, but not over the moving bar.
+        let white = if across { w } else if y < h / 8 { w / 8 } else { 0 }
+        for x in 0..white { if apart(x, bar) >= 4 { px.put_u32_le(at + x.to_u64() * 4, WHITE) } }
+        at += row
+    }
+    px
+}
+
+/// One row: `base`, with the bits of `with` where `keep` has them.
+priv fn fill(mut px: Vec<u8>, at: u64, base: [u32], keep: [u32], with: u32) {
+    let green = std.simd.u32x4.splat(with)
+    let x: u64 = 0
+    while x + 4 <= base.len {
+        let v = std.simd.u32x4.load_slice(base, x) | std.simd.u32x4.load_slice(keep, x) & green
+        std.simd.u32x4.store(v, mut px, at + x * 4)
+        x += 4
+    }
+    while x < base.len {
+        px.put_u32_le(at + x * 4, base[x] | keep[x] & with)
+        x += 1
+    }
+}
+
+priv fn apart(a: u32, b: u32) -> u32 { if a > b { a - b } else { b - a } }
+
+priv fn tone(v: f32, light: f32, balance: f32) -> u32 { std.f32.clamp(v * light * balance, 0.0, 255.0).to_u32() }
+
+/// What a white balance by hand does to red and blue.
+priv fn balance(awb: Option<omacam.backend.Awb>) -> (f32, f32) {
+    let .Some(a) = awb else { return (1.0, 1.0) }
+    match a {
+        .Preset(p) => match p { .Daylight => (1.0, 1.0), .Cloudy => (1.15, 0.9), .Incandescent => (0.75, 1.3), .Fluorescent => (0.9, 1.1) },
+        .Kelvin(k) => (k.to_f32() / 5500.0, 5500.0 / k.to_f32()),
+        .Gains(r, b) => (r / 1.9, b / 1.6),
+    }
+}

@@ -197,12 +197,11 @@ priv fn Reader.key(mut r: Reader) -> str fails { Bad } {
 
 /// The letters, digits, dashes and underscores here, and in values the plus signs and points.
 priv fn Reader.word(mut r: Reader, value: bool) -> str {
-    let out: str = ""
+    let from = r.at
     loop {
         let c = r.peek()
         let plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-'
-        if !plain && !(value && (c == '+' || c == '.' || c == ':')) { return out }
-        out.push_byte(c)
+        if !plain && !(value && (c == '+' || c == '.' || c == ':')) { return r.text[from..r.at].clone() }
         r.at += 1
     }
 }
@@ -290,8 +289,8 @@ priv fn number(word: str) -> Option<Value> {
     if bare.is_empty() || bare.byte(0) < '0' || bare.byte(0) > '9' || bare.byte(bare.len() - 1) == '.' { return .None }
     if bare.len() > 2 && bare.byte(0) == '0' && bare.byte(1) >= 'a' {
         let radix: u8 = match bare.byte(1) { 'x' => 16, 'o' => 8, 'b' => 2, _ => { return .None } }
-        let n = std.num.parse_i64_radix(bare[2..bare.len()], radix) catch { _ => { return .None } }
-        return .Some(.Whole(n))
+        let n: Option<i64> = try std.num.parse_i64_radix(bare[2..bare.len()], radix)
+        return if n is .Some(v) { .Some(.Whole(v)) } else { .None }
     }
     if bare.len() > 1 && bare.byte(0) == '0' && bare.byte(1) >= '0' && bare.byte(1) <= '9' { return .None }
     if bare.contains(".") || bare.contains("e") || bare.contains("E") {

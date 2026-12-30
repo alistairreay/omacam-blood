@@ -1,0 +1,109 @@
+namespace omacam.focus
+
+priv const MS: i64 = 1_000_000
+
+priv fn turned(rotation: u32, mirror: bool, scale: f64) -> omacam.framing.Transform {
+    omacam.framing.Transform { scale, rotation, mirror }
+}
+
+priv fn close(a: (f64, f64), b: (f64, f64)) -> bool { (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9 }
+
+priv fn status(f: Focus) -> Option<Status> { if f.indicator is .Some(i) { .Some(i.status) } else { .None } }
+
+priv const TURNS: [u32; 4] = [0, 90, 180, 270]
+
+test "taps map back through each rotation" {
+    // The frame's top left corner, (0, 0), turned clockwise by 90 is the picture's top right corner.
+    assert close(picture_to_frame(1.0, 0.0, turned(90, false, 1.0)), (0.0, 0.0))
+    // By 270 the picture's bottom left.
+    assert close(picture_to_frame(0.0, 1.0, turned(270, false, 1.0)), (0.0, 0.0))
+    // By 180 the bottom right.
+    assert close(picture_to_frame(1.0, 1.0, turned(180, false, 1.0)), (0.0, 0.0))
+    assert close(picture_to_frame(0.2, 0.3, turned(0, false, 1.0)), (0.2, 0.3))
+    // The centre stays the centre whatever the transform.
+    for r in TURNS {
+        assert close(picture_to_frame(0.5, 0.5, turned(r, false, 3.0)), (0.5, 0.5))
+        assert close(picture_to_frame(0.5, 0.5, turned(r, true, 3.0)), (0.5, 0.5))
+    }
+}
+
+test "mapping round trips with zoom and mirror" {
+    for r in TURNS {
+        for m in 0u32..2 {
+            let t = turned(r, m == 1, 2.0)
+            let p = picture_to_frame(0.3, 0.8, t)
+            assert close(frame_to_picture(p.0, p.1, t), (0.3, 0.8))
+        }
+    }
+    // At 2x the picture's edge is a quarter in from the frame's edge.
+    assert close(picture_to_frame(0.0, 0.5, turned(0, false, 2.0)), (0.25, 0.5))
+    // Mirrored, the left of the picture is the right of the frame.
+    assert close(picture_to_frame(0.0, 0.5, turned(0, true, 1.0)), (1.0, 0.5))
+}
+
+test "windows stay inside the sensor area" {
+    let area = omacam.backend.Rect { x: 8, y: 4, width: 4080, height: 3072 }
+    let mid = window(0.5, 0.5, area)
+    assert mid.width == (3072.0 * WINDOW_FRACTION).to_u32()
+    assert (mid.x + mid.width.to_i32() / 2 - (8 + 2040)).abs() <= 1
+    let corners: [(f64, f64); 4] = [(0.0, 0.0), (1.0, 1.0), (0.0, 1.0), (1.0, 0.0)]
+    for c in corners {
+        let w = window(c.0, c.1, area)
+        assert w.x >= area.x && w.y >= area.y
+        assert w.x + w.width.to_i32() <= area.x + area.width.to_i32()
+        assert w.y + w.height.to_i32() <= area.y + area.height.to_i32()
+        assert w.width.to_f64() >= area.width.to_f64() * 0.1
+        assert w.height.to_f64() >= area.height.to_f64() * 0.1
+    }
+    // A wide area: at least 10 % of its width.
+    assert window(0.5, 0.5, omacam.backend.Rect { width: 8000, height: 1000 }).width == 800
+}
+
+test "a tap with windows scans there and holds then resumes" {
+    let f = Focus.new()
+    let area = omacam.backend.Rect { width: 4000, height: 3000 }
+    let request = f.tap(0.2, 0.2, turned(90, false, 1.0), Capability { autofocus: true, af_windows: true, area: .Some(area) }, 0)
+    assert request is .Some(r) && r.window is .Some(_)
+    assert status(f) == .Some(.Scanning)
+    assert f.indicator is .Some(i) && (i.u - 0.2).abs() < 1e-9
+    f.on_meta(omacam.backend.FrameMeta { af_state: .Some(.Scanning) }, 0)
+    f.on_meta(omacam.backend.FrameMeta { af_state: .Some(.Focused) }, 400 * MS)
+    assert status(f) == .Some(.Focused)
+    assert f.is_active()
+    assert !f.tick(1000 * MS)
+    assert f.tick(6000 * MS)
+    assert f.indicator == .None
+}
+
+test "without windows the scan is central and shown there" {
+    let f = Focus.new()
+    assert f.tap(0.1, 0.9, turned(90, false, 2.0), Capability { autofocus: true }, 0) == .Some(omacam.backend.FocusRequest {})
+    assert f.indicator is .Some(i) && (i.u - 0.5).abs() < 1e-9 && (i.v - 0.5).abs() < 1e-9
+}
+
+test "a fixed focus lens says so and sends nothing" {
+    let f = Focus.new()
+    assert f.tap(0.3, 0.3, turned(90, true, 1.0), Capability {}, 0) == .None
+    assert status(f) == .Some(.FixedFocus)
+    assert !f.is_active()
+    assert !f.tick(NOTICE)
+    assert f.indicator == .None
+}
+
+test "a scan that reports nothing is unavailable not endless" {
+    let f = Focus.new()
+    let _ = f.tap(0.5, 0.5, turned(0, false, 1.0), Capability { autofocus: true }, 0)
+    f.on_meta(omacam.backend.FrameMeta {}, 500 * MS)
+    assert !f.tick(1000 * MS)
+    assert status(f) == .Some(.Scanning)
+    let _ = f.tick(SCAN_TIMEOUT)
+    assert status(f) == .Some(.Unavailable)
+    assert f.tick(SCAN_TIMEOUT + NOTICE)
+}
+
+test "a stale focused state right after the tap is ignored" {
+    let f = Focus.new()
+    let _ = f.tap(0.5, 0.5, turned(0, false, 1.0), Capability { autofocus: true }, 0)
+    f.on_meta(omacam.backend.FrameMeta { af_state: .Some(.Focused) }, 30 * MS)
+    assert status(f) == .Some(.Scanning)
+}

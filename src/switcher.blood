@@ -1,0 +1,141 @@
+/// Which camera streams, and getting from one to the next.
+///
+/// One camera streams at a time on gs201 (all CSIS links share one write DMA context), so a lens
+/// switch is a stop and a start. At most one start is in flight: while a camera is starting, newer
+/// requests only replace the wanted target, and the machine moves on to it once the start
+/// completes. A pinch through three lenses thus costs at most two starts, not one per lens it
+/// passed.
+///
+/// The interface freezes the last frame while `is_switching` and keeps applying the zoom to it.
+namespace omacam.switcher
+
+/// What should be streaming.
+pub struct Target {
+    /// Index into the lens table; `.None` once its camera is gone (its stream is ending).
+    pub lens: Option<u64>,
+    /// The camera's id: what makes two targets the same stream, since the lens table's indices
+    /// change when cameras come and go.
+    pub camera: str,
+    pub purpose: omacam.backend.Purpose = .Preview,
+    /// The stream size asked for, where the purpose alone doesn't fix it (a zoomed preview's larger
+    /// mode). Another size is another stream.
+    pub size: Option<omacam.backend.Size> = .None,
+    /// What to start with (exposure hints, autofocus). Not part of identity.
+    pub controls: omacam.backend.Controls = omacam.backend.Controls {},
+}
+
+priv fn Target.same_stream(a: Target, b: Target) -> bool { a.camera == b.camera && a.purpose == b.purpose && a.size == b.size }
+
+/// What the machine asks of the backend.
+@derive(Copy, Eq)
+pub enum Action {
+    /// Start `Switcher.target` as this generation, which stops any other stream first.
+    Start(u64),
+    Stop(u64),
+}
+
+@derive(Copy, Eq)
+priv enum State { Idle, Starting, Streaming, Stopping }
+
+/// How a frame relates to the current stream.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// From an older stream: drop it.
+    Stale,
+    /// The first frame of the current stream.
+    First,
+    Current,
+}
+
+pub struct Switcher {
+    priv state: State = .Idle,
+    /// Of the stream that starts, streams or stops.
+    priv generation: u64 = 0,
+    /// What starts or streams.
+    pub target: Target = Target { lens: .None, camera: "" },
+    priv got_frame: bool = false,
+    pub wanted: Option<Target> = .None,
+    /// When the stream that's starting was first wanted.
+    priv began: Option<i64> = .None,
+    /// Time from the request to the first frame of the last switch.
+    pub last_switch: Option<i64> = .None,
+}
+
+pub fn Switcher.new() -> Switcher { Switcher {} }
+
+/// The generation of the stream that delivers frames now (of `target`), if any.
+pub fn Switcher.streaming(s: Switcher) -> Option<u64> { if s.state == .Streaming { .Some(s.generation) } else { .None } }
+
+/// True from a switch request until the new stream's first frame.
+pub fn Switcher.is_switching(s: Switcher) -> bool {
+    if s.wanted is .Some(w) { s.state != .Streaming || !s.got_frame || !s.target.same_stream(w) } else { s.state == .Starting }
+}
+
+/// The lens table was rebuilt: points the targets at their cameras' new indices.
+pub fn Switcher.remap(mut s: Switcher, table: omacam.lens.LensTable) {
+    s.target.lens = table.index_of(s.target.camera)
+    if s.wanted is .Some(w) { s.wanted = .Some(Target { lens: table.index_of(w.camera), ..w.clone() }) }
+}
+
+/// Asks for `target` (`.None`: stop streaming).
+pub fn Switcher.request(mut s: Switcher, move target: Option<Target>, now: i64) -> Option<Action> {
+    if target is .Some(t) {
+        let changes = if s.wanted is .Some(w) { !w.same_stream(t) } else { true }
+        if changes && s.began == .None { s.began = .Some(now) }
+    } else {
+        s.began = .None
+    }
+    s.wanted = target
+    s.drive()
+}
+
+pub fn Switcher.on_started(mut s: Switcher, generation: u64) -> Option<Action> {
+    if s.state == .Starting && s.generation == generation {
+        s.state = .Streaming
+        s.got_frame = false
+    }
+    s.drive()
+}
+
+pub fn Switcher.on_frame(mut s: Switcher, generation: u64, now: i64) -> Kind {
+    if s.state != .Streaming || s.generation != generation { return .Stale }
+    if s.got_frame { return .Current }
+    s.got_frame = true
+    if s.began is .Some(began) && s.wanted is .Some(w) && w.same_stream(s.target) {
+        s.last_switch = .Some(std.num.max(now - began, 0))
+        s.began = .None
+    }
+    .First
+}
+
+/// A stream ended: as asked, or by the backend itself because the camera went away.
+pub fn Switcher.on_stopped(mut s: Switcher, generation: u64) -> Option<Action> {
+    if s.state != .Idle && s.generation == generation { s.state = .Idle }
+    s.drive()
+}
+
+/// A start failed or the stream broke (`.None`: the whole library did). The machine goes idle and
+/// drops its wish, unless that is newer than what failed: retrying is the caller's choice.
+pub fn Switcher.on_error(mut s: Switcher, generation: Option<u64>) -> Option<Action> {
+    let ours = s.state != .Idle && generation == .Some(s.generation)
+    if generation is .Some(_) && !ours { return .None }
+    let newer = ours && s.state != .Stopping && s.wanted is .Some(w) && !w.same_stream(s.target)
+    s.state = .Idle
+    if newer { return s.drive() }
+    s.wanted = .None
+    s.began = .None
+    .None
+}
+
+priv fn Switcher.drive(mut s: Switcher) -> Option<Action> {
+    let .Some(w) = s.wanted else {
+        if s.state != .Streaming { return .None }
+        s.state = .Stopping
+        return .Some(.Stop(s.generation))
+    }
+    if !(s.state == .Idle || s.state == .Streaming && !s.target.same_stream(w)) { return .None }
+    s.target = w.clone()
+    s.state = .Starting
+    s.generation += 1
+    .Some(.Start(s.generation))
+}

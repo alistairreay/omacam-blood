@@ -1,0 +1,72 @@
+namespace omacam.toml
+
+/// The first table of a text that parses.
+priv fn root(text: str) -> Table fails { Bad } {
+    let tables = parse(text)?
+    std.mem.replace(mut tables[0], Table {})
+}
+
+priv fn complaint(text: str) -> str {
+    let _ = parse(text) catch { Bad { line, what } => { return Bad { line, what }.text() } }
+    ""
+}
+
+priv fn number_of(text: str) -> Option<f64> fails { Bad } { root("x = $text")?.number("x")? }
+
+test "reads the kinds of values" {
+    let t = root("a = \"é \\\"q\\\" \\u00e9\\n\" # comment\nb = 'C:\\x'\nc = true\nd = -3\ne = 2.5\nf = [1, 2]\n\"g h\" = [ # over\n  0.5,\n  1,\n]\n")?
+    assert t.text("a")? == .Some("é \"q\" é\n")
+    assert t.text("b")? == .Some("C:\\x")
+    assert t.flag("c")? == .Some(true)
+    assert t.number("d")? == .Some(-3.0)
+    assert t.number("e")? == .Some(2.5)
+    assert t.counts("f")? == .Some((1, 2))
+    assert t.numbers("g h")? == .Some((0.5, 1.0))
+    assert t.text("missing")? == .None
+    assert t.entries[6].line == 7
+}
+
+test "numbers as TOML writes them" {
+    assert number_of("1_000")? == .Some(1000.0)
+    assert number_of("+7")? == .Some(7.0)
+    assert number_of("0xff")? == .Some(255.0)
+    assert number_of("0b101")? == .Some(5.0)
+    assert number_of("1e3")? == .Some(1000.0)
+    assert number_of("-1.5E-2")? == .Some(-0.015)
+    assert number_of("-inf")? == .Some(-std.f64.INFINITY)
+    let bad: Vec<str> = ["01", "1.", ".5", "2026-10-14", "yes", "-", "0x"]
+    for b in bad { assert !complaint("x = $b").is_empty() }
+}
+
+test "tables and arrays of tables keep their order" {
+    let tables = parse("x = 1\n[one]\ny = 2\n[[many]]\nz = 3\n[[many]]\nz = 4\n[a.\"b\"]\n")?
+    assert tables.len() == 5
+    assert tables[1].name == "one" && !tables[1].repeated
+    assert tables[2].name == "many" && tables[2].repeated && tables[2].line == 4
+    assert tables[3].count("z")? == .Some(4)
+    assert tables[4].name == "a.b"
+}
+
+test "what is wrong is said with its line" {
+    assert complaint("a = 1\nb = \n") == "line 2: a value expected"
+    assert complaint("a = 1\na = 2\n") == "line 2: `a` is set twice"
+    assert complaint("[t]\n[t]\n") == "line 2: [t] is there twice"
+    assert complaint("a = 1 2\n") == "line 1: something after the value"
+    assert complaint("\n\na = \"x\n") == "line 3: a string has no end"
+    assert complaint("a = [1\nb = 2") == "line 2: `]` or `,` expected"
+    assert complaint("a = {x = 1}") == "line 1: inline tables can't be read here"
+    assert complaint("[t\n") == "line 1: `]` expected"
+    assert complaint("a") == "line 1: `=` after `a` expected"
+    let t = root("a = 1\nb = \"x\"\n")?
+    let said: str = ""
+    let _ = t.count("b") catch { Bad { line, what } => { said = "$line $what"; .None } }
+    assert said == "2 `b` must be a whole number"
+    t.only(["a"]) catch { Bad { line, what } => { said = "$line $what" } }
+    assert said == "2 unknown key `b`"
+    t.only(["a", "b"])?
+}
+
+test "quoted strings read back" {
+    let text = "a \"b\" \\ c\n\t\u{1}é"
+    assert root("x = ${quoted(text)}")?.text("x")? == .Some(text)
+}

@@ -1,0 +1,872 @@
+/// User input and backend events in, backend commands and things to show out.
+///
+/// The interface owns one controller. Every call may put something in `out`; the interface empties
+/// that after each call and does what it finds, in order. A frame given to the controller always
+/// comes out again: to show, as a picture, or as `Output.Dropped`, since its pixels may be lent.
+namespace omacam.controller
+
+/// How long to wait before trying a camera again after it failed to start (another program may
+/// hold it).
+pub const RETRY_AFTER: i64 = 2_000_000_000
+
+/// The zoom buttons. One just above the widest lens (0.5 over 0.45) shows that lens's full view.
+pub const BACK_PRESETS: [f64; 4] = [0.5, 1.0, 2.0, 5.0]
+pub const FRONT_PRESETS: [f64; 4] = [1.0, 2.0, 0.0, 0.0]
+
+@derive(Copy)
+pub struct Options {
+    pub capture_mode: omacam.capture.Mode = .Full,
+    pub preview_buffers: u32 = 4,
+    pub still_buffers: u32 = 2,
+    /// Start a new lens with the old one's exposure, scaled by aperture.
+    pub transfer_exposure: bool = true,
+    /// Taps on the picture focus there.
+    pub tap_to_focus: bool = true,
+    /// In dim light, show the telephoto's zoom as a crop of the main camera (`omacam.lowlight`).
+    pub low_light: bool = true,
+    /// Frames a second asked of a camera in video mode, where its mode allows it (30 or 60).
+    pub video_fps: u32 = 30,
+    /// Merge Night and HDR bursts from the raw frames, where the camera gives them; otherwise from
+    /// the processed ones.
+    pub raw_merge: bool = true,
+}
+
+/// A captured frame to encode and save.
+pub struct Picture {
+    pub frame: omacam.backend.Frame,
+    /// How the frame shows the view: the zoom crop, its centre, the mode's coverage, the turn
+    /// upright.
+    pub transform: omacam.framing.Transform,
+    /// Centre crop: keep 1/crop of each side (1 is the whole frame).
+    pub crop: f64,
+    /// Clockwise degrees that turn the frame upright.
+    pub rotation: u32,
+    pub lens: omacam.lens.Lens,
+    pub zoom: f64,
+    /// The exposure settings in force (EXIF records them).
+    pub settings: omacam.backend.ExposureSettings,
+}
+
+/// What the interface should do.
+pub enum Output {
+    Backend(omacam.backend.Command),
+    /// A new frame for the viewfinder.
+    Show(omacam.backend.Frame),
+    Picture(Picture),
+    /// One frame of a burst (Night, HDR) for the merge; more follow until `BurstDone`.
+    BurstFrame(Picture),
+    /// The burst's last frame was the one before: merge them.
+    BurstDone,
+    /// A frame nobody needs: its pixels go back where they came from.
+    Dropped(omacam.backend.Frame),
+    /// Something to tell the user.
+    Error(str),
+    /// Something for the log.
+    Log(str),
+}
+
+/// Photos or videos.
+@derive(Copy, Eq)
+pub enum Mode { Photo, Video }
+
+/// The exposure state the Pro panel and the EV slider show.
+@derive(Copy, Eq)
+pub struct ExposureView {
+    pub caps: omacam.backend.Caps,
+    /// What's sent to the camera now.
+    pub settings: omacam.backend.ExposureSettings,
+    /// The Pro panel's own values (those set by hand stay across lenses).
+    pub pro: omacam.backend.ExposureSettings,
+    /// The EV slider's offset.
+    pub ev_user: f32,
+    pub locked: bool,
+    /// ISO at gain 1 for this lens.
+    pub base_iso: f64,
+    /// What the camera reported for the last frame (its own choice when automatic).
+    pub shutter_us: Option<i32>,
+    pub iso: Option<u32>,
+    pub lens_position: Option<f32>,
+}
+
+/// The state the controls show. Plain values: cheap to make, keep and compare.
+@derive(Copy, Eq)
+pub struct ViewState {
+    pub facing: omacam.lens.Facing,
+    pub zoom: f64,
+    pub min_zoom: f64,
+    pub max_zoom: f64,
+    /// The zoom buttons; 0 where there is none.
+    pub presets: [f64; 4],
+    /// The lens that is wanted for the current zoom: index into `Controller.table`, and its role.
+    pub lens: Option<u64>,
+    pub lens_role: Option<omacam.lens.Role>,
+    pub switching: bool,
+    pub capturing: bool,
+    pub can_flip: bool,
+    pub last_switch: Option<i64>,
+    /// Exposure, white balance and focus: what the camera offers, what's set, and what the camera
+    /// chose.
+    pub exposure: ExposureView,
+    /// The focus ring, after a tap.
+    pub focus: Option<omacam.focus.Indicator>,
+    pub mode: Mode,
+    pub recording: bool,
+    /// The telephoto's zoom is shown by the main camera because the light is too low for the tele.
+    pub low_light: bool,
+    /// The streaming camera can run at 60 frames a second in its current mode.
+    pub can_60fps: bool,
+    /// The frame rate video mode asks for now (30 or 60).
+    pub video_fps: u32,
+}
+
+/// The lenses that look one way.
+priv struct Side {
+    /// At 1x with nothing to reach when there is no lens.
+    planner: omacam.zoom.Planner,
+    /// Ladder step to index into the lens table; empty when no camera looks this way.
+    lenses: Vec<u64>,
+    /// Zoom factor and axis of each step, for the view's centre.
+    axes: Vec<omacam.framing.Axis>,
+    /// The main camera's index, and which steps are a telephoto's.
+    main: Option<u64>,
+    tele: Vec<bool>,
+    /// Low light: the tele's step is shown by the main camera.
+    fallback: bool = false,
+}
+
+priv fn Side.new(table: omacam.lens.LensTable, facing: omacam.lens.Facing) -> Side {
+    let lenses = table.ladder(facing)
+    let axes: Vec<omacam.framing.Axis> = []
+    let tele: Vec<bool> = []
+    let main: Option<u64> = .None
+    let factors: Vec<f64> = []
+    for i in lenses {
+        factors.push(table.lenses[i].zoom)
+        axes.push(omacam.framing.Axis { zoom: table.lenses[i].zoom, at: table.lenses[i].axis })
+        tele.push(table.lenses[i].role == .Tele)
+        if table.lenses[i].role == .Main && main == .None { main = .Some(i) }
+    }
+    let most = if factors.is_empty() { 1.0 } else { table.max_zoom(facing) }
+    if factors.is_empty() { factors.push(1.0) }
+    // Opens at 1x, or at the widest lens when nothing reaches 1x.
+    Side { planner: omacam.zoom.Planner.new(omacam.zoom.Ladder.new(factors, most), 1.0), lenses, axes, main, tele }
+}
+
+priv fn Side.exists(s: Side) -> bool { !s.lenses.is_empty() }
+
+/// The main camera stands in for the tele: low light, at the tele's step.
+priv fn Side.falls_back(s: Side) -> bool { s.fallback && s.exists() && s.tele[s.planner.target] && s.main is .Some(_) }
+
+/// The lens that streams for the zoom, as an index into the lens table.
+priv fn Side.lens(s: Side) -> Option<u64> {
+    if !s.exists() { .None } else if s.falls_back() { s.main } else { .Some(s.lenses[s.planner.target]) }
+}
+
+/// The highest frame rate a camera's current mode allows, from its stream's start.
+priv struct Rate { camera: str, fps: f64 }
+
+pub struct Controller {
+    /// What the interface should do now.
+    pub out: Vec<Output> = [],
+    /// The lenses present; changed by `set_cameras` only.
+    pub table: omacam.lens.LensTable,
+    priv opts: Options,
+    /// Back and front.
+    priv sides: [Side; 2],
+    priv facing: omacam.lens.Facing,
+    priv switcher: omacam.switcher.Switcher = omacam.switcher.Switcher.new(),
+    priv capture: omacam.capture.Capture = omacam.capture.Capture.new(),
+    priv focus: omacam.focus.Focus = omacam.focus.Focus.new(),
+    priv metering: omacam.metering.Metering = omacam.metering.Metering.new(),
+    /// What the preview's last frame reported, and the lens it came from.
+    priv last_meta: Option<omacam.backend.FrameMeta> = .None,
+    priv last_lens: u64 = 0,
+    /// The preview's digital gain, carried to a held quad-Bayer still: the ISP adds it past the
+    /// sensor's analog gain, and the still's raw frame doesn't have it.
+    priv held_digital_gain: Option<f32> = .None,
+    priv suspended: bool = true,
+    priv retry_at: Option<i64> = .None,
+    priv mode: Mode = .Photo,
+    priv recording: bool = false,
+    priv low_light: omacam.lowlight.LowLight = omacam.lowlight.LowLight.new(omacam.lowlight.Config {}),
+    /// The Pro panel is open: the lens is the one the zoom picks, never a low-light stand-in.
+    priv pro: bool = false,
+    priv rates: Vec<Rate> = [],
+}
+
+pub fn Controller.new(spec: omacam.lens.TableSpec, cameras: [omacam.backend.CameraInfo], opts: Options) -> Controller {
+    let table = spec.resolve(cameras)
+    let back = Side.new(table, .Back)
+    let front = Side.new(table, .Front)
+    // The back camera, unless there's only a front one.
+    let facing: omacam.lens.Facing = if back.exists() || !front.exists() { .Back } else { .Front }
+    Controller { table, opts, sides: [back, front], facing }
+}
+
+pub fn Controller.has_cameras(c: Controller) -> bool { c.sides[0].exists() || c.sides[1].exists() }
+
+/// True between `resume` and `suspend`.
+pub fn Controller.is_running(c: Controller) -> bool { !c.suspended }
+
+/// Which of `sides` is in use.
+priv fn Controller.at(c: Controller) -> u64 { if c.facing == .Front { 1 } else { 0 } }
+
+/// The lens that should stream now.
+priv fn Controller.lens(c: Controller) -> Option<u64> { c.sides[c.at()].lens() }
+
+priv fn Controller.zoom(c: Controller) -> f64 { c.sides[c.at()].planner.zoom }
+
+/// The cameras changed (drivers loaded late, or one went away): stops what streams, takes the new
+/// list, and, if running, starts the default camera of the side in use (or of the other side when
+/// this one has none left). A camera still present keeps streaming. Stream generations carry on,
+/// so frames of the old stream can't pass for the new one's.
+pub fn Controller.set_cameras(mut c: Controller, spec: omacam.lens.TableSpec, cameras: [omacam.backend.CameraInfo], now: i64) {
+    c.capture.abort()
+    c.focus.reset()
+    c.retry_at = .None
+    c.last_meta = .None
+    c.table = spec.resolve(cameras)
+    c.sides = [Side.new(c.table, .Back), Side.new(c.table, .Front)]
+    c.switcher.remap(c.table)
+    if !c.sides[c.at()].exists() && c.has_cameras() { c.facing = if c.facing == .Back { .Front } else { .Back } }
+    if c.suspended || !c.has_cameras() { c.request(.None, now) } else { c.request_preview(now) }
+}
+
+pub fn Controller.view(c: Controller) -> ViewState {
+    let s = c.at()
+    let lens = c.sides[s].lens()
+    let min = c.sides[s].planner.ladder.min()
+    let max = c.sides[s].planner.ladder.max()
+    let role: Option<omacam.lens.Role> = if lens is .Some(i) { .Some(c.table.lenses[i].role) } else { .None }
+    ViewState {
+        facing: c.facing, zoom: c.zoom(), min_zoom: min, max_zoom: max,
+        presets: presets(if c.facing == .Front { FRONT_PRESETS } else { BACK_PRESETS }, min, max),
+        lens, lens_role: role,
+        switching: c.switcher.is_switching(),
+        capturing: c.capture.is_busy(),
+        can_flip: c.sides[0].exists() && c.sides[1].exists(),
+        last_switch: c.switcher.last_switch,
+        exposure: c.exposure_view(),
+        focus: c.focus.indicator,
+        mode: c.mode, recording: c.recording,
+        low_light: c.sides[s].falls_back(),
+        can_60fps: c.can_60fps(),
+        video_fps: c.opts.video_fps,
+    }
+}
+
+/// The buttons within reach, first ones first.
+priv fn presets(all: [f64; 4], min: f64, max: f64) -> [f64; 4] {
+    let out: [f64; 4] = [0.0; 4]
+    let n: u64 = 0
+    for p in all {
+        if p == 0.0 || p < min - 0.06 || p > max { continue }
+        // The ".5" button is the widest lens's whole view (0.45x on the Pixel 7 Pro), not a crop
+        // of it.
+        out[n] = if p < 1.0 && p - min < 0.1 { min } else { p }
+        n += 1
+    }
+    out
+}
+
+/// The name of the lens that is wanted for the current zoom, empty without one.
+pub fn Controller.lens_name(c: Controller) -> str { if c.lens() is .Some(i) { c.table.lenses[i].name.clone() } else { "" } }
+
+priv fn Controller.rate(c: Controller, camera: str) -> Option<f64> {
+    for r in c.rates { if r.camera == camera { return .Some(r.fps) } }
+    .None
+}
+
+/// The streaming camera's mode allows 60 frames a second.
+priv fn Controller.can_60fps(c: Controller) -> bool {
+    c.switcher.streaming() is .Some(_) && c.rate(c.switcher.target.camera) is .Some(fps) && fps >= 59.0
+}
+
+/// The frame duration to ask of a stream of `camera`, microseconds: 60 a second in video mode when
+/// asked for and its mode allows it, else 30. `.None` on a camera whose mode reported no frame
+/// durations: it keeps its own.
+priv fn Controller.frame_duration_for(c: Controller, camera: str, purpose: omacam.backend.Purpose) -> Option<i64> {
+    let .Some(fps) = c.rate(camera) else { return .None }
+    .Some(if c.mode == .Video && purpose == .Preview && c.opts.video_fps >= 60 && fps >= 59.0 { 16_667 } else { 33_333 })
+}
+
+/// Slider position (0 to 1) for the current zoom.
+pub fn Controller.slider_position(c: Controller) -> f64 { c.slider_for(c.zoom()) }
+
+/// Slider position (0 to 1) of a zoom value.
+pub fn Controller.slider_for(c: Controller, zoom: f64) -> f64 { c.sides[c.at()].planner.ladder.to_slider(zoom) }
+
+pub fn Controller.zoom_for_slider(c: Controller, position: f64) -> f64 { c.sides[c.at()].planner.ladder.from_slider(position) }
+
+/// How to draw a preview frame from `camera` at the current zoom; `.None` for one that is gone.
+pub fn Controller.transform(c: Controller, camera: str) -> Option<omacam.framing.Transform> { c.transform_for(camera, .Preview) }
+
+/// How a frame of `camera`'s preview or still mode shows the current view. Every lens of the side
+/// frames the view alike (the scale is zoom over the lens's factor, about the centre of
+/// `omacam.framing`); a frame from the other side (frozen across a flip) keeps its whole view. A
+/// frame is never drawn below 1x: a lens can't show more than its own field of view, so a frozen
+/// frame from a narrower lens holds at its full view until the wider lens's first frame.
+pub fn Controller.transform_for(c: Controller, camera: str, purpose: omacam.backend.Purpose) -> Option<omacam.framing.Transform> {
+    let .Some(i) = c.table.index_of(camera) else { return .None }
+    let rotation = c.table.lenses[i].upright_clockwise()
+    let t = omacam.framing.Transform { rotation, mirror: c.table.lenses[i].mirror }
+    if purpose == .Preview { t.coverage = omacam.framing.upright_pair(c.table.lenses[i].shown_coverage(), rotation) }
+    if (c.table.lenses[i].role == .Front) != (c.facing == .Front) { return .Some(t) }
+    let zoom = c.zoom()
+    let factor = c.table.lenses[i].zoom
+    t.scale = std.f64.max(zoom / factor, 1.0)
+    let center = omacam.framing.view_center(zoom, c.sides[c.at()].axes)
+    t.center = omacam.framing.lens_center(center, factor, c.table.lenses[i].axis, t.scale)
+    .Some(t)
+}
+
+/// When `tick` has something to do next; 0 for never.
+pub fn Controller.next_tick(c: Controller) -> i64 {
+    let next: i64 = 0
+    // While a photo is taken the zoom's choice of lens waits for its end.
+    let settled: Option<i64> = if c.capture.is_busy() { .None } else { c.sides[c.at()].planner.next_tick() }
+    let waits: [Option<i64>; 4] = [settled, c.retry_at, c.capture.next_tick(), c.focus.next_tick()]
+    for w in waits { if w is .Some(t) && (next == 0 || t < next) { next = std.num.max(t, 1) } }
+    next
+}
+
+/// What to stream now for `purpose`.
+priv fn Controller.target(c: Controller, purpose: omacam.backend.Purpose) -> Option<omacam.switcher.Target> {
+    let .Some(i) = c.lens() else { return .None }
+    let settings = c.metering.effective(c.table.lenses[i].caps)
+    let controls = omacam.backend.Controls {
+        af_continuous: c.table.lenses[i].autofocus && settings.lens == .None,
+        settings: .Some(settings),
+        frame_duration_us: c.frame_duration_for(c.table.lenses[i].id, purpose),
+    }
+    if c.opts.transfer_exposure && c.last_meta is .Some(m) && m.exposure_us is .Some(time)
+        && c.table.lenses[c.last_lens].f_number is .Some(f_old) && c.table.lenses[i].f_number is .Some(f_new) {
+        let old = omacam.exposure.Exposure { time_us: time.to_f64(), gain: (m.analog_gain ?? 1.0f32).to_f64() }
+        let new = omacam.exposure.transfer(old, f_old, f_new, 1.0, omacam.exposure.Limits {})
+        controls.exposure_us = .Some(new.time_us.round().to_i32())
+        controls.analog_gain = .Some(new.gain.to_f32())
+    }
+    .Some(omacam.switcher.Target {
+        lens: .Some(i), camera: c.table.lenses[i].id.clone(), purpose,
+        size: if purpose == .Preview { omacam.backend.either(c.zoomed_preview(i), c.table.lenses[i].preview) } else { .None },
+        controls,
+    })
+}
+
+/// The lens's `zoom_still` if the current zoom asks for it.
+priv fn Controller.zoomed_still(c: Controller, lens: u64) -> Option<omacam.backend.Size> {
+    if c.zoom() / c.table.lenses[lens].zoom >= c.table.lenses[lens].zoom_still_from - 1e-9 { c.table.lenses[lens].zoom_still } else { .None }
+}
+
+/// The lens's `zoom_preview` if the current zoom asks for it. Video keeps its frame rate (and a
+/// recording its stream): the larger mode is for photos.
+priv fn Controller.zoomed_preview(c: Controller, lens: u64) -> Option<omacam.backend.Size> {
+    let near = c.zoom() / c.table.lenses[lens].zoom >= c.table.lenses[lens].zoom_preview_from - 1e-9
+    if near && c.mode == .Photo { c.table.lenses[lens].zoom_preview } else { .None }
+}
+
+/// The zoom now asks the streaming lens for another preview mode.
+priv fn Controller.preview_mode_changes(c: Controller) -> bool {
+    let .Some(w) = c.switcher.wanted else { return false }
+    let .Some(i) = c.lens() else { return false }
+    w.purpose == .Preview && w.camera == c.table.lenses[i].id && w.size != omacam.backend.either(c.zoomed_preview(i), c.table.lenses[i].preview)
+}
+
+/// What a still asks of the lens: its still mode, larger for a single photo zoomed into it.
+priv fn Controller.still_request(c: Controller, lens: u64) -> omacam.backend.StreamRequest {
+    let burst = c.capture.burst is .Some(_)
+    let preview = c.table.lenses[lens].preview
+    let base = omacam.backend.either(c.table.lenses[lens].still, preview)
+    // Bursts merge many frames and keep the binned still.
+    let zoomed: Option<omacam.backend.Size> = if burst { .None } else { c.zoomed_still(lens) }
+    let size = omacam.backend.either(zoomed, base)
+    // The plain still, then the preview mode, which always fits: it just ran.
+    let fallbacks: Vec<omacam.backend.Size> = []
+    if base is .Some(s) && base != size { fallbacks.push(s) }
+    if preview is .Some(s) && preview != size && preview != base { fallbacks.push(s) }
+    // A burst merges the raw frames. A quad-Bayer zoomed still is developed from its raw frame,
+    // and without one gives a grey picture: the plain still then.
+    let quad = c.table.lenses[lens].zoom_still_quad_bayer && size == c.table.lenses[lens].zoom_still
+    omacam.backend.StreamRequest {
+        purpose: .Still, size, buffers: c.opts.still_buffers, fallbacks, raw: quad || burst && c.opts.raw_merge, raw_required: quad,
+    }
+}
+
+/// Does what the switcher says.
+priv fn Controller.run(mut c: Controller, action: Option<omacam.switcher.Action>) {
+    let .Some(a) = action else { return }
+    match a {
+        .Stop(generation) => c.out.push(.Backend(.Stop(generation))),
+        .Start(generation) => {
+            let .Some(i) = c.switcher.target.lens else { return }
+            let stream = if c.switcher.target.purpose == .Still { c.still_request(i) } else {
+                omacam.backend.StreamRequest { size: c.switcher.target.size, buffers: c.opts.preview_buffers }
+            }
+            c.out.push(.Backend(.Start { generation, camera: c.switcher.target.camera.clone(), stream, controls: c.switcher.target.controls }))
+        }
+    }
+}
+
+priv fn Controller.request(mut c: Controller, move target: Option<omacam.switcher.Target>, now: i64) {
+    let action = c.switcher.request(target, now)
+    c.run(action)
+}
+
+priv fn Controller.request_preview(mut c: Controller, now: i64) {
+    if c.suspended { return }
+    // Another camera: metering, the EV slider and a lock start over.
+    if c.lens() is .Some(i) && c.switcher.wanted is .Some(w) && w.camera != c.table.lenses[i].id { c.metering.lens_switched() }
+    let target = c.target(.Preview)
+    c.request(target, now)
+}
+
+priv fn Controller.set_controls(mut c: Controller, generation: u64, controls: omacam.backend.Controls) {
+    c.out.push(.Backend(.SetControls { generation, controls }))
+}
+
+/// Starts streaming (the program opened, or came back to the foreground).
+pub fn Controller.resume(mut c: Controller, now: i64) {
+    c.suspended = false
+    c.retry_at = .None
+    c.request_preview(now)
+}
+
+/// Stops streaming and lets other programs have the cameras.
+pub fn Controller.suspend(mut c: Controller, now: i64) {
+    c.suspended = true
+    c.recording = false
+    c.retry_at = .None
+    c.capture.abort()
+    c.request(.None, now)
+    c.out.push(.Backend(.Release))
+}
+
+pub fn Controller.set_zoom(mut c: Controller, zoom: f64, source: omacam.zoom.Source, now: i64) {
+    if c.capture.is_busy() { return }
+    let changed = c.sides[c.at()].planner.set(zoom, source, now)
+    // A pinch changes the preview mode once it ends, not on the way.
+    if changed is .Some(_) || source == .Preset && c.preview_mode_changes() { c.request_preview(now) }
+}
+
+/// A pinch or slider drag ended.
+pub fn Controller.zoom_released(mut c: Controller, now: i64) {
+    let changed = c.sides[c.at()].planner.release(now)
+    if changed is .Some(_) || c.preview_mode_changes() { c.request_preview(now) }
+}
+
+/// Whether taps focus (a setting).
+pub fn Controller.set_tap_to_focus(mut c: Controller, on: bool) { c.opts.tap_to_focus = on }
+
+/// The photo mode (a setting).
+pub fn Controller.set_capture_mode(mut c: Controller, mode: omacam.capture.Mode) { c.opts.capture_mode = mode }
+
+/// Photo or video. Ignored while recording or taking a photo. Video mode may run the camera faster
+/// (60 frames a second).
+pub fn Controller.set_mode(mut c: Controller, mode: Mode, now: i64) {
+    if c.recording || c.capture.is_busy() || c.mode == mode { return }
+    c.mode = mode
+    if c.preview_mode_changes() { c.request_preview(now) } else { c.push_frame_rate() }
+}
+
+/// The video frame rate setting (30 or 60). Ignored while recording.
+pub fn Controller.set_video_fps(mut c: Controller, fps: u32) {
+    if c.recording || c.opts.video_fps == fps { return }
+    c.opts.video_fps = fps
+    c.push_frame_rate()
+}
+
+priv fn Controller.push_frame_rate(mut c: Controller) {
+    let .Some(p) = c.preview() else { return }
+    let duration = c.frame_duration_for(c.table.lenses[p.1].id, .Preview)
+    if duration is .Some(_) { c.set_controls(p.0, omacam.backend.Controls { frame_duration_us: duration }) }
+}
+
+/// The Pro panel opened or closed: while it's open the zoom picks the lens strictly by the ladder
+/// (no low-light stand-in), since the user is choosing the camera's settings by hand.
+pub fn Controller.set_pro(mut c: Controller, on: bool, now: i64) {
+    c.pro = on
+    c.apply_low_light(now)
+}
+
+/// The low-light lens setting.
+pub fn Controller.set_low_light(mut c: Controller, on: bool, now: i64) {
+    c.opts.low_light = on
+    c.apply_low_light(now)
+}
+
+/// Brings the back side's fallback in line with the light, the settings and the Pro panel, and
+/// switches lenses if that changes which camera streams.
+priv fn Controller.apply_low_light(mut c: Controller, now: i64) {
+    let want = c.opts.low_light && !c.pro && c.low_light.dim
+    if !c.sides[0].exists() || c.sides[0].fallback == want { return }
+    let before = c.sides[0].lens()
+    c.sides[0].fallback = want
+    if c.facing == .Back && before != c.sides[0].lens() && !c.capture.is_busy() { c.request_preview(now) }
+}
+
+/// The camera that a recording would take its frames from: the streaming preview's, once its
+/// frames show.
+pub fn Controller.recording_source(c: Controller) -> Option<str> {
+    if c.preview() is .Some(_) { .Some(c.switcher.target.camera.clone()) } else { .None }
+}
+
+/// Recording started or stopped (the interface runs the encoder). Zoom still switches lenses
+/// meanwhile; flip and photos wait.
+pub fn Controller.set_recording(mut c: Controller, on: bool) { c.recording = on && c.mode == .Video }
+
+/// The streaming preview once its frames show: its generation and lens.
+priv fn Controller.preview(c: Controller) -> Option<(u64, u64)> {
+    if c.switcher.target.purpose != .Preview || c.switcher.is_switching() { return .None }
+    if c.switcher.streaming() is .Some(g) && c.switcher.target.lens is .Some(i) { .Some((g, i)) } else { .None }
+}
+
+/// Sends the current exposure settings to the streaming preview.
+priv fn Controller.push_settings(mut c: Controller) {
+    let .Some(p) = c.preview() else { return }
+    let settings = c.metering.effective(c.table.lenses[p.1].caps)
+    c.set_controls(p.0, omacam.backend.Controls {
+        af_continuous: c.table.lenses[p.1].autofocus && settings.lens == .None && !c.focus.is_active(),
+        settings: .Some(settings),
+    })
+}
+
+priv fn Controller.exposure_view(c: Controller) -> ExposureView {
+    let lens = c.lens()
+    let caps = if lens is .Some(i) { c.table.lenses[i].caps } else { omacam.backend.Caps {} }
+    let base_iso = c.base_iso()
+    let last = c.last_meta ?? omacam.backend.FrameMeta {}
+    let iso: Option<u32> = .None
+    if last.analog_gain is .Some(g) { iso = .Some(omacam.metering.iso(g.to_f64() * (last.digital_gain ?? 1.0f32).to_f64(), base_iso)) }
+    ExposureView {
+        caps, settings: c.metering.effective(caps), pro: c.metering.pro, ev_user: c.metering.ev_user,
+        locked: c.metering.is_locked(), base_iso, shutter_us: last.exposure_us, iso, lens_position: last.lens_position,
+    }
+}
+
+priv fn Controller.base_iso(c: Controller) -> f64 { if c.lens() is .Some(i) { c.table.lenses[i].base_iso } else { omacam.lens.DEFAULT_BASE_ISO } }
+
+/// A tap on the drawn picture at (u, v), 0 to 1 from its top left, with the mean luma (0 to 255)
+/// of the tapped area when the interface could measure it: focuses there (unless focus is by hand)
+/// and meters it; releases an AE/AF lock and resets the EV slider.
+pub fn Controller.tap(mut c: Controller, u: f64, v: f64, luma: Option<f64>, now: i64) {
+    if !c.opts.tap_to_focus || c.capture.is_busy() { return }
+    let .Some(p) = c.preview() else { return }
+    let .Some(t) = c.transform(c.table.lenses[p.1].id) else { return }
+    let caps = c.table.lenses[p.1].caps
+    let _ = c.metering.tap(luma, caps)
+    let settings = c.metering.effective(caps)
+    let lens = c.capability(p.1)
+    let window: Option<omacam.backend.Rect> = .None
+    if lens.area is .Some(area) {
+        let (x, y) = omacam.focus.picture_to_frame(u, v, t)
+        window = .Some(omacam.focus.window(x, y, area))
+    }
+    // Spot metering meters the AfWindows rectangle: it is sent even when focus is by hand.
+    let controls = omacam.backend.Controls { settings: .Some(settings), metering_window: if settings.spot { window } else { .None } }
+    if settings.lens == .None {
+        if c.mode == .Video && lens.autofocus && lens.af_windows && window is .Some(_) {
+            // Video on a camera whose AF takes windows: continuous AF moves to the tapped window
+            // and keeps following it, instead of one scan that would hunt on camera and then hold.
+            c.focus.follow(u, v, now)
+            controls.af_continuous = true
+            controls.af_window = window
+        } else {
+            controls.focus = c.focus.tap(u, v, t, lens, now)
+        }
+    }
+    c.set_controls(p.0, controls)
+}
+
+priv fn Controller.capability(c: Controller, lens: u64) -> omacam.focus.Capability {
+    omacam.focus.Capability {
+        autofocus: c.table.lenses[lens].autofocus, af_windows: c.table.lenses[lens].af_windows, area: c.table.lenses[lens].crop_maximum,
+    }
+}
+
+/// One autofocus scan where the AF looks, keeping the exposure as it is (as recording starts).
+pub fn Controller.refocus(mut c: Controller, now: i64) {
+    let .Some(p) = c.preview() else { return }
+    if c.metering.effective(c.table.lenses[p.1].caps).lens is .Some(_) { return }
+    let .Some(t) = c.transform(c.table.lenses[p.1].id) else { return }
+    let request = c.focus.tap(0.5, 0.5, t, omacam.focus.Capability { autofocus: c.table.lenses[p.1].autofocus }, now)
+    if request is .Some(_) { c.set_controls(p.0, omacam.backend.Controls { focus: request }) }
+}
+
+/// A long press: AE/AF lock at what the camera reports now.
+pub fn Controller.lock(mut c: Controller) {
+    let .Some(p) = c.preview() else { return }
+    if c.metering.lock(c.last_meta, c.table.lenses[p.1].caps) {
+        c.focus.reset()
+        c.push_settings()
+    } else {
+        c.out.push(.Error("This camera doesn't offer manual exposure yet, so it can't lock"))
+    }
+}
+
+pub fn Controller.unlock(mut c: Controller) {
+    if !c.metering.is_locked() { return }
+    c.metering.unlock()
+    c.push_settings()
+}
+
+/// The EV slider.
+pub fn Controller.set_ev(mut c: Controller, ev: f32) {
+    let caps = if c.lens() is .Some(i) { c.table.lenses[i].caps } else { omacam.backend.Caps {} }
+    c.metering.set_ev(ev, caps)
+    c.push_settings()
+}
+
+/// Microseconds; `.None` is automatic, here and below.
+pub fn Controller.set_shutter(mut c: Controller, us: Option<i32>) {
+    c.metering.pro.shutter = us
+    c.push_settings()
+}
+
+/// ISO, as the Pro panel shows it; sent as analog gain.
+pub fn Controller.set_iso(mut c: Controller, iso: Option<u32>) {
+    c.metering.pro.gain = if iso is .Some(i) { .Some(omacam.metering.gain_for_iso(i, c.base_iso())) } else { .None }
+    c.push_settings()
+}
+
+pub fn Controller.set_white_balance(mut c: Controller, awb: Option<omacam.backend.Awb>) {
+    c.metering.pro.white_balance = awb
+    c.push_settings()
+}
+
+pub fn Controller.set_lens_position(mut c: Controller, position: Option<f32>) {
+    c.metering.pro.lens = position
+    c.focus.reset()
+    c.push_settings()
+}
+
+/// Everything back to automatic.
+pub fn Controller.reset_exposure(mut c: Controller) {
+    c.metering.reset()
+    c.push_settings()
+}
+
+/// Chooses the side to open on, before `resume`. Ignored when that side has no camera.
+pub fn Controller.set_facing(mut c: Controller, facing: omacam.lens.Facing) {
+    if c.sides[if facing == .Front { 1 } else { 0 }].exists() { c.facing = facing }
+}
+
+pub fn Controller.flip(mut c: Controller, now: i64) {
+    if c.recording || c.capture.is_busy() || !c.sides[0].exists() || !c.sides[1].exists() { return }
+    c.facing = if c.facing == .Back { .Front } else { .Back }
+    // Exposure doesn't carry between the two sides.
+    c.last_meta = .None
+    c.request_preview(now)
+}
+
+pub fn Controller.shutter(mut c: Controller, now: i64) {
+    if c.recording || c.switcher.streaming() == .None || c.switcher.is_switching() { return }
+    let .Some(i) = c.lens() else { return }
+    let mode = c.opts.capture_mode
+    if mode is .Burst(spec) {
+        let highest: Option<f32> = if c.table.lenses[i].caps.gain is .Some(g) { .Some(g.1) } else { .None }
+        mode = .Burst(omacam.capture.BurstSpec { max_gain: highest, ..spec })
+    } else if mode == .Full {
+        // Only a single still can take the preview's next frame. HDR and Night need the burst's
+        // exposure lock and several frames even where the two modes are the same size. A zoomed
+        // still asks for its own larger mode.
+        let still = c.table.lenses[i].still
+        if (still == .None || still == c.table.lenses[i].preview) && c.zoomed_still(i) == .None { mode = .Quick }
+    }
+    let step = c.capture.begin(mode, c.table.lenses[i].autofocus, c.last_meta, now)
+    c.capture_step(step, now)
+}
+
+/// The settings with a frame's exposure, gain and colour held by hand.
+priv fn held(settings: omacam.backend.ExposureSettings, by: omacam.backend.Controls) -> omacam.backend.ExposureSettings {
+    let s = settings
+    s.shutter = omacam.backend.either(by.exposure_us, s.shutter)
+    s.gain = omacam.backend.either(by.analog_gain, s.gain)
+    if by.color_gains is .Some(g) { s.white_balance = .Some(.Gains(g.0, g.1)) }
+    s
+}
+
+/// What a step asks for, beyond what it says of the frame that brought it.
+priv fn Controller.capture_step(mut c: Controller, move step: omacam.capture.Step, now: i64) {
+    match step {
+        .StartStill(hints) => c.start_still(hints, now),
+        .Fail(why) => {
+            c.out.push(.Error("Photo failed: $why"))
+            c.restore_preview(now)
+        }
+        .Apply(lock) => {
+            // A burst's lock: hold its exposure, gain, colour and focus (settings by hand hold;
+            // the values in `lock` alone are only start hints the AGC would walk away from).
+            let .Some(g) = c.switcher.streaming() else { return }
+            let .Some(i) = c.switcher.target.lens else { return }
+            let settings = held(c.metering.effective(c.table.lenses[i].caps), lock)
+            settings.lens = omacam.backend.either(lock.lens_position, settings.lens)
+            c.set_controls(g, omacam.backend.Controls { settings: .Some(settings), ..lock })
+        }
+        .Unlock => {
+            let .Some(g) = c.switcher.streaming() else { return }
+            let .Some(i) = c.switcher.target.lens else { return }
+            c.set_controls(g, omacam.backend.Controls { settings: .Some(c.metering.effective(c.table.lenses[i].caps)) })
+        }
+        .Nothing | .Keep | .KeepBurst | .KeepAndRestore(_) | .Discard => {}
+    }
+}
+
+priv fn Controller.start_still(mut c: Controller, hints: omacam.backend.Controls, now: i64) {
+    let .Some(target) = c.target(.Still) else { return }
+    // The still keeps the exposure settings; the preview's values are start hints.
+    target.controls.exposure_us = hints.exposure_us
+    target.controls.analog_gain = hints.analog_gain
+    target.controls.color_gains = hints.color_gains
+    target.controls.lens_position = hints.lens_position
+    target.controls.af_continuous = false
+    if c.lens() is .Some(i) && c.table.lenses[i].zoom_still_quad_bayer && c.capture.burst == .None && c.zoomed_still(i) is .Some(_) {
+        // The ISP's statistics of a quad-Bayer frame are a grey picture's: hold the preview's
+        // exposure, gain and colour by hand.
+        target.controls.settings = .Some(held(target.controls.settings ?? omacam.backend.ExposureSettings {}, hints))
+        c.held_digital_gain = .None
+        if c.last_meta is .Some(m) && m.digital_gain is .Some(g) && g > 1.0 { c.held_digital_gain = .Some(g) }
+        c.capture.hold_still()
+    }
+    c.request(.Some(target), now)
+}
+
+priv fn Controller.restore_preview(mut c: Controller, now: i64) {
+    c.held_digital_gain = .None
+    let .Some(target) = c.target(.Preview) else { return }
+    target.controls.exposure_us = c.capture.locked.exposure_us
+    target.controls.analog_gain = c.capture.locked.analog_gain
+    // Back where the preview had focused, not from the lens's rest.
+    target.controls.lens_position = c.capture.locked.lens_position
+    c.request(.Some(target), now)
+}
+
+/// Lets time pass. See `next_tick`.
+pub fn Controller.tick(mut c: Controller, now: i64) {
+    if c.capture.is_busy() {
+        let step = c.capture.tick(c.last_meta, now)
+        c.capture_step(step, now)
+    } else if c.sides[c.at()].planner.tick(now) is .Some(_) {
+        c.request_preview(now)
+    }
+    if c.focus.tick(now) && c.switcher.streaming() is .Some(g) && c.switcher.target.lens is .Some(i) {
+        let auto = c.table.lenses[i].autofocus && c.metering.effective(c.table.lenses[i].caps).lens == .None
+        if auto && c.switcher.target.purpose == .Preview { c.set_controls(g, omacam.backend.Controls { af_continuous: true }) }
+    }
+    if c.retry_at is .Some(t) && now >= t {
+        c.retry_at = .None
+        c.request_preview(now)
+    }
+}
+
+priv fn Controller.picture(c: Controller, move frame: omacam.backend.Frame, lens: u64, purpose: omacam.backend.Purpose) -> Picture {
+    if purpose == .Still && c.held_digital_gain is .Some(_) && frame.raw is .Some(_) { frame.meta.digital_gain = c.held_digital_gain }
+    let zoom = c.zoom()
+    Picture {
+        frame,
+        transform: c.transform_for(c.table.lenses[lens].id, purpose) ?? omacam.framing.Transform {},
+        crop: std.f64.max(zoom / c.table.lenses[lens].zoom, 1.0),
+        rotation: c.table.lenses[lens].upright_clockwise(),
+        lens: c.table.lenses[lens].clone(),
+        zoom,
+        settings: c.metering.effective(c.table.lenses[lens].caps),
+    }
+}
+
+/// Judges the light from a back lens's preview frame. Not while recording (the lens doesn't change
+/// under a recording for the light) or taking a photo.
+priv fn Controller.judge_light(mut c: Controller, lens: u64, meta: omacam.backend.FrameMeta, now: i64) {
+    if c.facing != .Back || c.recording || c.capture.is_busy() || c.switcher.is_switching() { return }
+    let .Some(tele) = c.table.by_role(.Tele) else { return }
+    let .Some(f) = c.table.lenses[lens].f_number else { return }
+    let .Some(f_tele) = c.table.lenses[tele].f_number else { return }
+    let highest: Option<f64> = if c.table.lenses[tele].caps.gain is .Some(g) { .Some(g.1.to_f64()) } else { .None }
+    if c.low_light.update(omacam.lowlight.tele_demand(meta, f, f_tele), highest, now) is .Some(dim) {
+        c.out.push(.Log("low light: $dim"))
+        c.apply_low_light(now)
+    }
+}
+
+pub fn Controller.on_event(mut c: Controller, move event: omacam.backend.Event, now: i64) {
+    match move event {
+        // The interface hands these to `set_cameras`, with the lens table.
+        .Cameras(_) => {}
+        .Notice(message) => c.out.push(.Error(message)),
+        .Started { generation, camera, max_fps, .. } => {
+            c.rates.retain() { r => r.camera != camera }
+            if max_fps is .Some(fps) { c.rates.push(Rate { camera, fps }) }
+            c.focus.reset()
+            let action = c.switcher.on_started(generation)
+            c.run(action)
+        }
+        .Stopped { generation } => {
+            let action = c.switcher.on_stopped(generation)
+            c.run(action)
+        }
+        .Error { generation, message } => {
+            let action = c.switcher.on_error(generation)
+            c.run(action)
+            c.capture.abort()
+            c.out.push(.Error(message))
+            if !c.suspended && !(c.switcher.wanted is .Some(_)) { c.retry_at = .Some(now + RETRY_AFTER) }
+        }
+        .Frame(frame) => c.on_frame(frame, now),
+    }
+}
+
+priv fn Controller.on_frame(mut c: Controller, move frame: omacam.backend.Frame, now: i64) {
+    // Without a lens its camera is gone.
+    let of: Option<u64> = if c.switcher.on_frame(frame.generation, now) == .Stale { .None } else { c.switcher.target.lens }
+    let .Some(lens) = of else {
+        c.out.push(.Dropped(frame))
+        return
+    }
+    let meta = frame.meta
+    if c.switcher.target.purpose == .Preview {
+        c.focus.on_meta(meta, now)
+        c.judge_light(lens, meta, now)
+        c.last_meta = .Some(meta)
+        c.last_lens = lens
+        let step = c.capture.on_preview_frame(meta, now)
+        if step == .Keep {
+            let p = c.picture(frame, lens, .Preview)
+            c.out.push(.Picture(p))
+        } else {
+            c.capture_step(step, now)
+            c.out.push(.Show(frame))
+        }
+        return
+    }
+    let step = c.capture.on_still_frame(meta, now)
+    if step == .KeepBurst {
+        let p = c.picture(frame, lens, .Still)
+        c.out.push(.BurstFrame(p))
+    } else if step is .KeepAndRestore(_) {
+        let p = c.picture(frame, lens, .Still)
+        if c.capture.burst is .Some(_) {
+            c.out.push(.BurstFrame(p))
+            c.out.push(.BurstDone)
+        } else {
+            c.out.push(.Picture(p))
+        }
+        if c.capture.last_still is .Some(r) { c.out.push(.Log(describe(r, c.table.lenses[lens].name))) }
+        c.restore_preview(now)
+    } else {
+        c.out.push(.Dropped(frame))
+        c.capture_step(step, now)
+    }
+}
+
+/// How a still was chosen, for the log.
+priv fn describe(r: omacam.capture.Report, lens: str) -> str {
+    let how = if r.settled { "settled" } else { "wait ran out" }
+    let time = if r.meta.exposure_us is .Some(t) { "$t us" } else { "-" }
+    let ae = match r.meta.ae_state { .Some(s) => match s { .Idle => "idle", .Searching => "searching", .Converged => "converged" }, .None => "-" }
+    "still from $lens: frame ${r.frames} after ${r.elapsed / 1_000_000} ms ($how), exposure $time, analog gain ${gain(r.meta.analog_gain)}, digital gain ${gain(r.meta.digital_gain)}, AE $ae"
+}
+
+/// Two decimals, or a dash.
+priv fn gain(g: Option<f32>) -> str {
+    let .Some(x) = g else { return "-" }
+    let hundredths = (x.to_f64() * 100.0).round().to_u64()
+    "${hundredths / 100}.${hundredths / 10 % 10}${hundredths % 10}"
+}

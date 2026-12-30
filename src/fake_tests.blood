@@ -1,0 +1,273 @@
+namespace omacam.fake
+
+priv const MS: i64 = 1_000_000
+priv const SECOND: i64 = 1_000_000_000
+
+@overflow(wrap)
+priv fn fnv(bytes: [u8]) -> u32 {
+    let h: u32 = 2_166_136_261
+    for b in bytes { h = (h ^ b.to_u32()) * 16_777_619 }
+    h
+}
+
+test "fit keeps small sizes and scales large ones" {
+    let max = omacam.backend.size(1008, 760)
+    assert fit(omacam.backend.size(640, 480), max) == omacam.backend.size(640, 480)
+    assert fit(omacam.backend.size(4080, 3072), max) == omacam.backend.size(1008, 758)
+    assert fit(omacam.backend.size(2016, 1136), omacam.backend.size(160, 120)) == omacam.backend.size(160, 90)
+}
+
+test "render marks the center and the top left" {
+    let px = render(omacam.backend.size(64, 32), 0, [100, 100, 100], omacam.backend.ExposureSettings {})
+    assert std.bytes.load_u32_le(px, (16 * 64 + 32) * 4) == WHITE
+    assert std.bytes.load_u32_le(px, (2 * 64 + 5) * 4) == WHITE
+    assert std.bytes.load_u32_le(px, (28 * 64 + 40) * 4) != WHITE
+}
+
+// The hashes come from the original's formula, run in Rust.
+test "the test card is the original's, byte for byte" {
+    let t = tint("/base/soc@0/usi@109000c0/i2c@10900000/camera-sensor@3d")
+    assert t == [135, 177, 156]
+    let plain = render(omacam.backend.size(1008, 756), 0, t, omacam.backend.ExposureSettings {})
+    assert plain.len() == 3_048_192
+    assert plain[(400 * 1008 + 300) * 4..(400 * 1008 + 300) * 4 + 4] == [156, 126, 78, 255]
+    assert fnv(plain) == 1_741_321_585
+    // A width that is no multiple of four.
+    assert fnv(render(omacam.backend.size(161, 91), 7, t, omacam.backend.ExposureSettings {})) == 1_296_368_256
+    assert fnv(render(omacam.backend.size(160, 120), 39, t, omacam.backend.ExposureSettings { ev: -1.3, white_balance: .Some(.Preset(.Cloudy)) })) == 2_588_659_294
+    assert fnv(render(omacam.backend.size(160, 90), 3, t, omacam.backend.ExposureSettings {
+        ev: 0.7, shutter: .Some(4_000), gain: .Some(2.5), white_balance: .Some(.Kelvin(2500)),
+    })) == 437_666_740
+    assert fnv(render(omacam.backend.size(160, 120), 200, t, omacam.backend.ExposureSettings {
+        ev: 3.0, gain: .Some(8.0), white_balance: .Some(.Preset(.Incandescent)),
+    })) == 231_429_189
+    assert fnv(render(omacam.backend.size(64, 32), 1, [100, 100, 100], omacam.backend.ExposureSettings { white_balance: .Some(.Gains(1.25, 2.6)) })) == 2_042_678_220
+    assert fnv(render(omacam.backend.size(640, 480), 11, t, omacam.backend.ExposureSettings {
+        ev: 0.3, shutter: .Some(20_000), white_balance: .Some(.Preset(.Fluorescent)),
+    })) == 2_155_001
+}
+
+test "exposure walks from the hint to what the scene needs" {
+    let f = Fake.new(fast())
+    let out: Vec<omacam.backend.Event> = []
+    let id = f.cameras()[1].id.clone()
+    f.handle(.Start { generation: 1, camera: id, stream: omacam.backend.StreamRequest {}, controls: omacam.backend.Controls { exposure_us: .Some(20_000) } }, 0, mut out)
+    assert out.is_empty() && f.next_wake() == 60 * MS
+    f.step(59 * MS, mut out)
+    assert out.is_empty()
+    for t in 6i64..10 { f.step(t * 10 * MS, mut out) }
+    assert out.len() == 4 && out[0] is .Started { .. }
+    let want: [i32; 3] = [20_000, 15_000, 12_500]
+    for i in 0u64..3 { assert out[i + 1] is .Frame(g) && g.meta.exposure_us == .Some(want[i]) && g.meta.sequence.to_u64() == i }
+    f.handle(.Stop { generation: 1 }, 100 * MS, mut out)
+    assert out.len() == 5 && out[4] is .Stopped { .. } && f.next_wake() == 0
+}
+
+// From here on, the controller drives the fake over its commands and events, in simulated time.
+
+priv struct Picked { lens: str, crop: f64, size: omacam.backend.Size }
+
+/// A burst's frame: lens, exposure and whether a raw picture came along.
+priv struct Burst { lens: str, exposure: Option<i32>, raw: bool }
+
+priv struct Rig {
+    fake: Fake,
+    controller: omacam.controller.Controller,
+    now: i64 = SECOND,
+    shown: Vec<str> = [],
+    pictures: Vec<Picked> = [],
+    errors: Vec<str> = [],
+    bursts: Vec<Burst> = [],
+    bursts_done: u32 = 0,
+    /// Frames given out, and frames that came back from the controller.
+    given: u32 = 0,
+    returned: u32 = 0,
+}
+
+priv fn fast() -> Options { Options { start_delay: 60 * MS, frame_interval: 10 * MS, max_size: omacam.backend.size(160, 120) } }
+
+priv fn cheetah() -> omacam.lens.TableSpec { omacam.lens.TableSpec.builtin(["google,cheetah"]) }
+
+priv fn Rig.new(move cameras: Vec<omacam.backend.CameraInfo>) -> Rig {
+    let fake = Fake.new(fast())
+    let first: Vec<omacam.backend.Event> = []
+    fake.set_cameras(cameras, mut first)
+    Rig { controller: omacam.controller.Controller.new(cheetah(), fake.cameras(), omacam.controller.Options {}), fake }
+}
+
+/// Does what the controller says, and hands it what comes of that, until neither has more.
+priv fn Rig.pump(mut r: Rig, move events: Vec<omacam.backend.Event>) {
+    loop {
+        for o in move std.mem.take(mut r.controller.out) {
+            match move o {
+                .Backend(cmd) => r.fake.handle(cmd, r.now, mut events),
+                .Show(f) => { r.returned += 1; r.shown.push(f.camera) }
+                .Picture(p) => {
+                    r.returned += 1
+                    if p.frame.raw is .Some(_) { r.errors.push("a single still takes no raw picture") }
+                    r.pictures.push(Picked { lens: p.lens.name.clone(), crop: p.crop, size: p.frame.size })
+                }
+                .BurstFrame(p) => {
+                    r.returned += 1
+                    r.bursts.push(Burst { lens: p.lens.name.clone(), exposure: p.frame.meta.exposure_us, raw: p.frame.raw is .Some(_) })
+                }
+                .BurstDone => r.bursts_done += 1,
+                .Dropped(_) => r.returned += 1,
+                .Error(e) => r.errors.push(e),
+                .Log(_) => {}
+            }
+        }
+        if events.is_empty() { return }
+        for e in move std.mem.take(mut events) {
+            match move e {
+                // As the program does: take the new list and keep running.
+                .Cameras(cams) => r.controller.set_cameras(cheetah(), cams, r.now),
+                .Frame(f) => { r.given += 1; r.controller.on_event(.Frame(f), r.now) }
+                other => r.controller.on_event(other, r.now),
+            }
+        }
+    }
+}
+
+/// Goes from one moment something is due to the next until `done` or the timeout.
+priv fn Rig.run_until(mut r: Rig, timeout: i64, done: Rig -> bool) -> bool {
+    let end = r.now + timeout
+    r.pump([])
+    while !done(r) {
+        let next = end
+        let waits: [i64; 2] = [r.fake.next_wake(), r.controller.next_tick()]
+        for w in waits { if w != 0 && w < next { next = w } }
+        // Time goes on, even if something asks to be woken in the past.
+        r.now = std.num.max(next, r.now + 1)
+        if r.now >= end { return false }
+        let events: Vec<omacam.backend.Event> = []
+        r.fake.step(r.now, mut events)
+        r.pump(events)
+        r.controller.tick(r.now)
+        r.pump([])
+    }
+    // No frame got lost on the way.
+    r.given == r.returned
+}
+
+priv fn Rig.showing(r: Rig, suffix: str) -> bool { !r.shown.is_empty() && r.shown[r.shown.len() - 1].ends_with(suffix) }
+
+priv const MAIN: str = "@3d"
+priv const UW: str = "@1a"
+priv const TELE: str = "@2d"
+priv const FRONT: str = "@10"
+
+/// Opened, with the main camera showing.
+priv fn opened() -> Rig fails { std.NotFound } {
+    let r = Rig.new(cheetah_cameras())
+    r.controller.resume(r.now)
+    if !r.run_until(2 * SECOND, { x => x.showing(MAIN) }) { fail std.NotFound {} }
+    r
+}
+
+test "zoom across all lenses and back" {
+    let r = opened()?
+    r.controller.set_zoom(5.0, .Preset, r.now)
+    assert r.run_until(2 * SECOND, { x => x.showing(TELE) })
+    assert r.controller.view().last_switch is .Some(took) && took >= 60 * MS
+    // A pinch down to 0.6x: no switch until it settles, then the ultrawide.
+    r.controller.set_zoom(0.6, .Gesture, r.now)
+    assert r.controller.out.is_empty()
+    assert r.run_until(2 * SECOND, { x => x.showing(UW) })
+    assert r.controller.view().lens_role == .Some(.Ultrawide)
+    assert r.errors.is_empty()
+}
+
+test "a night burst holds one exposure and the preview returns" {
+    let r = opened()?
+    // The phone's exposure loop ignores a stream's start controls: the preview must get its
+    // automatic exposure back by request.
+    r.fake.sticky_settings = true
+    r.controller.set_capture_mode(.Burst(omacam.capture.BurstSpec { frames: 4, under_stops: 0.0, max_exposure_us: 66_000 }))
+    r.controller.shutter(r.now)
+    assert r.run_until(5 * SECOND, { x => x.bursts_done == 1 })
+    assert r.pictures.is_empty() // a burst gives no single picture
+    assert r.bursts.len() == 4
+    let first = r.bursts[0].exposure
+    assert first is .Some(_)
+    for b in r.bursts { assert b.lens == "Main" && b.exposure == first && b.raw }
+    r.shown.clear()
+    assert r.run_until(2 * SECOND, { x => !x.controller.view().capturing && x.showing(MAIN) })
+    assert r.errors.is_empty()
+    // The burst's exposure by hand doesn't stay on the preview.
+    assert r.run_until(SECOND, { x => x.fake.last_settings is .Some(s) && s.shutter == .None && s.gain == .None })
+}
+
+test "a full still comes from the still mode and the preview returns" {
+    let r = opened()?
+    r.controller.set_zoom(2.0, .Preset, r.now)
+    r.controller.shutter(r.now)
+    assert r.controller.view().capturing
+    assert r.run_until(3 * SECOND, { x => !x.pictures.is_empty() })
+    assert r.pictures[0].lens == "Main"
+    assert r.pictures[0].crop == 2.0
+    // The still mode is 4:3 (4080x3072), the preview 16:9.
+    let size = r.pictures[0].size
+    assert (size.width.to_f64() / size.height.to_f64() - 4.0 / 3.0).abs() < 0.02
+    r.shown.clear()
+    assert r.run_until(2 * SECOND, { x => !x.controller.view().capturing && x.showing(MAIN) })
+    assert r.errors.is_empty()
+}
+
+test "a still without memory for the full mode falls back and says so" {
+    let r = Rig.new(cheetah_cameras())
+    // Room for the preview (scaled to 160x120 here), not for the still.
+    r.fake.memory_limit_pixels = .Some(160 * 100)
+    r.controller.resume(r.now)
+    assert r.run_until(2 * SECOND, { x => x.showing(MAIN) })
+    r.controller.shutter(r.now)
+    assert r.run_until(3 * SECOND, { x => !x.pictures.is_empty() })
+    let size = r.pictures[0].size
+    assert (size.width.to_f64() / size.height.to_f64() - 16.0 / 9.0).abs() < 0.05 // the preview mode
+    assert r.errors.len() == 1 && r.errors[0].contains("Not enough camera memory")
+}
+
+test "cameras that load late start and a removed one hands over" {
+    // Opened before the camera drivers load (40 s into boot on the phone).
+    let r = Rig.new([])
+    assert !r.controller.has_cameras()
+    r.controller.resume(r.now)
+    assert !r.run_until(300 * MS, { x => !x.shown.is_empty() })
+    assert r.errors.is_empty() // waiting is not an error
+    // The drivers load.
+    r.change(cheetah_cameras())
+    assert r.run_until(2 * SECOND, { x => x.showing(MAIN) })
+    // The main camera goes away (a driver reload): the stream stops and the ultrawide, the widest
+    // left on the back, takes over.
+    let left = cheetah_cameras()
+    left.retain() { c => !c.id.ends_with(MAIN) }
+    r.change(left)
+    assert r.run_until(2 * SECOND, { x => x.showing(UW) })
+    // All gone, then back: the main camera starts again.
+    r.change([])
+    let _ = r.run_until(200 * MS, { _ => false })
+    assert !r.controller.has_cameras()
+    r.change(cheetah_cameras())
+    assert r.run_until(2 * SECOND, { x => x.showing(MAIN) })
+}
+
+priv fn Rig.change(mut r: Rig, move cameras: Vec<omacam.backend.CameraInfo>) {
+    let events: Vec<omacam.backend.Event> = []
+    r.fake.set_cameras(cameras, mut events)
+    r.pump(events)
+}
+
+test "flip to the front camera" {
+    let r = opened()?
+    r.controller.flip(r.now)
+    assert r.run_until(2 * SECOND, { x => x.showing(FRONT) })
+}
+
+test "a busy camera is retried until it frees" {
+    let r = Rig.new(cheetah_cameras())
+    r.fake.busy.push(cheetah_cameras()[1].id.clone())
+    r.controller.resume(r.now)
+    assert r.run_until(SECOND, { x => !x.errors.is_empty() })
+    r.fake.busy.clear()
+    assert r.run_until(4 * SECOND, { x => x.showing(MAIN) })
+}

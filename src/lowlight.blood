@@ -1,0 +1,87 @@
+/// Low-light lens fallback: in dim light the telephoto (f/3.5, about 3.6 times less light than the
+/// main camera's f/1.85) gives way to a crop of the main camera at the same zoom, and comes back
+/// when the light allows.
+///
+/// The light is judged from what auto exposure chose: exposure time times gain (analog and
+/// digital) is what the scene asks of a lens, and scaled by the square of the f-number ratio it
+/// says what the tele would need. So any back lens's frames judge the light, and zooming to 5x in
+/// the dark goes straight to the main camera. A tele that has hit its limits reports its limits,
+/// which is at or past the threshold too.
+///
+/// The scene counts as dim once the tele would need more than `dim_gain` at a full frame time, and
+/// as bright again only below half of that (a stop of hysteresis). Either has to hold for its
+/// dwell time before anything switches, so a passing shadow or the exposure settling after a
+/// switch doesn't flap the lenses. Frames whose exposure is still searching are not judged.
+///
+/// The ultrawide has no fallback: the main camera can't show a wider view than its own, so falling
+/// back would change the framing, and a user who chose 0.5x wants that view (the ultrawide's f/2.2
+/// is close to the main's anyway).
+namespace omacam.lowlight
+
+@derive(Copy, Eq)
+pub struct Config {
+    /// Frame time at which a lens runs out of exposure time, microseconds (30 a second).
+    pub frame_time_us: f64 = 33_333.0,
+    /// Gain past which the tele counts as struggling (8: ISO 400 at the sensors' base ISO 50).
+    pub dim_gain: f64 = 8.0,
+    /// How far below the dim threshold the light must come back, as a factor (2: one stop).
+    pub hysteresis: f64 = 2.0,
+    /// How long dim light must last before falling back.
+    pub dim_dwell: i64 = 1_500_000_000,
+    /// How long good light must last before going back to the tele.
+    pub bright_dwell: i64 = 3_000_000_000,
+}
+
+/// The demand (microseconds times gain at the tele's aperture) at which the scene is dim. Capped
+/// below what the tele can reach, so a tele whose gain tops out under `dim_gain` still falls back
+/// at its limit.
+pub fn Config.dim_threshold(c: Config, tele_max_gain: Option<f64>) -> f64 {
+    let gain = c.dim_gain
+    if tele_max_gain is .Some(g) && std.f64.is_finite(g) && g > 1.0 { gain = std.f64.min(gain, 0.9 * g) }
+    c.frame_time_us * gain
+}
+
+/// What a frame's exposure says the tele would need: exposure time times gain, scaled from the
+/// frame's lens aperture to the tele's. `.None` when the frame doesn't say, or while auto exposure
+/// is still searching.
+pub fn tele_demand(meta: omacam.backend.FrameMeta, f_number: f64, tele_f_number: f64) -> Option<f64> {
+    if meta.ae_state == .Some(.Searching) { return .None }
+    let .Some(t) = meta.exposure_us else { return .None }
+    let .Some(analog) = meta.analog_gain else { return .None }
+    let gain = analog.to_f64() * (meta.digital_gain ?? 1.0f32).to_f64()
+    if !(t > 0 && gain > 0.0 && f_number > 0.0 && tele_f_number > 0.0) { return .None }
+    let stop = tele_f_number / f_number
+    .Some(t.to_f64() * gain * (stop * stop))
+}
+
+/// Whether the scene is too dim for the tele, with hysteresis and dwell.
+@derive(Copy)
+pub struct LowLight {
+    pub config: Config = Config {},
+    pub dim: bool = false,
+    /// Since when the frames have said the other state.
+    priv other_since: Option<i64> = .None,
+}
+
+pub fn LowLight.new(config: Config) -> LowLight { LowLight { config } }
+
+/// Forgets what was seen (another side, the app suspended).
+pub fn LowLight.reset(mut l: LowLight) { l.dim = false; l.other_since = .None }
+
+/// One frame's demand (`.None`: nothing to judge). Returns the new state when it changes.
+pub fn LowLight.update(mut l: LowLight, demand: Option<f64>, tele_max_gain: Option<f64>, now: i64) -> Option<bool> {
+    let .Some(d) = demand else { return .None }
+    let dim_at = l.config.dim_threshold(tele_max_gain)
+    if !(if l.dim { d <= dim_at / l.config.hysteresis } else { d >= dim_at }) {
+        l.other_since = .None
+        return .None
+    }
+    let since = l.other_since ?? now
+    if now - since < (if l.dim { l.config.bright_dwell } else { l.config.dim_dwell }) {
+        l.other_since = .Some(since)
+        return .None
+    }
+    l.dim = !l.dim
+    l.other_since = .None
+    .Some(l.dim)
+}

@@ -1,0 +1,140 @@
+/// Which lens shows a zoom value, and how much of it is cropped.
+///
+/// Zoom is measured against the main camera's field of view. A lens can show any zoom at or above
+/// its own factor by cropping its frame; it can't show less. So switching down to a wider lens
+/// happens as soon as the zoom drops below the current lens's factor, and the hysteresis that
+/// keeps a pinch from flapping between two cameras sits above the threshold: switching up waits
+/// until the zoom is `HYSTERESIS` past the next lens's factor.
+///
+/// A pinch or a slider drag switches only after the zoom has stayed still for `SETTLE`; a preset
+/// button switches at once and without hysteresis.
+namespace omacam.zoom
+
+/// How far past the next lens's factor the zoom must go before a pinch or a drag switches up to it.
+pub const HYSTERESIS: f64 = 0.06
+/// How long a pinch or a drag must rest before the lens switches.
+pub const SETTLE: i64 = 150_000_000
+
+/// The lenses of one side as zoom steps, from widest to longest.
+pub struct Ladder {
+    /// Each lens's zoom factor, ascending. Never empty.
+    priv factors: Vec<f64>,
+    priv most: f64,
+}
+
+/// `factors` must ascend; the longest lens's own factor is always within reach.
+pub fn Ladder.new(move factors: Vec<f64>, max: f64) -> Ladder requires factors.len() > 0 {
+    let most = std.f64.max(max, factors[factors.len() - 1])
+    Ladder { factors, most }
+}
+
+pub fn Ladder.len(l: Ladder) -> u64 { l.factors.len() }
+pub fn Ladder.factor(l: Ladder, step: u64) -> f64 { l.factors[step] }
+pub fn Ladder.min(l: Ladder) -> f64 { l.factors[0] }
+pub fn Ladder.max(l: Ladder) -> f64 { l.most }
+
+pub fn Ladder.clamp(l: Ladder, zoom: f64) -> f64 {
+    std.f64.clamp(if std.f64.is_nan(zoom) { 1.0 } else { zoom }, l.factors[0], l.most)
+}
+
+/// The longest lens that can show `zoom`: the plain thresholds.
+pub fn Ladder.natural(l: Ladder, zoom: f64) -> u64 {
+    let i = l.factors.len()
+    while i > 1 {
+        i -= 1
+        if zoom >= l.factors[i] { return i }
+    }
+    0
+}
+
+/// The lens to show `zoom` when `current` is showing now, with the hysteresis band above each
+/// switch-up threshold.
+pub fn Ladder.sticky(l: Ladder, zoom: f64, current: u64) -> u64 {
+    let natural = l.natural(zoom)
+    // Down (or staying): the current lens can't show less than its own factor.
+    if natural <= current { return natural }
+    // Up: only to lenses whose band the zoom has cleared.
+    let i = natural
+    while i > current {
+        if zoom >= l.factors[i] * (1.0 + HYSTERESIS) { return i }
+        i -= 1
+    }
+    current
+}
+
+/// The magnification that makes `step`'s frame show `zoom`. Below 1 where the lens can't show it
+/// (a frozen frame while the wider lens starts).
+pub fn Ladder.scale(l: Ladder, zoom: f64, step: u64) -> f64 { zoom / l.factors[step] }
+
+/// Position on a logarithmic slider: 0 at the widest lens, 1 at the maximum.
+pub fn Ladder.to_slider(l: Ladder, zoom: f64) -> f64 {
+    let lo = l.factors[0]
+    if l.most <= lo { return 0.0 }
+    std.f64.clamp(std.f64.ln(l.clamp(zoom) / lo) / std.f64.ln(l.most / lo), 0.0, 1.0)
+}
+
+pub fn Ladder.from_slider(l: Ladder, position: f64) -> f64 {
+    let lo = l.factors[0]
+    lo * std.f64.pow(l.most / lo, std.f64.clamp(position, 0.0, 1.0))
+}
+
+/// Where a zoom change came from.
+@derive(Copy, Eq)
+pub enum Source {
+    /// A preset button: switch now, no hysteresis.
+    Preset,
+    /// A pinch or a slider drag in progress: switch after it settles.
+    Gesture,
+}
+
+/// The zoom value and the lens that should be streaming for it.
+pub struct Planner {
+    pub ladder: Ladder,
+    pub zoom: f64,
+    /// The ladder step that should stream now.
+    pub target: u64,
+    /// When a gesture last moved the zoom, while its lens choice waits.
+    priv pending: Option<i64> = .None,
+}
+
+pub fn Planner.new(move ladder: Ladder, zoom: f64) -> Planner {
+    let z = ladder.clamp(zoom)
+    let target = ladder.natural(z)
+    Planner { ladder, zoom: z, target }
+}
+
+pub fn Planner.is_settling(p: Planner) -> bool { p.pending is .Some(_) }
+
+/// Sets the zoom. Returns the new target step when it changes now.
+pub fn Planner.set(mut p: Planner, zoom: f64, source: Source, now: i64) -> Option<u64> {
+    p.zoom = p.ladder.clamp(zoom)
+    if source == .Gesture {
+        p.pending = .Some(now)
+        return .None
+    }
+    p.pending = .None
+    p.retarget(p.ladder.natural(p.zoom))
+}
+
+/// The gesture ended: decide without waiting longer.
+pub fn Planner.release(mut p: Planner, now: i64) -> Option<u64> {
+    if p.pending is .Some(_) { p.pending = .Some(now - SETTLE) }
+    p.tick(now)
+}
+
+/// Returns the new target step once a gesture has settled on another lens.
+pub fn Planner.tick(mut p: Planner, now: i64) -> Option<u64> {
+    let .Some(since) = p.pending else { return .None }
+    if now - since < SETTLE { return .None }
+    p.pending = .None
+    p.retarget(p.ladder.sticky(p.zoom, p.target))
+}
+
+/// When a settling gesture needs its `tick`.
+pub fn Planner.next_tick(p: Planner) -> Option<i64> { if p.pending is .Some(since) { .Some(since + SETTLE) } else { .None } }
+
+priv fn Planner.retarget(mut p: Planner, step: u64) -> Option<u64> {
+    if step == p.target { return .None }
+    p.target = step
+    .Some(step)
+}

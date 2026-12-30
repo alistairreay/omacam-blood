@@ -1,0 +1,67 @@
+namespace omacam.lowlight
+
+priv const MAIN_F: f64 = 1.85
+priv const TELE_F: f64 = 3.5
+priv const MS: i64 = 1_000_000
+
+priv fn meta(us: i32, gain: f32) -> omacam.backend.FrameMeta {
+    omacam.backend.FrameMeta { exposure_us: .Some(us), analog_gain: .Some(gain) }
+}
+
+test "demand scales by the aperture ratio" {
+    let d = tele_demand(meta(10_000, 2.0), MAIN_F, TELE_F) ?? 0.0
+    assert (d - 20_000.0 * (3.5 / 1.85) * (3.5 / 1.85)).abs() < 1e-6
+    // Digital gain counts; a searching AE doesn't.
+    let m = meta(33_000, 16.0)
+    m.digital_gain = .Some(2.0)
+    assert tele_demand(m, TELE_F, TELE_F) == .Some(33_000.0 * 32.0)
+    m.ae_state = .Some(.Searching)
+    assert tele_demand(m, TELE_F, TELE_F) == .None
+    assert tele_demand(omacam.backend.FrameMeta {}, MAIN_F, TELE_F) == .None
+}
+
+test "dim light falls back after the dwell and comes back later" {
+    let l = LowLight {}
+    // A tele at 1/30 s and gain 12: dim.
+    let dim = tele_demand(meta(33_333, 12.0), TELE_F, TELE_F)
+    assert l.update(dim, .Some(16.0), 0) == .None
+    assert l.update(dim, .Some(16.0), 1000 * MS) == .None
+    assert l.update(dim, .Some(16.0), 1500 * MS) == .Some(true)
+    assert l.dim
+    // On the main: at gain 6 and 1/30 s it would be dim on the tele (6 x 3.58 = 21); at gain 1.5
+    // (5.4 on the tele) it is inside the hysteresis band and nothing changes.
+    let band = tele_demand(meta(33_333, 1.5), MAIN_F, TELE_F)
+    assert l.update(band, .Some(16.0), 2000 * MS) == .None
+    assert l.update(band, .Some(16.0), 9000 * MS) == .None
+    // Bright: 1/100 s at gain 1 on the main (about 1.1 on the tele).
+    let bright = tele_demand(meta(10_000, 1.0), MAIN_F, TELE_F)
+    assert l.update(bright, .Some(16.0), 10_000 * MS) == .None
+    assert l.update(bright, .Some(16.0), 12_999 * MS) == .None
+    assert l.update(bright, .Some(16.0), 13_000 * MS) == .Some(false)
+}
+
+test "a short dip does not switch" {
+    let l = LowLight {}
+    let dim = tele_demand(meta(33_333, 12.0), TELE_F, TELE_F)
+    let ok = tele_demand(meta(10_000, 2.0), TELE_F, TELE_F)
+    assert l.update(dim, .None, 0) == .None
+    assert l.update(ok, .None, 1000 * MS) == .None
+    // The dwell starts over.
+    assert l.update(dim, .None, 1100 * MS) == .None
+    assert l.update(dim, .None, 2500 * MS) == .None
+    assert l.update(dim, .None, 2600 * MS) == .Some(true)
+    // No metadata: nothing judged, nothing reset.
+    assert l.update(.None, .None, 9000 * MS) == .None
+    assert l.dim
+}
+
+test "a tele whose gain tops out low still falls back at its limit" {
+    let c = Config {}
+    assert c.dim_threshold(.Some(16.0)) == 33_333.0 * 8.0
+    assert (c.dim_threshold(.Some(4.0)) - 33_333.0 * 3.6).abs() < 1e-6
+    assert c.dim_threshold(.None) == 33_333.0 * 8.0
+    let l = LowLight {}
+    let at_limit = tele_demand(meta(33_333, 4.0), TELE_F, TELE_F)
+    let _ = l.update(at_limit, .Some(4.0), 0)
+    assert l.update(at_limit, .Some(4.0), 2000 * MS) == .Some(true)
+}
