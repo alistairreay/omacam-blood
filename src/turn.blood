@@ -1,0 +1,190 @@
+/// Copies a camera's frame to the screen's memory the right way up, in one pass: cropped, turned
+/// by quarters, mirrored, and in the byte order the compositor reads (B, G, R, X).
+namespace omacam.turn
+
+/// Pixels of the upright picture.
+@derive(Copy, Eq)
+pub struct Part { pub x: u32 = 0, pub y: u32 = 0, pub w: u32 = 0, pub h: u32 = 0 }
+
+/// Which part of the upright picture to copy, and how the sensor sees it.
+@derive(Copy, Eq)
+pub struct Job {
+    /// Of the frame as it comes from the sensor.
+    pub size: omacam.backend.Size,
+    pub stride: u32,
+    pub layout: omacam.backend.Layout,
+    /// Clockwise, in degrees, that turn the frame upright.
+    pub rotation: u32,
+    /// Left and right change places after turning.
+    pub mirror: bool,
+    /// The part to copy.
+    pub part: Part,
+}
+
+/// The size of the upright picture.
+pub fn upright(size: omacam.backend.Size, rotation: u32) -> omacam.backend.Size {
+    if rotation % 180 == 90 { omacam.backend.size(size.height, size.width) } else { size }
+}
+
+/// Where in the frame the first pixel comes from, and how far the next one to the right and the
+/// next one down are away, in bytes.
+@derive(Copy)
+struct Walk { start: i64, right: i64, down: i64 }
+
+priv fn walk(j: Job) -> Walk {
+    let bpp = j.layout.bytes_per_pixel().to_i64()
+    let stride = j.stride.to_i64()
+    let w = j.size.width.to_i64()
+    let h = j.size.height.to_i64()
+    // The corner that ends up at the top left, and the way from there.
+    let out = match j.rotation % 360 {
+        90 => Walk { start: (h - 1) * stride, right: 0 - stride, down: bpp },
+        180 => Walk { start: (h - 1) * stride + (w - 1) * bpp, right: 0 - bpp, down: 0 - stride },
+        270 => Walk { start: (w - 1) * bpp, right: stride, down: 0 - bpp },
+        _ => Walk { start: 0, right: bpp, down: stride },
+    }
+    if j.mirror {
+        out.start += out.right * (upright(j.size, j.rotation).width.to_i64() - 1)
+        out.right = 0 - out.right
+    }
+    out.start += out.right * j.part.x.to_i64() + out.down * j.part.y.to_i64()
+    out
+}
+
+/// Whether the job stays inside `bytes` of frame and `pixels` of screen memory.
+pub fn fits(j: Job, bytes: u64, out_stride: u64, pixels: u64) -> bool {
+    let up = upright(j.size, j.rotation)
+    let p = j.part
+    if p.w == 0 || p.h == 0 || p.x.to_u64() + p.w.to_u64() > up.width.to_u64() || p.y.to_u64() + p.h.to_u64() > up.height.to_u64() { return false }
+    let row = j.size.width.to_u64() * j.layout.bytes_per_pixel().to_u64()
+    if j.stride.to_u64() < row || bytes < j.stride.to_u64() * (j.size.height.to_u64() - 1) + row { return false }
+    out_stride >= p.w.to_u64() && pixels >= out_stride * (p.h.to_u64() - 1) + p.w.to_u64()
+}
+
+/// Tiles of this many pixels a side: a tile's rows then stay in the processor's page tables,
+/// whichever way it is walked.
+priv const TILE: u64 = 128
+
+/// Copies the part to `out`, `out_stride` pixels a row. False when it doesn't fit.
+pub fn copy(j: Job, src: [u8], mut out: [u32], out_stride: u64) -> bool {
+    if !fits(j, src.len(), out_stride, out.len()) { return false }
+    let w = j.part.w.to_u64()
+    let h = j.part.h.to_u64()
+    let k = walk(j)
+    let swap = j.layout == .Xbgr8888 || j.layout == .Bgr888
+    if j.layout.bytes_per_pixel() == 3 || w < 4 || h < 4 {
+        each(j, k, src, mut out, out_stride, 0, 0, w, h)
+        return true
+    }
+    if k.right == 4 || k.right == -4 {
+        rows(k, src, mut out, out_stride, w, h, swap)
+    } else {
+        let y: u64 = 0
+        while y < h {
+            let high = std.num.min(h - y, TILE)
+            let x: u64 = 0
+            while x < w {
+                let wide = std.num.min(w - x, TILE)
+                tile(k, src, mut out, out_stride, x, y, wide & ~3u64, high & ~3u64, swap)
+                x += wide
+            }
+            y += high
+        }
+    }
+    // What is left over at the right and at the bottom.
+    each(j, k, src, mut out, out_stride, w & ~3u64, 0, w, h)
+    each(j, k, src, mut out, out_stride, 0, h & ~3u64, w & ~3u64, h)
+    true
+}
+
+/// Pixel by pixel, for three bytes a pixel and for the edges.
+priv fn each(j: Job, k: Walk, src: [u8], mut out: [u32], out_stride: u64, x0: u64, y0: u64, x1: u64, y1: u64) {
+    let swap = j.layout == .Xbgr8888 || j.layout == .Bgr888
+    for y in y0..y1 {
+        let at = k.start + k.down * y.to_i64() + k.right * x0.to_i64()
+        for x in x0..x1 {
+            let i = at.to_u64()
+            let a = src[i].to_u32()
+            let b = src[i + 2].to_u32()
+            out[y * out_stride + x] = 0xff00_0000 | src[i + 1].to_u32() << 8 | (if swap { a << 16 | b } else { b << 16 | a })
+            at += k.right
+        }
+    }
+}
+
+/// Red and blue change places.
+@inline
+priv fn swapped(v: simd<u32, 4>) -> simd<u32, 4> {
+    let low = std.simd.u32x4.splat(0xff)
+    (v & std.simd.u32x4.splat(0xff00ff00)) | (v & low) << std.simd.u32x4.splat(16) | v >> std.simd.u32x4.splat(16) & low
+}
+
+/// Rows stay rows, perhaps back to front.
+priv fn rows(k: Walk, src: [u8], mut out: [u32], out_stride: u64, w: u64, h: u64, swap: bool) {
+    let n = w / 4
+    for y in 0..h {
+        let from = k.start + k.down * y.to_i64()
+        let to = y * out_stride
+        if k.right > 0 {
+            row(src[from.to_u64()..from.to_u64() + n * 16], mut out, to, n, swap)
+        } else {
+            row_back(src[(from + 4).to_u64() - n * 16..(from + 4).to_u64()], mut out, to, n, swap)
+        }
+    }
+}
+
+priv fn row(src: [u8], mut out: [u32], to: u64, n: u64, swap: bool) {
+    for i in 0..n {
+        let v = std.simd.u32x4.load(src, i * 16)
+        std.simd.u32x4.store_slice(if swap { swapped(v) } else { v }, mut out, to + i * 4)
+    }
+}
+
+priv fn row_back(src: [u8], mut out: [u32], to: u64, n: u64, swap: bool) {
+    for i in 0..n {
+        let r = std.simd.u32x4.load(src, (n - 1 - i) * 16)
+        let v = std.simd.u32x4.from_array([std.simd.u32x4.lane(r, 3), std.simd.u32x4.lane(r, 2), std.simd.u32x4.lane(r, 1), std.simd.u32x4.lane(r, 0)])
+        std.simd.u32x4.store_slice(if swap { swapped(v) } else { v }, mut out, to + i * 4)
+    }
+}
+
+/// Columns become rows, four by four. `w` and `h` are multiples of four.
+priv fn tile(k: Walk, src: [u8], mut out: [u32], out_stride: u64, x0: u64, y0: u64, w: u64, h: u64, swap: bool) {
+    // Pixels that end up above each other lie side by side in the frame, perhaps back to front:
+    // then the lowest is read first.
+    let back = k.down < 0
+    let y = y0
+    while y < y0 + h {
+        let at = k.start + k.down * y.to_i64() - (if back { 12 } else { 0 }) + k.right * x0.to_i64()
+        let to = y * out_stride + x0
+        for x in 0..w / 4 {
+            let a = std.simd.u32x4.load(src, at.to_u64())
+            let b = std.simd.u32x4.load(src, (at + k.right).to_u64())
+            let c = std.simd.u32x4.load(src, (at + k.right * 2).to_u64())
+            let d = std.simd.u32x4.load(src, (at + k.right * 3).to_u64())
+            if swap {
+                a = swapped(a)
+                b = swapped(b)
+                c = swapped(c)
+                d = swapped(d)
+            }
+            let r0 = across(a, b, c, d, 0)
+            let r1 = across(a, b, c, d, 1)
+            let r2 = across(a, b, c, d, 2)
+            let r3 = across(a, b, c, d, 3)
+            let o = to + x * 4
+            std.simd.u32x4.store_slice(if back { r3 } else { r0 }, mut out, o)
+            std.simd.u32x4.store_slice(if back { r2 } else { r1 }, mut out, o + out_stride)
+            std.simd.u32x4.store_slice(if back { r1 } else { r2 }, mut out, o + 2 * out_stride)
+            std.simd.u32x4.store_slice(if back { r0 } else { r3 }, mut out, o + 3 * out_stride)
+            at += k.right * 4
+        }
+        y += 4
+    }
+}
+
+/// The pixel number `n` of each.
+@inline(always)
+priv fn across(a: simd<u32, 4>, b: simd<u32, 4>, c: simd<u32, 4>, d: simd<u32, 4>, n: u64) -> simd<u32, 4> {
+    std.simd.u32x4.from_array([std.simd.u32x4.lane(a, n), std.simd.u32x4.lane(b, n), std.simd.u32x4.lane(c, n), std.simd.u32x4.lane(d, n)])
+}

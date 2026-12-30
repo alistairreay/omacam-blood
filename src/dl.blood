@@ -1,0 +1,39 @@
+/// Libraries that are opened when they are first needed. Omacam starts without a single one: the
+/// camera, the recorder, the JPEG encoder and the keyboard each bring theirs along when used.
+namespace omacam.dl
+
+pub shareable extern service Dl {
+    priv fn dlopen_c(@ptr name: [u8], flags: i32) -> std.ffi.CSize = "dlopen"
+    priv fn dlsym_c(lib: std.ffi.CSize, @ptr name: [u8]) -> std.ffi.CSize = "dlsym"
+    priv fn dlerror_c() -> std.ffi.CSize = "dlerror"
+}
+
+/// Opens the first of these libraries that is there; 0 when none is.
+pub fn open(names: [str]) -> u64 needs { Dl } {
+    for n in names {
+        let at = Dl.dlopen_c("$n\0", 0x102).to_u64() // now, and for all
+        if at != 0 { return at }
+    }
+    0
+}
+
+/// The address of a function; 0 when the library lacks it.
+pub fn find(lib: u64, name: str) -> u64 needs { Dl } {
+    if lib == 0 { 0 } else { Dl.dlsym_c(std.ffi.CSize.from_u64(lib), "$name\0").to_u64() }
+}
+
+/// Fills `out` with the addresses of functions, in the order of `names`. False when one is
+/// missing.
+pub fn find_all(lib: u64, names: [str], mut out: Vec<u64>) -> bool needs { Dl } {
+    out.clear()
+    let all = true
+    for n in names {
+        let at = find(lib, n)
+        if at == 0 { all = false }
+        out.push(at)
+    }
+    all
+}
+
+/// What went wrong last.
+pub fn error() -> str needs { Dl, omacam.sys.Sys } { omacam.sys.c_string(Dl.dlerror_c().to_u64()) }

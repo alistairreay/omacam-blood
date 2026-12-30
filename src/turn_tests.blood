@@ -1,0 +1,56 @@
+/// The copy against the same thing done pixel by pixel, the plain way.
+namespace omacam.turn
+
+/// The pixel of the frame that lands at (x, y) of the upright picture.
+priv fn plain(j: Job, src: [u8], x: u32, y: u32) -> u32 {
+    let w = j.size.width
+    let h = j.size.height
+    let ox = if j.mirror { upright(j.size, j.rotation).width - 1 - x } else { x }
+    let (sx, sy) = match j.rotation { 90 => (y, h - 1 - ox), 180 => (w - 1 - ox, h - 1 - y), 270 => (w - 1 - y, ox), _ => (ox, y) }
+    let i = (sy * j.stride + sx * j.layout.bytes_per_pixel()).to_u64()
+    let a = src[i].to_u32()
+    let b = src[i + 2].to_u32()
+    if j.layout == .Xrgb8888 || j.layout == .Rgb888 { 0xff000000 | b << 16 | src[i + 1].to_u32() << 8 | a } else { 0xff000000 | a << 16 | src[i + 1].to_u32() << 8 | b }
+}
+
+test "every way of turning, mirroring and cropping matches the plain way" {
+    let src: Vec<u8> = Vec.filled(4 * 170 * 151, 0)
+    let seed: u32 = 7
+    for i in 0..src.len() {
+        seed = (seed * 75 + 74) % 65537
+        src[i] = (seed & 0xff).to_u8()
+    }
+    let parts: [(u32, u32, u32, u32); 4] = [(0, 0, 0, 0), (3, 5, 41, 77), (8, 0, 4, 9), (1, 2, 3, 2)]
+    for layout in [omacam.backend.Layout.Xrgb8888, omacam.backend.Layout.Xbgr8888, omacam.backend.Layout.Rgb888, omacam.backend.Layout.Bgr888] {
+        for rotation in [0u32, 90, 180, 270] {
+            for mirror in [false, true] {
+                for p in parts {
+                    let size = omacam.backend.size(163, 151)
+                    let up = upright(size, rotation)
+                    let part = if p.2 == 0 { Part { x: 0, y: 0, w: up.width, h: up.height } } else { Part { x: p.0, y: p.1, w: p.2, h: p.3 } }
+                    let j = Job { size, stride: 680, layout, rotation, mirror, part }
+                    let stride = part.w.to_u64() + 3
+                    let out: Vec<u32> = Vec.filled(stride * part.h.to_u64(), 0)
+                    assert copy(j, src, mut out.view_of_mut(), stride)
+                    for y in 0..part.h {
+                        for x in 0..part.w {
+                            let got = out[y.to_u64() * stride + x.to_u64()] | 0xff000000
+                            assert got == plain(j, src, part.x + x, part.y + y)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a job that would leave the frame is refused" {
+    let j = Job { size: omacam.backend.size(8, 8), stride: 32, layout: .Xrgb8888, rotation: 0, mirror: false, part: Part { x: 4, y: 0, w: 5, h: 8 } }
+    let src: Vec<u8> = Vec.filled(256, 0)
+    let out: Vec<u32> = Vec.filled(64, 0)
+    assert !copy(j, src, mut out.view_of_mut(), 8)
+    j.part = Part { x: 0, y: 0, w: 8, h: 8 }
+    assert copy(j, src, mut out.view_of_mut(), 8)
+    assert !copy(j, src[0..255], mut out.view_of_mut(), 8)
+    assert !copy(j, src, mut out.view_of_mut(), 9)
+}

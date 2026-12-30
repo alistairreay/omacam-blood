@@ -1,0 +1,343 @@
+/// The operating system, as thin as it can be: descriptors are plain `i32`s and pointers that
+/// must reach the kernel live in pages this file maps itself, so nothing here needs `std.Unsafe`.
+namespace omacam.sys
+
+pub const O_RDONLY: i32 = 0
+pub const O_WRONLY: i32 = 1
+pub const O_RDWR: i32 = 2
+pub const O_CREAT: i32 = 0o100
+pub const O_TRUNC: i32 = 0o1000
+pub const O_NONBLOCK: i32 = 0o4000
+pub const O_CLOEXEC: i32 = 0o2000000
+pub const O_PATH: i32 = 0o10000000
+/// The architectures disagree on this one bit.
+pub fn o_directory() -> i32 { std.os.o_directory() }
+pub const AT_FDCWD: i32 = -100
+
+pub const POLLIN: i16 = 1
+pub const POLLOUT: i16 = 4
+pub const POLLERR: i16 = 8
+pub const POLLHUP: i16 = 16
+
+pub const EPERM: i32 = 1
+pub const ENOENT: i32 = 2
+pub const EINTR: i32 = 4
+pub const EAGAIN: i32 = 11
+pub const EACCES: i32 = 13
+
+@derive(Copy)
+@repr(C)
+pub struct PollFd { pub fd: i32, pub events: i16, pub revents: i16 }
+
+/// True where pointers and `long` have 32 bits. C's integers of that size are `std.ffi.CSize`
+/// and the like in the declarations; what lies in memory is written by `native`.
+pub fn narrow() -> bool { WORD == 4 }
+/// The bytes of a pointer.
+pub const WORD: u64 = std.mem.align_of<fn() -> u64>()
+
+/// Numbers as an array of pointers or `long`s lies in memory.
+pub fn native(list: [u64]) -> Vec<u64> {
+    if !narrow() { return list.to_vec() }
+    let out: Vec<u64> = Vec.with_capacity(list.len() / 2 + 1)
+    for i in 0..list.len() {
+        if i % 2 == 0 { out.push(list[i] & 0xffff_ffff) } else { out[i / 2] |= list[i] << 32 }
+    }
+    out
+}
+
+/// The pointer or `long` at `at`.
+pub fn native_at(d: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..WORD { v |= d[at + i].to_u64() << (i * 8) }
+    v
+}
+
+/// `struct sockaddr_un`.
+@derive(Copy)
+@repr(C)
+pub struct UnixAddr { pub family: u16, pub path: [u8; 108] }
+
+@derive(Copy)
+@repr(C)
+pub struct FdPair { pub first: i32, pub second: i32 }
+
+pub shareable extern service Sys {
+    fn spawnp(mut pid: std.sys.SpawnPid, @ptr path: [u8], actions: Option<std.sys.SpawnActions>, attrs: Option<std.sys.SpawnAttrs>, @ptr argv: [u64], @ptr envp: [u64]) -> i32 = "posix_spawnp"
+    fn actions_init(mut actions: std.sys.SpawnActions) -> i32 = "posix_spawn_file_actions_init"
+    fn actions_destroy(mut actions: std.sys.SpawnActions) -> i32 = "posix_spawn_file_actions_destroy"
+    fn actions_dup(mut actions: std.sys.SpawnActions, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 = "waitpid"
+    fn socketpair(domain: i32, kind: i32, protocol: i32, mut fds: FdPair) -> i32 fails { std.os.Errno } = "socketpair"
+    priv fn send_c(fd: i32, buf: [u8], flags: i32) -> std.ffi.CSsize fails { std.os.Errno } = "send"
+    fn clock_gettime(clock: i32, mut ts: std.os.Timespec) -> i32 = "clock_gettime"
+    priv fn localtime_c(@ptr t: [u64], mut tm: std.sys.CTm) -> std.ffi.CSize = "localtime_r"
+    fn openat(dir: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat"
+    fn close(fd: i32) -> i32 = "close"
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
+    priv fn readlinkat_c(dir: i32, @ptr path: [u8], mut buf: [u8]) -> std.ffi.CSsize fails { std.os.Errno } = "readlinkat"
+    fn poll(mut fds: [PollFd], timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap"
+    fn munmap(addr: u64, bytes: u64) -> i32 = "munmap"
+    fn copy_to(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy"
+    fn copy_words_to(dst: u64, @ptr src: [u32], n: u64) -> u64 = "memcpy"
+    fn copy_from(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    priv fn strnlen_c(p: std.ffi.CSize, max: std.ffi.CSize) -> std.ffi.CSize = "strnlen"
+    fn memfd_create(@ptr name: [u8], flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
+    priv fn ftruncate_c(fd: i32, len: std.ffi.COff) -> i32 fails { std.os.Errno } = "ftruncate"
+    priv fn sendmsg_c(fd: i32, msg: std.ffi.CSize, flags: i32) -> std.ffi.CSsize fails { std.os.Errno } = "sendmsg"
+    priv fn recvmsg_c(fd: i32, msg: std.ffi.CSize, flags: i32) -> std.ffi.CSsize fails { std.os.Errno } = "recvmsg"
+    fn eventfd(init: u32, flags: i32) -> i32 fails { std.os.Errno } = "eventfd"
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn setpriority(which: i32, who: u32, prio: i32) -> i32 fails { std.os.Errno } = "setpriority"
+    priv fn signal_c(n: i32, handler: std.ffi.CSize) -> std.ffi.CSize = "signal"
+    fn getuid() -> u32 = "getuid"
+    fn getpid() -> i32 = "getpid"
+    fn getdents64(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "getdents64"
+    fn mallopt(param: i32, value: i32) -> i32 = "mallopt"
+    priv fn malloc_trim_c(pad: std.ffi.CSize) -> i32 = "malloc_trim"
+    fn inotify_init1(flags: i32) -> i32 fails { std.os.Errno } = "inotify_init1"
+    fn inotify_add_watch(fd: i32, @ptr path: [u8], mask: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch"
+    fn inotify_rm_watch(fd: i32, wd: i32) -> i32 = "inotify_rm_watch"
+    fn mkdirat(dir: i32, @ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdirat"
+    fn renameat(from_dir: i32, @ptr from: [u8], to_dir: i32, @ptr to: [u8]) -> i32 fails { std.os.Errno } = "renameat"
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn connect_unix(fd: i32, addr: UnixAddr, len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn bind_unix(fd: i32, addr: UnixAddr, len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn accept4(fd: i32, addr: std.ffi.CSize, len: std.ffi.CSize, flags: i32) -> i32 fails { std.os.Errno } = "accept4"
+    fn unlinkat(dir: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat"
+    fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
+    /// 64-bit offsets on every machine.
+    priv fn pread_c(fd: i32, mut buf: [u8], at: u64) -> std.ffi.CSsize fails { std.os.Errno } = "pread64"
+    priv fn pwrite_c(fd: i32, buf: [u8], at: u64) -> std.ffi.CSsize fails { std.os.Errno } = "pwrite64"
+    fn sched_affinity(pid: i32, size: std.ffi.CSize, @ptr mut mask: [u64]) -> i32 = "sched_getaffinity"
+}
+
+pub fn Sys.send(fd: i32, buf: [u8], flags: i32) -> i64 needs { Sys } fails { std.os.Errno } { Sys.send_c(fd, buf, flags)?.to_i64() }
+pub fn Sys.readlinkat(dir: i32, path: [u8], mut buf: [u8]) -> i64 needs { Sys } fails { std.os.Errno } { Sys.readlinkat_c(dir, path, mut buf)?.to_i64() }
+pub fn Sys.strnlen(p: u64, max: u64) -> u64 needs { Sys } { Sys.strnlen_c(std.ffi.CSize.from_u64(p), std.ffi.CSize.from_u64(max)).to_u64() }
+pub fn Sys.ftruncate(fd: i32, len: i64) -> i32 needs { Sys } fails { std.os.Errno } { Sys.ftruncate_c(fd, std.ffi.COff.from_i64(len))? }
+pub fn Sys.sendmsg(fd: i32, msg: u64, flags: i32) -> i64 needs { Sys } fails { std.os.Errno } { Sys.sendmsg_c(fd, std.ffi.CSize.from_u64(msg), flags)?.to_i64() }
+pub fn Sys.recvmsg(fd: i32, msg: u64, flags: i32) -> i64 needs { Sys } fails { std.os.Errno } { Sys.recvmsg_c(fd, std.ffi.CSize.from_u64(msg), flags)?.to_i64() }
+pub fn Sys.pread(fd: i32, mut buf: [u8], at: u64) -> i64 needs { Sys } fails { std.os.Errno } { Sys.pread_c(fd, mut buf, at)?.to_i64() }
+pub fn Sys.pwrite(fd: i32, buf: [u8], at: u64) -> i64 needs { Sys } fails { std.os.Errno } { Sys.pwrite_c(fd, buf, at)?.to_i64() }
+pub fn Sys.signal(n: i32, handler: u64) -> u64 needs { Sys } { Sys.signal_c(n, std.ffi.CSize.from_u64(handler)).to_u64() }
+pub fn Sys.malloc_trim(pad: u64) -> i32 needs { Sys } { Sys.malloc_trim_c(std.ffi.CSize.from_u64(pad)) }
+
+/// `path` with the NUL the kernel wants, in a buffer the caller reuses.
+pub fn cpath(mut buf: std.bytes.Bytes, path: [u8]) {
+    buf.clear()
+    buf.push_bytes(path)
+    buf.push_byte(0)
+}
+
+/// Opens `path` under `dir` for reading. Answers `-errno` on failure.
+pub fn open_read(dir: i32, path: [u8], extra: i32) -> i32 needs { Sys } {
+    let buf = std.bytes.Bytes.with_capacity(path.len() + 1)
+    cpath(mut buf, path)
+    Sys.openat(dir, buf.view_of(), O_RDONLY | O_CLOEXEC | extra, 0) catch { std.os.Errno { code } => -code }
+}
+
+/// Appends everything `fd` holds to `out`. Answers 0, or the errno that stopped it.
+pub fn drain(fd: i32, mut out: std.bytes.Bytes) -> i32 needs { Sys } {
+    while true {
+        let at = out.len()
+        out.resize(at + 4096, 0)
+        let n = Sys.read(fd, mut out.slice_mut(at, at + 4096)) catch { std.os.Errno { code } => -(code.to_i64()) }
+        out.resize(at + std.num.max(n, 0).to_u64(), 0)
+        if n == 0 { return 0 }
+        if n < 0 && n != -(EINTR.to_i64()) { return (-n).to_i32() }
+    }
+    0
+}
+
+/// Reads a whole small file into `out`. /proc files report size 0, so this reads until the end.
+/// Answers 0, or an errno: the process ended, or belongs to someone else.
+pub fn read_at(dir: i32, path: [u8], mut out: std.bytes.Bytes) -> i32 needs { Sys } {
+    out.clear()
+    let fd = open_read(dir, path, 0)
+    if fd < 0 { return -fd }
+    let err = drain(fd, mut out)
+    let _ = Sys.close(fd)
+    err
+}
+
+pub fn read_path(path: str, mut out: std.bytes.Bytes) -> bool needs { Sys } { read_at(AT_FDCWD, path, mut out) == 0 }
+
+pub fn exists(path: str) -> bool needs { Sys } {
+    // O_PATH: looks at the name without opening what is behind it.
+    let fd = open_read(AT_FDCWD, path, 0o10000000)
+    if fd < 0 { return false }
+    let _ = Sys.close(fd)
+    true
+}
+
+/// The names in a directory, without "." and "..", in the kernel's order. False when it can't be listed.
+pub fn list_dir(dir: i32, path: [u8], mut names: Vec<str>) -> bool needs { Sys } {
+    let fd = open_read(dir, path, o_directory())
+    if fd < 0 { return false }
+    each_name(fd) { name => names.push(std.text.from_utf8_lossy(name)) }
+    let _ = Sys.close(fd)
+    true
+}
+
+/// Calls `visit` with every name in the open directory `fd`.
+pub fn each_name(fd: i32, visit: [u8] -> ()) needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(8192, 0)
+    while true {
+        let n = Sys.getdents64(fd, mut buf.view_of_mut()) catch { std.os.Errno { .. } => 0i64 }
+        if n <= 0 { return }
+        // struct linux_dirent64: ino u64, off u64, reclen u16, type u8, name.
+        let at: u64 = 0
+        let end = n.to_u64()
+        while at + 19 <= end {
+            let reclen = buf[at + 16].to_u64() | (buf[at + 17].to_u64() << 8)
+            let stop = std.bytes.find_byte(buf, at + 19, at + reclen, 0)
+            let name = buf[at + 19..stop]
+            if !(name.len() == 1 && name[0] == '.') && !(name.len() == 2 && name[0] == '.' && name[1] == '.') { visit(name) }
+            at += reclen
+        }
+    }
+}
+
+/// Where the symbolic link points, or an empty string.
+pub fn read_link(dir: i32, path: [u8]) -> str needs { Sys } {
+    let c = std.bytes.Bytes.with_capacity(path.len() + 1)
+    cpath(mut c, path)
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let n = Sys.readlinkat(dir, c.view_of(), mut buf.view_of_mut()) catch { std.os.Errno { .. } => 0i64 }
+    if n <= 0 { "" } else { std.text.from_utf8_lossy(buf[0..n.to_u64()]) }
+}
+
+/// The C string at `p`.
+pub fn c_string(p: u64) -> str needs { Sys } {
+    if p == 0 { return "" }
+    let n = Sys.strnlen(p, 4096)
+    let buf: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 { let _ = Sys.copy_from(mut buf.view_of_mut(), p, n) }
+    std.text.from_utf8_lossy(buf)
+}
+
+/// Writes `data` to `path` whole or not at all.
+pub fn replace_file(path: str, data: [u8], mode: u32 = 0o600) -> bool needs { Sys } {
+    let from = std.bytes.Bytes.new()
+    cpath(mut from, "$path.part")
+    let to = std.bytes.Bytes.new()
+    cpath(mut to, path)
+    let fd = Sys.openat(AT_FDCWD, from.view_of(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode) catch { std.os.Errno { .. } => -1i32 }
+    if fd < 0 { return false }
+    let at: u64 = 0
+    while at < data.len() {
+        let n = Sys.write(fd, data[at..data.len()]) catch { std.os.Errno { code } => if code == EINTR { 0i64 } else { -1i64 } }
+        if n < 0 {
+            let _ = Sys.close(fd)
+            let _ = remove_file("$path.part")
+            return false
+        }
+        at += n.to_u64()
+    }
+    let _ = Sys.close(fd)
+    (Sys.renameat(AT_FDCWD, from.view_of(), AT_FDCWD, to.view_of()) catch { std.os.Errno { .. } => -1i32 }) == 0
+}
+
+pub fn rename(from: str, to: str) -> bool needs { Sys } {
+    let a = std.bytes.Bytes.new()
+    cpath(mut a, from)
+    let b = std.bytes.Bytes.new()
+    cpath(mut b, to)
+    (Sys.renameat(AT_FDCWD, a.view_of(), AT_FDCWD, b.view_of()) catch { std.os.Errno { .. } => -1i32 }) == 0
+}
+
+/// Makes a directory and those above it. False when it isn't there afterwards.
+pub fn make_dirs(path: str) -> bool needs { Sys } {
+    let b: [u8] = path
+    let c = std.bytes.Bytes.new()
+    for i in 1..=b.len() {
+        if i == b.len() || b[i] == '/' {
+            cpath(mut c, b[0..i])
+            let _ = Sys.mkdirat(AT_FDCWD, c.view_of(), 0o755) catch { std.os.Errno { .. } => 0i32 }
+        }
+    }
+    let fd = open_read(AT_FDCWD, path, o_directory())
+    if fd >= 0 { let _ = Sys.close(fd) }
+    fd >= 0
+}
+
+/// Milliseconds on a clock that only moves forward.
+pub fn now_ms() -> i64 { now_ns() / 1_000_000 }
+/// The same clock in nanoseconds: CLOCK_MONOTONIC, which the cameras stamp their frames with.
+pub fn now_ns() -> i64 { std.perf.now_ns().to_i64() }
+
+/// Seconds since 1970, and the milliseconds after.
+pub fn wall() -> (i64, i64) needs { Sys } {
+    let ts = std.os.Timespec { sec: 0, nsec: 0 }
+    let _ = Sys.clock_gettime(0, mut ts)
+    if narrow() { (ts.sec & 0xffff_ffff, (ts.sec >> 32 & 0xffff_ffff) / 1_000_000) } else { (ts.sec, ts.nsec / 1_000_000) }
+}
+
+/// Something one thread writes and another waits for in its `poll`.
+pub fn event() -> i32 needs { Sys } { Sys.eventfd(0, O_CLOEXEC | O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 } }
+pub fn ring(fd: i32) needs { Sys } {
+    let one: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+    let _ = Sys.write(fd, one) catch { std.os.Errno { .. } => 0i64 }
+}
+pub fn hush(fd: i32) needs { Sys } {
+    let b: [u8; 8] = [0; 8]
+    let _ = Sys.read(fd, mut b) catch { std.os.Errno { .. } => 0i64 }
+}
+
+/// Waits for one descriptor; false when the time was up first. -1 waits for ever.
+pub fn wait_for(fd: i32, ms: i32) -> bool needs { Sys } {
+    let p: [PollFd; 1] = [PollFd { fd, events: POLLIN, revents: 0 }]
+    let _ = Sys.poll(mut p, ms) catch { std.os.Errno { .. } => 0i32 }
+    p[0].revents != 0
+}
+
+/// How many processors this process may use.
+pub fn processors() -> u64 needs { Sys } {
+    let mask: Vec<u64> = Vec.filled(16, 0)
+    if Sys.sched_affinity(0, std.ffi.CSize.from_u64(128), mut mask.view_of_mut()) <= 0 { return 1 }
+    let n: u64 = 0
+    for m in mask { n += m.popcount() }
+    std.num.max(n, 1)
+}
+
+/// The address of a unix socket, and how many bytes of it count.
+pub fn unix_address(path: str) -> Option<(UnixAddr, u32)> {
+    let d: [u8] = path
+    if d.len() > 107 || d.is_empty() { return .None }
+    let addr = UnixAddr { family: 1, path: [0; 108] }
+    for i in 0..d.len() { addr.path[i] = d[i] }
+    // The name of an abstract one, which starts with 0, has no 0 at its end.
+    .Some((addr, 2 + d.len().to_u32() + (if d[0] == 0 { 0 } else { 1 })))
+}
+
+pub fn remove_file(path: str) -> bool needs { Sys } {
+    let c = std.bytes.Bytes.new()
+    cpath(mut c, path)
+    (Sys.unlinkat(AT_FDCWD, c.view_of(), 0) catch { std.os.Errno { .. } => -1i32 }) == 0
+}
+
+/// A moment in the machine's own time zone.
+@derive(Copy)
+pub struct Local { pub second: i32, pub minute: i32, pub hour: i32, pub day: i32, pub month: i32, pub year: i32 }
+
+pub fn local_time(epoch: i64) -> Local needs { Sys } {
+    let tm = std.sys.CTm { words: [0, 0, 0, 0, 0, 0, 0] }
+    // A time_t is as wide as a pointer.
+    let _ = Sys.localtime_c(native([epoch.to_u64()]), mut tm)
+    // struct tm starts with six ints: sec, min, hour, mday, mon, year.
+    let field: [i32; 6] = [0, 0, 0, 0, 0, 0]
+    for i in 0..6 { field[i] = ((tm.words[i / 2] >> (i % 2 * 32).to_i64()) & 0xffff_ffff).to_i32() }
+    Local { second: field[0], minute: field[1], hour: field[2], day: field[3], month: field[4], year: field[5] + 1900 }
+}
+
+/// Zeroed memory at an address the kernel can be given. Answers 0 when there is none.
+pub fn map_pages(bytes: u64) -> u64 needs { Sys } {
+    let at = Sys.mmap(0, bytes, 3, 0x22, -1, 0) // read and write; private, anonymous
+    if at == ~0u64 { 0 } else { at }
+}
+
+pub fn epoch() -> i64 needs { Sys } { wall().0 }
