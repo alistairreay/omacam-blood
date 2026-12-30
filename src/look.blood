@@ -1,0 +1,467 @@
+/// What the camera's screen looks like, one canvas after the other.
+namespace omacam.app
+
+/// The canvases, from the bottom up.
+pub const CONTROLS: u64 = 0
+pub const TOP: u64 = 1
+pub const BANNERS: u64 = 2
+pub const SPOT: u64 = 3
+pub const MIDDLE: u64 = 4
+pub const LOWER: u64 = 5
+pub const TOASTS: u64 = 6
+pub const SETTINGS: u64 = 7
+pub const OVER: u64 = 8
+
+/// The size of plain text: 11 points.
+const TEXT: f64 = 14.667
+/// Half a slider's knob: this far from its ends the slider begins.
+const KNOB: f64 = 10.0
+
+const YELLOW: u32 = 0xffffd54f
+const RED: u32 = 0xffe5383b
+const WHITE: u32 = 0xffffffff
+
+fn box(x: f64, y: f64, w: f64, h: f64) -> omacam.canvas.Box { omacam.canvas.box(x, y, w, h) }
+fn style(size: f64, color: u32, bold: bool = false) -> omacam.canvas.Style { omacam.canvas.Style { size, color, bold } }
+fn white(by: f64) -> u32 { omacam.canvas.faded(WHITE, by) }
+fn black(by: f64) -> u32 { omacam.canvas.faded(0xff000000, by) }
+
+/// Begins a drawing: the canvases are drawn in their order after this.
+pub fn App.begin(mut a: App) {
+    a.last_under = a.under()
+    a.hits.clear()
+    a.moving = false
+    a.wake = 0
+    a.dirty = false
+    a.glide()
+}
+
+/// Draws one canvas, which `begin` was called on with the window's size.
+pub fn App.draw(mut a: App, n: u64, mut c: omacam.canvas.Canvas) needs { omacam.sys.Sys, std.os.Libc, omacam.shaping.Native } {
+    match n {
+        CONTROLS => a.draw_controls(mut c),
+        TOP => a.draw_top(mut c),
+        BANNERS => a.draw_banners(mut c),
+        SPOT => a.draw_spot(mut c),
+        MIDDLE => a.draw_middle(mut c),
+        LOWER => a.draw_lower(mut c),
+        TOASTS => a.draw_toast(mut c),
+        SETTINGS => a.draw_sheet(mut c),
+        _ => a.draw_over(mut c),
+    }
+}
+
+/// Wakes the program to draw again then.
+fn App.wake_at(mut a: App, at: i64) { if a.wake == 0 || at < a.wake { a.wake = at } }
+
+/// Takes touches there.
+fn App.touch(mut a: App, c: omacam.canvas.Canvas, b: omacam.canvas.Box, act: Act, on: bool = true) {
+    a.hits.push(Hit { area: c.visible(b), act, on, top: b.y, bottom: b.bottom() })
+}
+
+/// Whether the finger that came down on it is still there.
+fn App.down(a: App, act: Act) -> bool { a.press.on && a.press.act == act && !a.press.drags }
+
+/// A shade more when the mouse is on it or a finger holds it.
+fn App.shade(a: App, act: Act, by: f64) -> f64 { if a.down(act) { by + 0.14 } else if a.hover is .Some(_) && a.last_under == act { by + 0.06 } else { by } }
+
+/// The outline of what the keys are on.
+fn App.mark(a: App, mut c: omacam.canvas.Canvas, b: omacam.canvas.Box, radius: f64, act: Act) {
+    if a.keys && a.focus == act { c.frame(b.inset(-3.0), omacam.canvas.faded(a.theme.accent, 0.8), radius + 3.0, 2.0) }
+}
+
+/// Text in the middle of a round chip of its own; answers the chip's size.
+fn chip_size(mut c: omacam.canvas.Canvas, s: str, st: omacam.canvas.Style, across: f64, down: f64) -> (f64, f64) needs { omacam.sys.Sys, std.os.Libc, omacam.shaping.Native } {
+    (c.width(s, st).ceil() + 2.0 * across, c.line_height(st.size) + 2.0 * down)
+}
+
+// ---- the bar
+
+fn App.draw_controls(mut a: App, mut c: omacam.canvas.Canvas) needs { omacam.sys.Sys, std.os.Libc, omacam.shaping.Native } {
+    let w = a.w.to_f64()
+    let top = (a.h - BAR).to_f64()
+    c.fill(box(0.0, top, w, BAR.to_f64()), 0xff000000)
+    a.touch(c, box(0.0, top, w, BAR.to_f64()), .None, false)
+    let deg = a.turns()
+    let v = a.view
+
+    // The zoom buttons. The active one is the highest at or below the zoom, and shows it.
+    let n: u32 = 0
+    let active: u32 = 0
+    if a.ready { for i in 0u32..4u32 { if v.presets[i.to_u64()] > 0.0 { n = i + 1; if v.zoom + 1e-6 >= v.presets[i.to_u64()] { active = i } } } }
+    if n > 0 {
+        let wide = n.to_f64() * 48.0 + 4.0
+        let x = ((w - wide) / 2.0).floor()
+        c.fill(box(x, top + 10.0, wide, 52.0), black(0.45), 26.0)
+        a.touch(c, box(x, top + 10.0, wide, 52.0), .Pills)
+        for i in 0..n {
+            let b = box(x + 4.0 + i.to_f64() * 48.0, top + 14.0, 44.0, 44.0)
+            let act: Act = .Pill(i)
+            let by = a.shade(act, if i == active { 0.18 } else { 0.0 })
+            if by > 0.0 { c.fill(b, white(by), 22.0) }
+            let t = c.turn(b, deg)
+            if i == active { let _ = c.label(b, format_zoom(v.zoom), style(15.0, a.theme.accent, true), .Center) } else { let _ = c.label(b, preset_label(v.presets[i.to_u64()]), style(13.0, WHITE, true), .Center) }
+            c.turn_back(t)
+            a.mark(mut c, b, 22.0, act)
+            a.touch(c, b, act)
+        }
+    }
+
+    // Night, Photo, Video, Pro.
+    let modes: [(Act, str); 4] = [(.Night, "Night"), (.Photo, "Photo"), (.Video, "Video"), (.Pro, "Pro")]
+    let free = !v.recording && !v.capturing
+    let st = style(TEXT, WHITE, true)
+    let wide = 12.0
+    for m in modes { wide += c.width(m.1, st).ceil() + 32.0 }
+    let x = ((w - wide) / 2.0).floor()
+    for m in modes {
+        let b = box(x, top + 74.0, c.width(m.1, st).ceil() + 32.0, 32.0)
+        let checked = match m.0 { .Night => a.night && !a.video(), .Photo => !a.night && !a.video(), .Video => a.video(), _ => a.pro }
+        let on = free && (m.0 != .Video || a.can_record)
+        c.alpha = if on { 1.0 } else { 0.5 }
+        let by = a.shade(m.0, if checked { 0.18 } else { 0.0 })
+        if by > 0.0 { c.fill(b, white(by), 16.0) }
+        let _ = c.label(b, m.1, style(TEXT, if checked { a.theme.accent } else { white(0.8) }, true), .Center)
+        c.alpha = 1.0
+        a.mark(mut c, b, 16.0, m.0)
+        a.touch(c, b, m.0, on)
+        x += b.w + 4.0
+    }
+
+    // The last photo, the shutter, the other camera.
+    let y = top + 118.0
+    let b = box(24.0, y + 8.0, 56.0, 56.0)
+    let has = !a.last.is_empty()
+    if !has { c.alpha = 0.5 }
+    if a.thumb_side > 0 {
+        let t = c.turn(b, deg)
+        a.draw_thumb(mut c, b)
+        c.turn_back(t)
+    } else {
+        c.fill(b, white(a.shade(.Last, 0.16)), 28.0)
+        let t = c.turn(b, deg)
+        c.icon_in(b, 22.0, .Image, WHITE)
+        c.turn_back(t)
+    }
+    c.alpha = 1.0
+    a.mark(mut c, b, 28.0, .Last)
+    a.touch(c, b, .Last, has)
+
+    let b = box(((w - 72.0) / 2.0).floor(), y, 72.0, 72.0)
+    let on = a.can_shoot()
+    if !on { c.alpha = 0.5 }
+    let round = if a.recording != 0 { 18.0 } else { 36.0 }
+    c.fill(b.inset(-5.0), white(0.35), round + 5.0)
+    c.fill(b, if a.video() { RED } else if v.capturing { a.theme.accent } else if a.down(.Shutter) { 0xffd8d8d8 } else { WHITE }, round)
+    c.alpha = 1.0
+    a.mark(mut c, b.inset(-5.0), round + 5.0, .Shutter)
+    a.touch(c, b.inset(-5.0), .Shutter, on)
+
+    if a.ready && v.can_flip {
+        let b = box(w - 80.0, y + 8.0, 56.0, 56.0)
+        a.round_button(mut c, b, .Switch, 20.0, .Flip, !v.capturing && a.recording == 0, deg)
+    }
+}
+
+/// A round button with an icon that turns with the phone.
+fn App.round_button(mut a: App, mut c: omacam.canvas.Canvas, b: omacam.canvas.Box, icon: omacam.icons.Icon, size: f64, act: Act, on: bool, deg: f64) {
+    if !on { c.alpha = 0.5 }
+    c.fill(b, white(a.shade(act, 0.16)), b.w / 2.0)
+    let t = c.turn(b, deg)
+    c.icon_in(b, size, icon, WHITE)
+    c.turn_back(t)
+    c.alpha = 1.0
+    a.mark(mut c, b, b.w / 2.0, act)
+    a.touch(c, b, act, on)
+}
+
+/// The last photo, cut round.
+fn App.draw_thumb(mut a: App, mut c: omacam.canvas.Canvas, b: omacam.canvas.Box) {
+    let px = (b.w * c.scale + 0.5).floor().to_i32()
+    let key = a.thumb_key * 65536 + px.to_u32()
+    if c.pictures.is_empty() || c.pictures[0].key != key {
+        c.pictures = [omacam.canvas.Picture { w: px, h: px, pixels: rounded(a.thumb, a.thumb_side, px), key }]
+    }
+    c.picture(b.x, b.y, 0)
+}
+
+/// A square picture made smaller or larger, and cut to a circle.
+fn rounded(from: Vec<u32>, side: u32, px: i32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = side.to_f64()
+    let k = n / px.to_f64()
+    let r = px.to_f64() / 2.0
+    for y in 0..px {
+        for x in 0..px {
+            let dx = x.to_f64() + 0.5 - r
+            let dy = y.to_f64() + 0.5 - r
+            let cover = std.num.clamp(r - std.f64.sqrt(dx * dx + dy * dy) + 0.5, 0.0, 1.0)
+            if cover == 0.0 { out.push(0); continue }
+            // The mean of the pixels it covers.
+            let x0 = (x.to_f64() * k).to_u32()
+            let y0 = (y.to_f64() * k).to_u32()
+            let x1 = std.num.min(std.num.max(((x + 1).to_f64() * k).to_u32(), x0 + 1), side)
+            let y1 = std.num.min(std.num.max(((y + 1).to_f64() * k).to_u32(), y0 + 1), side)
+            let sum: [u32; 3] = [0, 0, 0]
+            let count: u32 = 0
+            for yy in y0..y1 { for xx in x0..x1 { let p = from[(yy * side + xx).to_u64()]; sum[0] += p & 255; sum[1] += p >> 8 & 255; sum[2] += p >> 16 & 255; count += 1 } }
+            count = std.num.max(count, 1)
+            out.push(omacam.canvas.dim(0xff000000 | sum[2] / count << 16 | sum[1] / count << 8 | sum[0] / count, (cover * 256.0).to_u32()))
+        }
+    }
+    out
+}
+
+// ---- over the picture
+
+fn App.draw_top(mut a: App, mut c: omacam.canvas.Canvas) needs { omacam.sys.Sys, std.os.Libc, omacam.shaping.Native } {
+    let w = a.w.to_f64()
+    let deg = a.turns()
+    let v = a.view
+    a.round_button(mut c, box(w - 66.0, 10.0, 56.0, 56.0), .Settings, 18.0, .Gear, a.recording == 0, deg)
+    // The two never show together.
+    if a.ready && a.video() && v.can_60fps && !v.recording {
+        a.toggle(mut c, "60 FPS", .Fps, v.video_fps >= 60, deg)
+    } else if a.ready && !a.video() && !a.night && !a.pro { a.toggle(mut c, "HDR", .Hdr, a.settings.hdr, deg) }
+
+    let p = a.place()
+    if a.histogram && !a.bins.is_empty() {
+        let x = p.x.to_f64() + 10.0
+        let y = p.y.to_f64() + 40.0
+        c.fill(box(x, y, 120.0, 48.0), black(0.45))
+        let bw = 120.0 / a.bins.len().to_f64()
+        for i in 0..a.bins.len() {
+            let h = std.f64.max(a.bins[i].to_f64() * 44.0, 0.5)
+            c.fill(box(x + i.to_f64() * bw, y + 46.0 - h, bw, h), white(0.8))
+        }
+    }
+    if a.debugging() && a.ready {
+        let switch = if v.last_switch is .Some(ns) { "${ns / MS} ms" } else { "-" }
+        let lines: [str; 2] = [
+            "${a.c.lens_name()} ${a.size.text()}  ${std.text.fmt_f64_fixed_ties_even(a.fps, 1)} fps",
+            "zoom ${std.text.fmt_f64_fixed_ties_even(v.zoom, 2)}  switch $switch${if v.switching { "  (switching)" } else { "" }}",
+        ]
+        let st = style(11.0, 0xff99ff99)
+        let high = c.line_height(11.0)
+        let wide = std.f64.max(c.width(lines[0], st), c.width(lines[1], st)).ceil()
+        c.fill(box(12.0, 12.0, wide + 12.0, high * 2.0 + 8.0), black(0.55), 6.0)
+        let _ = c.text(18.0, 16.0, lines[0], st)
+        let _ = c.text(18.0, 16.0 + high, lines[1], st)
+    }
+}
+
+/// HDR or 60 fps.
+fn App.toggle(mut a: App, mut c: omacam.canvas.Canvas, text: str, act: Act, on: bool, deg: f64) needs { omacam.sys.Sys, std.os.Libc, omacam.shaping.Native } {
+    let st = style(12.0, if on { a.theme.accent } else { WHITE }, true)
+    let wide = std.f64.max(c.width(text, st).ceil(), 52.0) + 16.0
+    let b = box(a.w.to_f64() - 64.0 - wide, 16.0, wide, 32.0)
+    let t = c.turn(b, deg)
+    c.fill(b, black(0.45), 16.0)
+    if a.shade(act, 0.0) > 0.0 { c.fill(b, white(a.shade(act, 0.0)), 16.0) }
+    let _ = c.label(b, text, st, .Center)
+    c.turn_back(t)
+    a.mark(mut c, b, 16.0, act)
+    a.touch(c, b, act)
+}
+
+fn App.draw_banners(mut a: App, mut c: omacam.canvas.Canvas) needs { omacam.sys.Sys, std.os.Libc, omacam.shaping.Native } {
+    let deg = a.turns()
+    if a.recording != 0 {
+        a.shown_second = (a.now - a.recording) / (1000 * MS)
+        a.banner(mut c, elapsed(a.now - a.recording), style(TEXT, WHITE, true), RED, 14.0, 12.0, .None, .Dot, deg)
+    }
+    if a.view.exposure.locked { a.banner(mut c, "AE/AF lock", style(TEXT, a.theme.on_accent, true), a.theme.accent, 50.0, 12.0, .None, .No, deg) }
+    if a.view.low_light { a.banner(mut c, "Low light: main camera", style(12.0, YELLOW, true), black(0.6), 86.0, 12.0, .LowLight, .Moon, deg) }
+    // A burst: hold still while it's taken, then the merge. The merge starts while the preview is
+    // still coming back, which counts as capturing, so it wins.
+    let bursting = a.view.capturing && (a.capture_mode() is .Burst(_))
+    if bursting || a.merging > 0 {
+        let text = if a.merging > 0 { "Merging ${a.merging} frames…" } else { "Hold still…" }
+        let st = style(12.0, YELLOW, true)
+        let size = chip_size(mut c, text, st, 12.0, 4.0)
+        let b = box(((a.w.to_f64() - size.0 - 22.0) / 2.0).floor(), 14.0, size.0 + 22.0, std.f64.max(size.1, 24.0))
+        let t = c.turn(b, deg)
+        c.fill(b, black(0.6), b.h / 2.0)
+        a.spinner(mut c, b.x + 12.0, b.y + (b.h - 16.0) / 2.0, 16.0, YELLOW)
+        let _ = c.label(box(b.x + 34.0, b.y, size.0, b.h), text, st)
+        c.turn_back(t)
+    }
+}
+
+@derive(Copy, Eq)
+enum Sign { No, Dot, Moon }
+
+/// A chip along the edge that is up, `inset` from it: where the phone is held sideways that is
+/// the left or the right one.
+fn App.banner(mut a: App, mut c: omacam.canvas.Canvas, text: str, st: omacam.canvas.Style, back: u32, inset: f64, pad: f64, act: Act, sign: Sign, deg: f64) needs { omacam.sys.Sys, std.os.Libc, omacam.shaping.Native } {
+    let size = chip_size(mut c, text, st, pad, 4.0)
+    let lead = match sign { .No => 0.0, .Dot => 16.0, .Moon => 22.0 }
+    let w = size.0 + lead
+    let h = std.f64.max(size.1, if sign == .Moon { 24.0 } else { 0.0 })
+    let room = a.finder()
+    // Turned a quarter, its middle is `inset` and half its height from the edge.
+    let side = std.f64.max((inset + h / 2.0 - w / 2.0).floor(), 0.0)
+    let b = match a.held {
+        .LeftUp => box(side, ((room.1 - h) / 2.0).floor(), w, h),
+        .RightUp => box(room.0 - side - w, ((room.1 - h) / 2.0).floor(), w, h),
+        _ => box(((room.0 - w) / 2.0).floor(), inset, w, h),
+    }
+    let t = c.turn(b, deg)
+    c.fill(b, back, h / 2.0)
+    match sign {
+        .Dot => c.fill(box(b.x + pad, b.y + ((h - 10.0) / 2.0).round(), 10.0, 10.0), st.color, 5.0),
+        .Moon => c.icon(b.x + pad, b.y + ((h - 16.0) / 2.0).round(), 16.0, .Moon, st.color),
+        .No => {},
+    }
+    let _ = c.label(box(b.x + pad + lead, b.y, size.0, h), text, st)
+    c.turn_back(t)
+    // Only the mouse stops at it, for its tip.
+    if act != .None && a.hover is .Some(_) { a.touch(c, b, act, false) }
+}
+
+/// Something is going on: three quarters of a circle, going round.
+fn App.spinner(mut a: App, mut c: omacam.canvas.Canvas, x: f64, y: f64, size: f64, color: u32) {
+    // Twenty steps a second are smooth enough for something this small.
+    let step = a.now / (50 * MS)
+    a.wake_at((step + 1) * 50 * MS)
+    let from = (step % 20).to_f64() / 20.0 * 6.283185307179586
+    let points: Vec<f64> = []
+    let r = size / 2.0 - 1.5
+    for i in 0..19 {
+        let t = from + i.to_f64() / 18.0 * 4.71238898038469
+        points.push(x + size / 2.0 + r * std.f64.cos(t))
+        points.push(y + size / 2.0 + r * std.f64.sin(t))
+    }
+    c.lines(box(x, y, size, size), points, color, 2.0)
+}
+
+/// The focus ring, and the EV slider beside it.
+fn App.draw_spot(mut a: App, mut c: omacam.canvas.Canvas) {
+    let .Some(f) = a.view.focus else { return }
+    if a.camera.is_empty() { return }
+    let at = omacam.finder.picture_to_view(f.u, f.v, a.finder(), a.whole(), a.aspect())
+    let color: u32 = match f.status { .Scanning => white(0.9), .Focused => 0xffffd64f, .Failed => 0xffff6b6b, .FixedFocus | .Unavailable => white(0.4), .Following => 0xccffd64f }
+    let old = c.clip_to(box(0.0, 0.0, a.finder().0, a.finder().1))
+    c.frame(box(at.0 - 34.0, at.1 - 34.0, 68.0, 68.0), color, 34.0, 2.5)
+    c.clip = old
+    if a.ev_until == 0 || !(a.view.exposure.caps.ev is .Some(_)) { return }
+    let left = std.f64.max(if at.0 + 70.0 < a.finder().0 { at.0 + 44.0 } else { at.0 - 70.0 }, 0.0).floor()
+    let b = box(left, std.f64.max(at.1 - 85.0, 0.0).floor(), 48.0, 170.0)
+    let position = (a.view.exposure.ev_user.to_f64() + 2.0) / 4.0
+    let x = b.x + 24.0
+    let long = b.h - 2.0 * KNOB
+    let knob = b.y + KNOB + long * (1.0 - position)
+    c.fill(box(x - 2.0, b.y + KNOB, 4.0, long), 0x66ffd54f, 2.0)
+    c.fill(box(x - 2.0, knob, 4.0, b.y + KNOB + long - knob), a.theme.accent, 2.0)
+    c.fill(box(x + 13.0, b.y + b.h / 2.0 - 0.5, 6.0, 1.0), YELLOW)
+    a.knob_at(mut c, x, knob, .Ev)
+    a.touch(c, b, .Ev)
+}
+
+fn App.knob_at(a: App, mut c: omacam.canvas.Canvas, x: f64, y: f64, act: Act) {
+    let b = box(x - KNOB, y - KNOB, 2.0 * KNOB, 2.0 * KNOB)
+    c.fill(b.inset(-1.0), black(0.2), KNOB + 1.0)
+    c.fill(b, if a.press.on && a.press.act == act { 0xffe6e6e6 } else { WHITE }, KNOB)
+    a.mark(mut c, b, KNOB, act)
+}
+
+/// A level slider in a box of any width, 20 high at least; `position` from 0 to 1.
+fn App.slider(mut a: App, mut c: omacam.canvas.Canvas, b: omacam.canvas.Box, act: Act, position: f64, y: f64, rail: u32) {
+    let long = b.w - 2.0 * KNOB
+    let x = b.x + KNOB + long * position
+    c.fill(box(b.x + KNOB, y - 2.0, long, 4.0), rail, 2.0)
+    c.fill(box(b.x + KNOB, y - 2.0, x - b.x - KNOB, 4.0), a.theme.accent, 2.0)
+    a.knob_at(mut c, x, y, act)
+    a.touch(c, b, act)
+}
+
+/// In the middle of the picture: the zoom, the seconds, or why there is no picture.
+fn App.draw_middle(mut a: App, mut c: omacam.canvas.Canvas) needs { omacam.sys.Sys, std.os.Libc, omacam.shaping.Native } {
+    let deg = a.turns()
+    let room = a.finder()
+    if a.waiting != .No {
+        let text = match a.waiting { .Starting => "Starting the camera…", .Looking => if a.ready { "Waiting for cameras…" } else { "Starting the camera…" }, .Nothing => "No cameras found yet", _ => a.failure.clone() }
+        let over = a.waiting == .Nothing || a.waiting == .Failed
+        let st = style(TEXT, WHITE, true)
+        let most = std.f64.max(room.0 - 80.0, 100.0)
+        let wide = std.f64.min(c.width(text, st).ceil(), most)
+        let high = c.paragraph_height(wide, text, st)
+        let lead = if over { 0.0 } else { 26.0 }
+        let w = wide + lead + 28.0
+        let h = high + 12.0
+        let all = h + (if over { 60.0 } else { 0.0 })
+        let b = box(((room.0 - w) / 2.0).floor(), ((room.1 - all) / 2.0).floor(), w, h)
+        let t = c.turn(box(b.x, b.y, std.f64.max(w, 100.0), all), deg)
+        c.fill(b, black(0.5), std.f64.min(h / 2.0, 18.0))
+        if !over { a.spinner(mut c, b.x + 14.0, b.y + ((h - 16.0) / 2.0).round(), 16.0, WHITE) }
+        let _ = c.paragraph(b.x + 14.0 + lead, b.y + 6.0, wide, text, st)
+        if over {
+            let size = chip_size(mut c, "Close", st, 18.0, 6.0)
+            let k = box(((room.0 - size.0) / 2.0).floor(), b.bottom() + 12.0, size.0, 48.0)
+            c.fill(k, white(a.shade(.Close, 0.16)), 24.0)
+            let _ = c.label(k, "Close", st, .Center)
+            a.mark(mut c, k, 24.0, .Close)
+            a.touch(c, k, .Close)
+        }
+        c.turn_back(t)
+        return
+    }
+    let note = if a.view.focus is .Some(f) { if f.status == .FixedFocus { "Fixed focus" } else if f.status == .Unavailable { "Focus unavailable" } else { "" } } else { "" }
+    let text = if !note.is_empty() { note } else if a.countdown > 0 { "${a.countdown}" } else if a.zoom_until > 0 { format_zoom(a.view.zoom) } else { return }
+    let st = style(18.0, WHITE, true)
+    let size = chip_size(mut c, text, st, 14.0, 6.0)
+    let b = box(((room.0 - size.0) / 2.0).floor(), ((room.1 - size.1) / 2.0).floor(), size.0, size.1)
+    let t = c.turn(b, deg)
+    c.fill(b, black(0.5), size.1 / 2.0)
+    let _ = c.label(b, text, st, .Center)
+    c.turn_back(t)
+}
+
+/// Over the bottom of the picture: the lens's name, the zoom slider and the Pro panel.
+fn App.draw_lower(mut a: App, mut c: omacam.canvas.Canvas) needs { omacam.sys.Sys, std.os.Libc, omacam.shaping.Native } {
+    if !a.ready { return }
+    let room = a.finder()
+    let st = style(12.0, white(0.85))
+    let y = room.1 - 8.0
+    let high = c.line_height(12.0)
+    y -= high
+    let _ = c.label(box(0.0, y, room.0, high), a.c.lens_name(), st, .Center)
+    y -= 6.0
+    let shown = a.zooming.at(a.now, 250, mut a.moving)
+    if shown > 0.0 {
+        let b = box(((room.0 - 320.0) / 2.0).floor(), y - 36.0, 320.0, 36.0)
+        c.alpha = shown
+        let hits = a.hits.len()
+        for p in a.view.presets { if p > 0.0 { c.fill(box((b.x + KNOB + (b.w - 2.0 * KNOB) * a.c.slider_for(p)).round(), b.y + 28.0, 1.0, 6.0), white(0.6)) } }
+        a.slider(mut c, b, .Zoom, a.c.slider_position(), b.y + 14.0, white(0.3))
+        if !a.zooming.on { a.hits.truncate(hits) }
+        c.alpha = 1.0
+        y -= 36.0
+    }
+    y -= 6.0
+    if a.pro { a.draw_pro(mut c, y) }
+}
+
+fn App.draw_toast(mut a: App, mut c: omacam.canvas.Canvas) needs { omacam.sys.Sys, std.os.Libc, omacam.shaping.Native } {
+    if a.toasts.is_empty() { return }
+    let deg = a.turns()
+    let shown = a.toasting.at(a.now, 250, mut a.moving)
+    let text = a.toasts[a.toasts.len() - 1].clone()
+    let st = style(TEXT, WHITE, true)
+    let most = std.f64.max(std.f64.min(a.w.to_f64() - 32.0, 520.0) - 66.0, 60.0)
+    let wide = std.f64.min(c.width(text, st).ceil(), most)
+    let high = c.paragraph_height(wide, text, st)
+    let w = wide + 66.0
+    let h = high + 24.0
+    let b = box(((a.w.to_f64() - w) / 2.0).floor(), a.h.to_f64() - 24.0 - h + (1.0 - shown) * (h + 24.0), w, h)
+    let t = c.turn(b, deg)
+    c.alpha = shown
+    c.fill(b, 0xf2303030, std.f64.min(h / 2.0, 21.0))
+    let _ = c.paragraph(b.x + 18.0, b.y + 12.0, wide, text, st)
+    let k = box(b.right() - 40.0, b.y + ((h - 32.0) / 2.0).round(), 32.0, 32.0)
+    if a.shade(.Toast, 0.0) > 0.0 { c.fill(k, white(a.shade(.Toast, 0.0)), 16.0) }
+    c.icon_in(k, 16.0, .X, WHITE)
+    c.alpha = 1.0
+    c.turn_back(t)
+    a.touch(c, b, .Toast)
+}

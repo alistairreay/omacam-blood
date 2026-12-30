@@ -1,0 +1,37 @@
+/// Follows Omarchy's current theme while the window is open.
+namespace omacam.watch
+
+priv const IN_ALL: u32 = 0xfce // changed, attributes, moved, created, deleted, itself moved or deleted; written
+
+/// Says when the theme's files changed. A theme switch replaces several files, or the whole
+/// directory, or the symlink to it; what counts is when that has been quiet for a moment.
+pub struct Watch {
+    pub fd: i32 = -1,
+    /// When to read the theme again, in milliseconds; 0 for not.
+    pub due: i64 = 0,
+}
+
+priv const QUIET: i64 = 200
+
+/// Watches Omarchy's directory of current things, the theme in it, and the palette. Everything is
+/// watched anew each time, since what the names lead to may be something else now. Read the theme
+/// after this, not before, so that no change falls in between.
+pub fn Watch.aim(mut w: Watch, dir: str) needs { omacam.sys.Sys } {
+    let old = w.fd
+    w.fd = omacam.sys.Sys.inotify_init1(omacam.sys.O_CLOEXEC | omacam.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+    if old >= 0 { let _ = omacam.sys.Sys.close(old) }
+    if w.fd < 0 { return }
+    for p in [dir.clone(), "$dir/theme", "$dir/theme/colors.toml"] {
+        let _ = omacam.sys.Sys.inotify_add_watch(w.fd, "$p\0", IN_ALL) catch { std.os.Errno { .. } => -1i32 }
+    }
+}
+
+/// Call when `fd` is readable.
+pub fn Watch.notice(mut w: Watch, now: i64) needs { omacam.sys.Sys } {
+    let b: [u8; 4096] = [0; 4096]
+    while true {
+        let n = omacam.sys.Sys.read(w.fd, mut b) catch { std.os.Errno { .. } => 0i64 }
+        if n <= 0 { break }
+        w.due = now + QUIET
+    }
+}

@@ -1,0 +1,104 @@
+/// The Pro panel: shutter, ISO, white balance and focus by hand.
+namespace omacam.app
+
+fn Knob.name(k: Knob) -> str { match k { .Shutter => "Shutter", .Iso => "ISO", .White => "WB", .Focus => "Focus" } }
+
+fn short(p: omacam.backend.AwbPreset) -> str { match p { .Daylight => "Sun", .Cloudy => "Cloud", .Incandescent => "Bulb", .Fluorescent => "Tube" } }
+
+priv fn one(v: f32) -> str { std.text.fmt_f64_fixed_ties_even(v.to_f64(), 1) }
+
+/// What a chip says: the value set by hand, or `A` and what the camera chose.
+fn App.knob_text(a: App, k: Knob) -> str {
+    let e = a.view.exposure
+    if !a.offered(k) { return "A" }
+    let hand = match k {
+        .Shutter => if e.pro.shutter is .Some(us) { omacam.metering.format_shutter(us) } else { "" },
+        .Iso => if e.pro.gain is .Some(g) { "${omacam.metering.iso(g.to_f64(), e.base_iso)}" } else { "" },
+        .White => match e.pro.white_balance { .Some(.Preset(p)) => short(p), .Some(.Kelvin(v)) => "$v K", .Some(.Gains(_, _)) => "Manual", .None => "" },
+        .Focus => if e.pro.lens is .Some(v) { one(v) } else { "" },
+    }
+    if !hand.is_empty() { return hand }
+    let auto = match k {
+        .Shutter => if e.shutter_us is .Some(us) { omacam.metering.format_shutter(us) } else { "" },
+        .Iso => if e.iso is .Some(v) { "$v" } else { "" },
+        .White => "",
+        .Focus => if e.lens_position is .Some(v) { one(v) } else { "" },
+    }
+    if auto.is_empty() { "A" } else { "A $auto" }
+}
+
+/// `bottom`: where the panel ends.
+fn App.draw_pro(mut a: App, mut c: omacam.canvas.Canvas, bottom: f64) needs { omacam.sys.Sys, std.os.Libc, omacam.shaping.Native } {
+    let left = 8.0
+    let w = a.w.to_f64() - 16.0
+    let deg = a.turns()
+    let y = bottom - 48.0
+    let each = (w - 16.0) / 5.0
+    let knobs: [Knob; 4] = [.Shutter, .Iso, .White, .Focus]
+    for i in 0u64..4u64 {
+        let k = knobs[i]
+        let b = box(left + i.to_f64() * (each + 4.0), y, each, 48.0)
+        let on = a.offered(k)
+        let color = if on && a.by_hand(k) { a.theme.accent } else { white(0.85) }
+        let act: Act = .Chip(k)
+        if !on { c.alpha = 0.5 }
+        let t = c.turn(b, deg)
+        c.fill(b, black(0.5), 12.0)
+        if a.shade(act, 0.0) > 0.0 { c.fill(b, white(a.shade(act, 0.0)), 12.0) }
+        let small = c.line_height(10.0)
+        let large = c.line_height(13.0)
+        let top = b.y + ((48.0 - small - large) / 2.0).floor()
+        let _ = c.label(box(b.x + 2.0, top, b.w - 4.0, small), k.name(), style(10.0, omacam.canvas.faded(color, 0.75)), .Center)
+        let _ = c.label(box(b.x + 2.0, top + small, b.w - 4.0, large), a.knob_text(k), style(13.0, color, true), .Center)
+        c.turn_back(t)
+        c.alpha = 1.0
+        a.mark(mut c, b, 12.0, act)
+        a.touch(c, b, act, on)
+    }
+    let b = box(left + 4.0 * (each + 4.0), y, each, 48.0)
+    let t = c.turn(b, deg)
+    c.fill(b, black(0.5), 12.0)
+    if a.shade(.Histogram, 0.0) > 0.0 { c.fill(b, white(a.shade(.Histogram, 0.0)), 12.0) }
+    let _ = c.label(b, "Hist", style(TEXT, if a.histogram { a.theme.accent } else { white(0.85) }, true), .Center)
+    c.turn_back(t)
+    a.mark(mut c, b, 12.0, .Histogram)
+    a.touch(c, b, .Histogram)
+
+    let .Some(k) = a.knob else { return }
+    let e = box(left, y - 54.0, w, 48.0)
+    c.fill(e, black(0.55), 14.0)
+    a.touch(c, e, .None, false)
+    let auto = box(e.x + 10.0, e.y + 6.0, 52.0, 36.0)
+    a.choice(mut c, auto, "A", .Auto, !a.by_hand(k))
+    let x = auto.right() + 8.0
+    if k == .White {
+        let wide = (e.right() - 10.0 - x - 18.0) / 4.0
+        for i in 0u32..4u32 {
+            let p = omacam.backend.PRESETS[i.to_u64()]
+            a.choice(mut c, box(x + i.to_f64() * (wide + 6.0), auto.y, wide, 36.0), short(p), .Preset(i), a.view.exposure.pro.white_balance == .Some(.Preset(p)))
+        }
+        return
+    }
+    let st = style(12.0, WHITE)
+    let all = c.width("All auto", st).ceil() + 16.0
+    a.choice(mut c, box(e.right() - 10.0 - all, auto.y, all, 36.0), "All auto", .AllAuto, false)
+    let right = e.right() - 18.0 - all
+    if k != .Focus {
+        // The value, as wide as seven digits.
+        let bold = style(TEXT, WHITE, true)
+        let wide = (c.width("0000000", bold)).ceil()
+        let i = a.stop(k)
+        let value = if !a.by_hand(k) { "Auto" } else if k == .Shutter { omacam.metering.format_shutter(a.shutter_stop(i)) } else { "ISO ${a.iso_stop(i)}" }
+        let _ = c.label(box(right - wide, auto.y, wide, 36.0), value, bold, .Center)
+        right -= wide + 8.0
+    }
+    a.slider(mut c, box(x, auto.y, right - x, 36.0), .Slide, a.slide, auto.y + 18.0, white(0.25))
+}
+
+/// A round button that can be the chosen one.
+fn App.choice(mut a: App, mut c: omacam.canvas.Canvas, b: omacam.canvas.Box, text: str, act: Act, on: bool) needs { omacam.sys.Sys, std.os.Libc, omacam.shaping.Native } {
+    c.fill(b, if on { a.theme.accent } else { white(a.shade(act, 0.12)) }, 18.0)
+    let _ = c.label(b, text, style(12.0, if on { a.theme.on_accent } else { WHITE }, true), .Center)
+    a.mark(mut c, b, 18.0, act)
+    a.touch(c, b, act)
+}

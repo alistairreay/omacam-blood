@@ -1,0 +1,136 @@
+/// One line of text that is being typed: the cursor, the selection, and what the keys do to it.
+namespace omacam.field
+
+@derive(Eq)
+pub struct Field {
+    pub text: str = "",
+    /// Byte positions; the text between them is selected.
+    pub cursor: u64 = 0,
+    pub anchor: u64 = 0,
+    /// What an input method is composing, and where its cursor stands in that; -1 hides it.
+    pub preedit: str = "",
+    pub preedit_at: i32 = 0,
+    /// How far the text is scrolled to the left, in interface pixels.
+    pub shift: f64 = 0.0,
+}
+
+/// A field that says something, all of it selected.
+pub fn of(text: str) -> Field { Field { text: text.clone(), cursor: text.len() } }
+pub fn none() -> Field { Field {} }
+
+pub fn Field.range(f: Field) -> (u64, u64) { (std.num.min(f.cursor, f.anchor), std.num.max(f.cursor, f.anchor)) }
+pub fn Field.insert(mut f: Field, text: str) {
+    let r = f.range()
+    // One line: line ends and other control characters become spaces.
+    let clean = std.bytes.Bytes.new()
+    for i in 0..text.len() { clean.push_byte(if text.byte(i) < 32 { ' ' } else { text.byte(i) }) }
+    f.text = "${f.text[0..r.0]}${std.text.from_utf8_lossy(clean.view_of())}${f.text[r.1..f.text.len()]}"
+    f.cursor = r.0 + clean.len()
+    f.anchor = f.cursor
+}
+priv fn spaced(b: u8) -> bool { b == ' ' }
+/// The characters that stand between words, besides spaces.
+priv fn divides(b: u8) -> bool { b > 32 && b < 127 && b != '_' && !(b >= '0' && b <= '9') && !((b | 32) >= 'a' && (b | 32) <= 'z') }
+
+/// The place one character, as a reader sees them, before or after another place; or one word.
+pub fn Field.step(f: Field, from: u64, back: bool, word: bool) -> u64 {
+    let d: [u8] = f.text
+    let i = from
+    if back && i == 0 || !back && i >= d.len() { return i }
+    if !word { return if back { std.text.prev_grapheme(f.text, i) } else { std.text.next_grapheme(f.text, i) } }
+    if back {
+        while i > 0 && spaced(d[i - 1]) { i -= 1 }
+        let kind = i > 0 && divides(d[i - 1])
+        while i > 0 && !spaced(d[i - 1]) && divides(d[i - 1]) == kind { i -= 1 }
+    } else {
+        let kind = i < d.len() && divides(d[i])
+        while i < d.len() && !spaced(d[i]) && divides(d[i]) == kind { i += 1 }
+        while i < d.len() && spaced(d[i]) { i += 1 }
+    }
+    i
+}
+/// The start of the code point before a place: what Backspace takes away, so that an accent
+/// can be corrected without its letter.
+priv fn Field.before(f: Field, from: u64) -> u64 {
+    let d: [u8] = f.text
+    let i = from
+    if i > 0 { i -= 1 }
+    while i > 0 && d[i] & 0xc0 == 0x80 { i -= 1 }
+    i
+}
+/// Selects the word at a place, without the spaces after it.
+pub fn Field.select_word(mut f: Field, at: u64) {
+    let next = f.step(at, false, false)
+    f.anchor = f.step(next, true, true)
+    f.cursor = f.step(f.anchor, false, true)
+    let d: [u8] = f.text
+    let end = f.cursor
+    while end > at && spaced(d[end - 1]) { end -= 1 }
+    f.cursor = end
+}
+
+/// Text from an input method, or the clipboard, after taking some away around the cursor.
+pub fn Field.put(mut f: Field, text: str, before: u64, after: u64) {
+    if before + after > 0 && f.cursor == f.anchor {
+        f.anchor = f.cursor - std.num.min(before, f.cursor)
+        f.cursor = std.num.min(f.cursor + after, f.text.len())
+    }
+    f.insert(text)
+    f.preedit = ""
+}
+
+/// What a key leaves to the program.
+pub enum Asked {
+    /// The key means nothing here.
+    Nothing,
+    /// It was used up.
+    Done,
+    Copy(str),
+    Paste,
+}
+
+priv const LEFT: u32 = 0xff51
+priv const RIGHT: u32 = 0xff53
+priv const HOME: u32 = 0xff50
+priv const END: u32 = 0xff57
+priv const INSERT: u32 = 0xff63
+priv const BACKSPACE: u32 = 0xff08
+priv const DELETE: u32 = 0xffff
+
+/// `rtl`: the text runs from right to left.
+pub fn Field.key(mut f: Field, s: omacam.keyboard.Stroke, rtl: bool) -> Asked {
+    let r = f.range()
+    let sym = s.sym
+    // The same key with Caps Lock or Shift.
+    let k = if sym >= 'A' && sym <= 'Z' { sym + 32 } else { sym }
+    let cut = s.ctrl && k == 'x' || s.shift && sym == DELETE
+    if cut || s.ctrl && (k == 'c' || sym == INSERT) {
+        if r.0 == r.1 { return .Done }
+        let part: str = f.text[r.0..r.1].clone()
+        if cut { f.insert("") }
+        return .Copy(part)
+    }
+    if s.ctrl && k == 'v' || s.shift && sym == INSERT { return .Paste }
+    if sym == LEFT || sym == RIGHT {
+        // Towards the start of the text, which is on the right for Arabic.
+        let back = (sym == LEFT) != rtl
+        f.cursor = if r.0 != r.1 && !s.shift { if back { r.0 } else { r.1 } } else { f.step(f.cursor, back, s.ctrl) }
+        if !s.shift { f.anchor = f.cursor }
+    } else if sym == HOME || sym == END {
+        f.cursor = if sym == HOME { 0 } else { f.text.len() }
+        if !s.shift { f.anchor = f.cursor }
+    } else if sym == BACKSPACE || sym == DELETE {
+        let back = sym == BACKSPACE
+        if r.0 == r.1 { f.anchor = if back && !s.ctrl { f.before(f.cursor) } else { f.step(f.cursor, back, s.ctrl) } }
+        f.insert("")
+    } else if s.ctrl {
+        if k != 'a' { return .Nothing }
+        f.anchor = 0
+        f.cursor = f.text.len()
+    } else if s.text >= 32 && s.text != 127 && !s.other {
+        let c = ""
+        c.push_scalar(s.text)
+        f.insert(c)
+    } else { return .Nothing }
+    .Done
+}

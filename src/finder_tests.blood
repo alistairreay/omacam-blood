@@ -1,0 +1,143 @@
+namespace omacam.finder
+
+priv fn near(a: f64, b: f64, by: f64) -> bool { (a - b).abs() < by }
+
+test "a portrait 16:9 frame fills the width and tops out" {
+    // The main camera's 2016x1136 preview turned upright, on a 480x1040 phone with 220 pixels of
+    // controls.
+    let r = fit((1136.0, 2016.0), (480.0, 1040.0), 220.0)
+    assert near(r.w, 480.0, 0.01)
+    assert near(r.h, 851.83, 0.1)
+    assert r.y == 0.0
+}
+
+test "a portrait 4:3 frame centres above the controls" {
+    let r = fit((1512.0, 2016.0), (480.0, 1040.0), 220.0)
+    assert near(r.h, 640.0, 0.01)
+    assert near(r.y, 90.0, 0.01)
+}
+
+test "a landscape window letterboxes sideways" {
+    let r = fit((1136.0, 2016.0), (1920.0, 1080.0), 0.0)
+    assert near(r.h, 1080.0, 0.01)
+    assert r.x > 0.0
+}
+
+test "empty sizes give an empty box" { assert fit((0.0, 10.0), (480.0, 1040.0), 0.0).w == 0.0 }
+
+test "aspect crops keep the centre and the requested shape" {
+    let up: (f64, f64) = (1136.0, 2008.0)
+    assert crop_to_aspect(up, .None) == up
+    let c = crop_to_aspect(up, .Some(0.75))
+    assert near(c.0 / c.1, 0.75, 1e-4) && c.0 <= 1136.0 && c.1 <= 2008.0
+    assert crop_to_aspect(up, .Some(1.0)) == (1136.0, 1136.0)
+}
+
+test "taps on the shown picture map to the whole picture" {
+    let up: (f64, f64) = (1136.0, 2008.0)
+    let room: (f64, f64) = (456.0, 730.0)
+    let shown = crop_to_aspect(up, .Some(1.0))
+    let r = fit(shown, room, 0.0)
+    let c = view_to_picture(r.x + r.w / 2.0, r.y + r.h / 2.0, room, up, .Some(1.0)) ?? (0.0, 0.0)
+    assert near(c.0, 0.5, 1e-6) && near(c.1, 0.5, 1e-6)
+    // The top edge of a square crop is well inside the whole picture.
+    let top = view_to_picture(r.x + 1.0, r.y, room, up, .Some(1.0)) ?? (0.0, 0.0)
+    assert top.1 > 0.2 && top.1 < 0.25
+    assert view_to_picture(1.0, r.y - 5.0, room, up, .Some(1.0)) is .None
+    // And back.
+    let p = picture_to_shown(top.0, top.1, up, shown)
+    assert near(p.1, 0.0, 1e-4) && p.0 > 0.0
+    let q = picture_to_view(top.0, top.1, room, up, .Some(1.0))
+    assert near(q.0, r.x + 1.0, 1e-6) && near(q.1, r.y, 1e-6)
+}
+
+priv fn whole(size: omacam.backend.Size, rotation: u32) -> (u32, u32, u32, u32) { if rotation % 180 == 90 { (0, 0, size.height, size.width) } else { (0, 0, size.width, size.height) } }
+
+/// Every zoom from 0.45x to 10x on the Pixel 7 Pro, in the window the phone gives the program:
+/// the picture fills the viewfinder's width or height, the frame fills the picture, and what
+/// shows is inside the frame.
+test "every zoom fills the viewfinder with a part of the frame" {
+    let cams = omacam.fake.cheetah_cameras()
+    let spec = omacam.lens.TableSpec.parse(omacam.lens.CHEETAH)?
+    let c = omacam.controller.Controller.new(spec, cams, omacam.controller.Options {})
+    let room: (f64, f64) = (456.0, 730.0)
+    for step in 0..192 {
+        let zoom = 0.45 + step.to_f64() * 0.05
+        c.set_zoom(zoom, .Preset, 1)
+        for lens in c.table.lenses {
+            if lens.mirror { continue }
+            let .Some(t) = c.transform(lens.id) else { assert false; continue }
+            let size = lens.preview ?? omacam.backend.size(1, 1)
+            let p = place(t, size, whole(size, t.rotation), room, .None)
+            assert p.w == 456 || p.h == 730
+            assert p.spot.x == p.x && p.spot.y == p.y && p.spot.w == p.w && p.spot.h == p.h
+            let up = sizes(t, size).0
+            assert p.spot.left >= 0.0 && p.spot.top >= 0.0
+            assert p.spot.left + p.spot.wide <= up.0 + 0.01 && p.spot.top + p.spot.high <= up.1 + 0.01
+            // What shows has the picture's shape, to a pixel of the screen.
+            assert near(p.spot.wide / p.spot.high, p.w.to_f64() / p.h.to_f64(), 0.004)
+        }
+    }
+}
+
+test "back lenses share the picture's shape, and its scale at switches" {
+    let cams = omacam.fake.cheetah_cameras()
+    // With true framing on the main camera (the default once it has a 4:3 preview mode).
+    let text = omacam.lens.CHEETAH.replace("still = [4080, 3072]", "still = [4080, 3072]\ntrue_framing = true")
+    let spec = omacam.lens.TableSpec.parse(text)?
+    let c = omacam.controller.Controller.new(spec, cams, omacam.controller.Options {})
+    let room: (f64, f64) = (456.0, 730.0)
+    let seen: Vec<f64> = []
+    let steps: Vec<(omacam.lens.Role, f64)> = [(.Ultrawide, 0.9999), (.Main, 1.0), (.Main, 4.78), (.Tele, 4.78)]
+    for at in steps {
+        c.set_zoom(at.1, .Preset, 1)
+        let lens = c.table.lenses[c.table.by_role(at.0) ?? 0]
+        let .Some(t) = c.transform(lens.id) else { assert false; return }
+        let picture = sizes(t, lens.preview ?? omacam.backend.size(1, 1)).1
+        assert near(picture.0 / picture.1, 0.75, 0.01)
+        seen.push(fit(picture, room, 0.0).h * t.scale * lens.zoom)
+    }
+    assert near(seen[0] / seen[1], 1.0, 0.01)
+    assert near(seen[2] / seen[3], 1.0, 0.01)
+}
+
+test "a frame that covers less than the picture lies inside it" {
+    let t = omacam.framing.Transform { coverage: (0.75, 1.0) }
+    let p = place(t, omacam.backend.size(900, 1600), (0, 0, 900, 1600), (480.0, 832.0), .None)
+    assert p.x == 0 && p.w == 480 && p.h == 640
+    assert p.spot.x == 60 && p.spot.w == 360 && p.spot.y == p.y && p.spot.h == p.h
+    assert p.spot.left == 0.0 && near(p.spot.wide, 900.0, 0.01)
+    assert p.left == 0.0 && p.right == 1.0
+}
+
+test "only a part of the frame is there" {
+    // Zoomed to twice, with the middle and a little more in the slot.
+    let t = omacam.framing.Transform { scale: 2.0 }
+    let size = omacam.backend.size(960, 1600)
+    let all = place(t, size, (0, 0, 960, 1600), (480.0, 800.0), .None)
+    assert near(all.left, 0.25, 1e-9) && near(all.right, 0.75, 1e-9)
+    let some = place(t, size, (200, 360, 560, 880), (480.0, 800.0), .None)
+    assert some.spot.x == all.spot.x && some.spot.w == all.spot.w
+    assert near(some.spot.left, all.spot.left - 200.0, 1e-6) && near(some.spot.top, all.spot.top - 360.0, 1e-6)
+    // Zoomed out before the next frame: what there is stays where it belongs.
+    let out = place(omacam.framing.Transform { scale: 1.0 }, size, (200, 360, 560, 880), (480.0, 800.0), .None)
+    assert out.spot.x == 100 && out.spot.w == 280 && out.spot.y == 180 && out.spot.h == 440
+    let v = omacam.backend.View {}
+    wanted(all, mut v)
+    assert v.left < 0.25 && v.left > 0.2 && v.right > 0.75 && v.right < 0.8
+}
+
+test "brightness around a point, and how it is spread" {
+    // Dark on the left, bright on the right.
+    let px: Vec<u32> = []
+    for _ in 0..80 { for x in 0..64 { px.push(if x < 32 { 0xff101010 } else { 0xfff0f0f0 }) } }
+    let s = omacam.backend.Shown { upright: omacam.backend.size(64, 80), width: 64, height: 80, stride: 64 }
+    assert near(region_luma(px, s, 0.2, 0.5, 0.04), 16.0, 0.01)
+    assert near(region_luma(px, s, 0.8, 0.5, 0.04), 240.0, 0.01)
+    assert near(mean_luma(px, s) ?? 0.0, 128.0, 0.01)
+    let h = histogram(px, s)
+    assert h.len() == 32 && h[2] == 1.0 && h[30] == 1.0 && h[10] == 0.0
+    // Where the slot has nothing: middle grey.
+    let part = omacam.backend.Shown { upright: omacam.backend.size(128, 80), width: 64, height: 80, stride: 64 }
+    assert region_luma(px, part, 0.9, 0.5, 0.04) == 118.0
+}

@@ -6,6 +6,8 @@ namespace omacam.keyboard
 @derive(Copy)
 pub struct Stroke { pub sym: u32 = 0, pub text: u32 = 0, pub shift: bool = false, pub ctrl: bool = false, pub other: bool = false, pub repeats: bool = false }
 
+pub fn stroke(sym: u32, text: u32, shift: bool = false, ctrl: bool = false) -> Stroke { Stroke { sym, text, shift, ctrl } }
+
 pub enum Key {
     /// Nothing to act on: no library, no keymap yet, or part of a sequence.
     None,

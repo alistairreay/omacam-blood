@@ -1,0 +1,819 @@
+/// The program's state, and what the camera, the clock and the user do to it.
+///
+/// Nothing here touches the outside: what is to happen there is left in `effects`, for the loop
+/// in `omacam.run`. Drawing is in look.blood, pro.blood and prefs.blood, the pointer and the keys
+/// in touch.blood.
+namespace omacam.app
+
+pub enum Effect {
+    /// For the camera's thread.
+    Send(omacam.backend.Command),
+    Log(omacam.log.Level, str),
+    /// A frame for the window; `fade`: the one there now is another camera's, and fades out.
+    Show { frame: omacam.backend.Frame, fade: bool },
+    /// Pixels nobody needs go back where they came from.
+    Drop(omacam.backend.Frame),
+    /// A tap on the picture at (u, v): find out how bright it is there and call `tapped`.
+    Tap { u: f64, v: f64 },
+    Sound,
+    Save(omacam.controller.Picture),
+    Merge { frames: Vec<omacam.controller.Picture>, hdr: bool },
+    /// Write the settings.
+    Store,
+    /// The setting for location tags changed.
+    Locate(bool),
+    StartRecording,
+    StopRecording,
+    /// Open the last photo or video.
+    Open(str),
+    /// To the phone's home screen.
+    Home,
+    Close,
+    Copy(str),
+    Paste,
+}
+
+/// The controls that something can be done to.
+@derive(Copy, Eq)
+pub enum Act {
+    None,
+    Shutter, Flip, Last, Gear, Close, Hdr, Fps, Night, Photo, Video, Pro,
+    Pill(u32), Pills, Zoom, Ev, Toast, LowLight,
+    Chip(Knob), Histogram, Auto, Slide, Preset(u32), AllAuto,
+    // The settings.
+    Sheet, Shade, Page(u32), Done, Row(Row), Less, More, Entry, Apply, Choice(u32), Dismiss,
+}
+
+/// What the Pro panel changes.
+@derive(Copy, Eq)
+pub enum Knob { Shutter, Iso, White, Focus }
+
+/// The rows of the settings.
+@derive(Copy, Eq)
+pub enum Row {
+    Aspect, Resolution, Quality, Timer, Grid, Level, Sound, Mirror, Location, Folder,
+    VideoSize, VideoRate, Steady,
+    TapFocus, Volume, KeepPro, LowLight, Raw, Debug, Version, License, Credits,
+}
+
+/// Something on the window that takes a touch.
+@derive(Copy)
+struct Hit {
+    /// What can be seen of it.
+    area: omacam.canvas.Box,
+    act: Act,
+    /// It isn't switched off.
+    on: bool,
+    /// Where it begins and ends, to scroll it into sight.
+    top: f64 = 0.0,
+    bottom: f64 = 0.0,
+}
+
+/// The photo a command line asks for.
+@derive(Copy, Eq)
+pub enum Taking { Quick, Full, Night, Hdr }
+
+/// What the command line says about how the program runs.
+pub struct Start {
+    pub taking: Taking = .Full,
+    pub front: bool = false,
+    pub zoom: Option<f64> = .None,
+    pub exposure_hints: bool = false,
+    pub debug: bool = false,
+    pub raw_merge: bool = true,
+    /// A script runs: the state log wants to know how bright the picture is.
+    pub script: bool = false,
+}
+
+/// The time something takes from one state to the other.
+@derive(Copy)
+struct Fade { on: bool = false, since: i64 = 0 }
+
+fn Fade.set(mut f: Fade, on: bool, now: i64) { if f.on != on { f.on = on; f.since = now } }
+
+/// How far between hidden (0) and shown (1), `ms` after the change; `moving` when on its way.
+fn Fade.at(f: Fade, now: i64, ms: i64, mut moving: bool) -> f64 {
+    let t = if f.since == 0 { 1.0 } else { std.num.clamp((now - f.since).to_f64() / (ms * 1_000_000).to_f64(), 0.0, 1.0) }
+    if t < 1.0 { moving = true }
+    if f.on { ease(t) } else { 1.0 - ease(t) }
+}
+
+/// Fast at first, then slower.
+fn ease(t: f64) -> f64 { 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t) }
+
+/// What stands in the middle of the picture while there is none.
+@derive(Copy, Eq)
+enum Waiting { No, Starting, Looking, Nothing, Failed }
+
+pub struct App {
+    /// Now, in nanoseconds of the clock that only goes forward.
+    pub now: i64 = 0,
+    pub effects: Vec<Effect> = [],
+    /// Something looks different.
+    pub dirty: bool = true,
+    /// Something is moving: draw again as soon as the screen shows this frame.
+    pub moving: bool = false,
+    /// Draw again then; 0 for never.
+    wake: i64 = 0,
+    start: Start,
+    pub settings: omacam.settings.Settings,
+    /// Where photos and videos go when the settings don't say.
+    pub photo_dir: str = "",
+    pub video_dir: str = "",
+    pub theme: omacam.theme.Theme,
+    pub w: i32 = 0,
+    pub h: i32 = 0,
+
+    pub c: omacam.controller.Controller,
+    /// The camera's thread has said which cameras there are.
+    pub ready: bool = false,
+    pub view: omacam.controller.ViewState,
+    suspended: bool = false,
+    unfocused_at: i64 = 0,
+    waiting: Waiting = .Looking,
+    waiting_since: i64 = 0,
+    failure: str = "",
+
+    /// The camera whose frame is on the window, its size as the camera gave it, and what of it
+    /// there is.
+    pub camera: str = "",
+    pub size: omacam.backend.Size = omacam.backend.Size {},
+    pub part: (u32, u32, u32, u32) = nothing(),
+    /// Its brightness and exposure, for the log of the state.
+    pub luma: Option<f64> = .None,
+    ae: (Option<i32>, Option<f32>) = unknown(),
+    pub bins: Vec<f32> = [],
+    frames: u32 = 0,
+    counted_from: i64 = 0,
+    pub fps: f64 = 0.0,
+
+    night: bool = false,
+    pro: bool = false,
+    knob: Option<Knob> = .None,
+    /// Where the Pro panel's slider stands.
+    slide: f64 = 0.0,
+    /// The panel's values when the slider was last put where they are.
+    built: Option<omacam.controller.ExposureView> = .None,
+    pub histogram: bool = false,
+    burst: Vec<omacam.controller.Picture> = [],
+    /// How many pictures are being merged; the shutter waits.
+    merging: u64 = 0,
+    /// The self-timer: seconds left, and when the next is over.
+    countdown: u32 = 0,
+    countdown_at: i64 = 0,
+    /// Until when the zoom, and until when the EV slider is shown.
+    zoom_until: i64 = 0,
+    zooming: Fade = Fade {},
+    ev_until: i64 = 0,
+    pub flash_until: i64 = 0,
+    /// When the recording began; 0 when there is none.
+    pub recording: i64 = 0,
+    /// The seconds the red label shows.
+    shown_second: i64 = 0,
+    can_record: bool = true,
+    pub has_gyro: bool = false,
+    pub held: omacam.orientation.Held = .Normal,
+    /// The controls turn from this many degrees to those of `held`.
+    turned: f64 = 0.0,
+    turning: i64 = 0,
+    /// The last photo or video, and what it looks like.
+    pub last: str = "",
+    pub thumb: Vec<u32> = [],
+    pub thumb_side: u32 = 0,
+    pub thumb_key: u32 = 0,
+    toasts: Vec<str> = [],
+    toast_until: i64 = 0,
+    toasting: Fade = Fade {},
+    /// The last message, which isn't repeated for a while.
+    last_error: str = "",
+    last_error_at: i64 = 0,
+
+    // The settings sheet.
+    sheet: bool = false,
+    pub sliding: Fade = Fade {},
+    page: u32 = 0,
+    scroll: f64 = 0.0,
+    room: (f64, f64) = still(),
+    pulled: f64 = 0.0,
+    flung: f64 = 0.0,
+    flung_at: i64 = 0,
+    choosing: Option<Row> = .None,
+    choosing_at: omacam.canvas.Box = omacam.canvas.box(0.0, 0.0, 0.0, 0.0),
+    /// Its text is selected.
+    picked: Option<Row> = .None,
+    /// The sheet's corner.
+    sheet_at: (f64, f64) = still(),
+    folder: omacam.field.Field = omacam.field.none(),
+    editing: bool = false,
+    pub caret: (i32, i32, i32, i32) = nowhere(),
+    edges: Vec<(u64, f64)> = [],
+    rtl: bool = false,
+    typed_at: i64 = 0,
+
+    // The pointer and the keys.
+    hits: Vec<Hit> = [],
+    fingers: Vec<Finger> = [],
+    press: Press = Press {},
+    hover: Option<(f64, f64)> = .None,
+    /// What the mouse was on when things were last drawn.
+    last_under: Act = .None,
+    pinch: Option<(f64, f64)> = .None,
+    tapped_at: i64 = 0,
+    tapped_x: f64 = 0.0,
+    tapped_y: f64 = 0.0,
+    focus: Act = .None,
+    /// The focus was moved with the keys, so it shows.
+    keys: bool = false,
+    tip_for: Act = .None,
+    tip_at: i64 = 0,
+    pub hover_text: bool = false,
+}
+
+fn nothing() -> (u32, u32, u32, u32) { (0, 0, 0, 0) }
+fn nowhere() -> (i32, i32, i32, i32) { (0, 0, 0, 0) }
+fn still() -> (f64, f64) { (0.0, 0.0) }
+fn unknown() -> (Option<i32>, Option<f32>) { (.None, .None) }
+
+const MS: i64 = 1_000_000
+/// How long the slider and the zoom stay after the last change.
+const HIDE_AFTER: i64 = 1500 * MS
+/// How long the EV slider stays after a tap or a drag.
+const EV_SHOWN: i64 = 4000 * MS
+/// Let other programs have the cameras after this long out of focus.
+const UNFOCUSED: i64 = 10_000 * MS
+/// Say that there are no cameras after this long without.
+pub const NO_CAMERAS_AFTER: i64 = 10_000 * MS
+const TOAST: i64 = 10_000 * MS
+/// How long another camera's last frame takes to fade out.
+pub const FADE_MS: i64 = 180
+
+pub const VERSION: str = "0.3.3"
+
+pub fn new(move start: Start, settings: omacam.settings.Settings, theme: omacam.theme.Theme, spec: omacam.lens.TableSpec) -> App {
+    let c = omacam.controller.Controller.new(spec, [], omacam.controller.Options {})
+    let taking = start.taking
+    let a = App { start: move start, settings: settings.clone(), theme, view: c.view(), c: move c }
+    // Night or HDR from the command line: for this run only.
+    if taking == .Night { a.night = true }
+    if taking == .Hdr { a.settings.hdr = true }
+    a
+}
+
+fn App.log(mut a: App, text: str) { a.effects.push(.Log(.Info, text.clone())) }
+
+// ---- the camera
+
+/// The cameras there are: at the start, and again whenever some come or go.
+pub fn App.cameras(mut a: App, spec: omacam.lens.TableSpec, cameras: [omacam.backend.CameraInfo]) {
+    let now = a.now
+    if !a.ready {
+        a.ready = true
+        a.c = omacam.controller.Controller.new(spec, cameras, omacam.controller.Options {
+            capture_mode: a.capture_mode(),
+            transfer_exposure: a.start.exposure_hints,
+            tap_to_focus: a.settings.tap_to_focus,
+            low_light: a.settings.low_light,
+            video_fps: a.settings.video_fps,
+            raw_merge: a.start.raw_merge,
+        })
+        a.c.set_facing(if a.start.front { .Front } else { .Back })
+        if a.settings.keep_pro { a.restore_pro() }
+        if a.start.zoom is .Some(z) { a.c.set_zoom(z, .Preset, now) }
+        if a.pro { a.c.set_pro(true, now) }
+        if !a.suspended { a.c.resume(now) }
+    } else { a.c.set_cameras(spec, cameras, now) }
+    if a.c.has_cameras() {
+        a.log("cameras count=${cameras.len()}")
+        a.waiting_since = 0
+        a.waiting = .Starting
+    } else {
+        a.log("no cameras yet; waiting")
+        if a.waiting_since == 0 { a.waiting_since = now }
+        a.waiting = if now - a.waiting_since >= NO_CAMERAS_AFTER { .Nothing } else { .Looking }
+        a.camera = ""
+    }
+    // The picture stays until the next one comes.
+    if !a.camera.is_empty() { a.waiting = .No }
+    a.apply()
+    a.dirty = true
+}
+
+pub fn App.on_event(mut a: App, move event: omacam.backend.Event) {
+    if !a.ready { return }
+    a.c.on_event(move event, a.now)
+    a.apply()
+}
+
+/// The camera's thread didn't start.
+pub fn App.no_camera(mut a: App, why: str) {
+    a.waiting = .Failed
+    a.failure = why.clone()
+    a.dirty = true
+}
+
+/// Does what the controller asks for.
+fn App.apply(mut a: App) {
+    for o in move std.mem.take(mut a.c.out) {
+        match move o {
+            .Backend(command) => a.effects.push(.Send(move command)),
+            .Show(frame) => a.show(move frame),
+            .Picture(p) => {
+                if a.settings.shutter_sound { a.effects.push(.Sound) }
+                a.flash()
+                a.effects.push(.Save(move p))
+            },
+            .BurstFrame(p) => {
+                if a.burst.is_empty() && a.settings.shutter_sound { a.effects.push(.Sound) }
+                a.burst.push(move p)
+            },
+            .BurstDone => {
+                // The burst was taken in the mode still selected: the mode switch is off while
+                // the camera takes it.
+                a.merging = a.burst.len()
+                a.effects.push(.Merge { frames: std.mem.take(mut a.burst), hdr: !a.night })
+                a.dirty = true
+            },
+            .Dropped(frame) => a.effects.push(.Drop(move frame)),
+            .Error(text) => a.error(text),
+            .Log(text) => a.log(text),
+        }
+    }
+    a.refresh()
+}
+
+fn App.show(mut a: App, move frame: omacam.backend.Frame) {
+    let fade = !a.camera.is_empty() && a.camera != frame.camera
+    a.camera = frame.camera.clone()
+    a.size = frame.size
+    a.ae = (frame.meta.exposure_us, frame.meta.analog_gain)
+    a.part = if frame.shown.width > 0 { (frame.shown.x, frame.shown.y, frame.shown.width, frame.shown.height) } else {
+        let up = omacam.framing.upright_pair((frame.size.width.to_f64(), frame.size.height.to_f64()), a.transform().rotation)
+        (0u32, 0u32, up.0.to_u32(), up.1.to_u32())
+    }
+    if a.waiting != .No { a.waiting = .No; a.waiting_since = 0; a.dirty = true }
+    a.effects.push(.Show { frame: move frame, fade })
+    a.frames += 1
+    let dt = a.now - a.counted_from
+    if dt >= 1000 * MS {
+        a.fps = a.frames.to_f64() * 1e9 / dt.to_f64()
+        a.frames = 0
+        a.counted_from = a.now
+    }
+    if a.debugging() || a.histogram { a.dirty = true }
+}
+
+/// Brings what is shown in line with the controller.
+fn App.refresh(mut a: App) {
+    if !a.ready { return }
+    let v = a.c.view()
+    // The Pro panel's slider follows values that change elsewhere.
+    let again = match a.built { .Some(b) => b.caps != v.exposure.caps || b.base_iso != v.exposure.base_iso || b.pro != v.exposure.pro, .None => true }
+    if v != a.view { a.dirty = true }
+    a.view = v
+    if again { a.build_knob() }
+}
+
+pub fn App.video(a: App) -> bool { a.ready && a.view.mode == .Video }
+pub fn App.debugging(a: App) -> bool { a.start.debug || a.settings.debug_overlay }
+/// Whether anyone wants to know how bright the picture is.
+pub fn App.measures(a: App) -> bool { a.start.debug || a.start.script }
+
+// ---- where the picture is
+
+/// How to draw the frame on the window: the controller's transform, tightened when a video of it
+/// would be steadied, so that the viewfinder shows what the file will.
+pub fn App.transform(a: App) -> omacam.framing.Transform { a.transform_of(a.camera) }
+
+pub fn App.transform_of(a: App, camera: str) -> omacam.framing.Transform {
+    let .Some(t) = a.c.transform(camera) else { return omacam.framing.Transform {} }
+    t.scale *= a.video_margin(camera)
+    t
+}
+
+/// Steady videos from this camera: asked for, a gyroscope, and a back camera (the selfie camera
+/// is usually held still at arm's length).
+pub fn App.steadies(a: App, camera: str) -> bool {
+    if !a.settings.stabilization || !a.has_gyro { return false }
+    match a.c.table.index_of(camera) { .Some(i) => a.c.table.lenses[i].role != .Front, .None => false }
+}
+
+pub fn App.video_margin(a: App, camera: str) -> f64 { if a.video() && a.steadies(camera) { 1.0 + omacam.stabilize.MARGIN } else { 1.0 } }
+
+/// Width over height of what is kept, upright. Videos are 16:9.
+pub fn App.aspect(a: App) -> Option<f64> { if a.video() { .Some(9.0 / 16.0) } else { a.settings.aspect.portrait_ratio() } }
+
+/// The size of the viewfinder: the window without the bar of controls.
+pub fn App.finder(a: App) -> (f64, f64) { (a.w.to_f64(), std.num.max(a.h - BAR, 0).to_f64()) }
+
+/// The bar's height.
+pub const BAR: i32 = 208
+
+/// Where the frame on the window goes.
+pub fn App.place(a: App) -> omacam.finder.Place {
+    if a.camera.is_empty() { return omacam.finder.Place {} }
+    omacam.finder.place(a.transform(), a.size, a.part, a.finder(), a.aspect())
+}
+
+/// The upright picture's size.
+fn App.whole(a: App) -> (f64, f64) { omacam.finder.sizes(a.transform(), a.size).1 }
+
+/// A point of the window to the picture (0 to 1), if it is on it.
+fn App.picture_point(a: App, x: f64, y: f64) -> Option<(f64, f64)> {
+    if a.camera.is_empty() { return .None }
+    omacam.finder.view_to_picture(x, y, a.finder(), a.whole(), a.aspect())
+}
+
+/// Where a point of the picture is on the upright frame (0 to 1).
+pub fn App.frame_point(a: App, u: f64, v: f64) -> (f64, f64) {
+    let c = a.transform().coverage
+    (0.5 + (u - 0.5) / c.0, 0.5 + (v - 0.5) / c.1)
+}
+
+// ---- what the controls do
+
+/// The capture the controls ask for: a Night or HDR burst, or the command line's single frame.
+fn App.capture_mode(a: App) -> omacam.capture.Mode {
+    if a.night { .Burst(omacam.capture.NIGHT) } else if a.settings.hdr { .Burst(omacam.capture.HDR) } else if a.start.taking == .Quick { .Quick } else { .Full }
+}
+
+fn App.push_capture_mode(mut a: App) {
+    a.c.set_capture_mode(a.capture_mode())
+    a.refresh()
+    a.dirty = true
+}
+
+/// Night, photo or video.
+pub fn App.set_mode(mut a: App, to: Act) {
+    let night = to == .Night
+    let video = to == .Video
+    // Pro's values set by hand and a Night burst's own exposure don't mix.
+    if night && a.pro { a.set_pro(false) }
+    let changed = night != a.night
+    a.night = night
+    if video != a.video() {
+        a.c.set_mode(if video { .Video } else { .Photo }, a.now)
+        a.apply()
+    }
+    if changed { a.push_capture_mode() }
+    a.dirty = true
+}
+
+pub fn App.set_pro(mut a: App, on: bool) {
+    if on == a.pro { return }
+    if on && a.night { a.night = false }
+    a.pro = on
+    a.c.set_pro(on, a.now)
+    a.apply()
+    a.push_capture_mode()
+}
+
+pub fn App.set_hdr(mut a: App, on: bool) {
+    if on == a.settings.hdr { return }
+    a.settings.hdr = on
+    a.effects.push(.Store)
+    a.push_capture_mode()
+}
+
+fn App.set_fps(mut a: App, fps: u32) {
+    a.settings.video_fps = fps
+    a.effects.push(.Store)
+    a.c.set_video_fps(fps)
+    a.apply()
+    a.dirty = true
+}
+
+pub fn App.zoom_to(mut a: App, zoom: f64, source: omacam.zoom.Source) {
+    if a.ready { a.c.set_zoom(zoom, source, a.now); a.apply() }
+    // The zoom and the slider show for a moment.
+    a.zoom_until = a.now + HIDE_AFTER
+    a.zooming.set(true, a.now)
+    a.dirty = true
+}
+
+pub fn App.zoom_released(mut a: App) {
+    if a.ready { a.c.zoom_released(a.now); a.apply() }
+}
+
+pub fn App.flip(mut a: App) {
+    if a.ready { a.c.flip(a.now); a.apply() }
+}
+
+pub fn App.lock(mut a: App) {
+    if a.ready { a.c.lock(); a.apply() }
+}
+
+/// The shutter button, a volume key or the control socket: starts the self-timer if one is set,
+/// or cancels a running one.
+pub fn App.press_shutter(mut a: App) {
+    if a.video() {
+        a.effects.push(if a.recording != 0 { .StopRecording } else { .StartRecording })
+        return
+    }
+    a.dirty = true
+    if a.countdown > 0 { a.countdown = 0; a.countdown_at = 0; return }
+    let seconds = a.settings.timer.seconds()
+    if seconds == 0 { a.take_photo(); return }
+    a.countdown = seconds
+    a.countdown_at = a.now + 1000 * MS
+}
+
+fn App.take_photo(mut a: App) {
+    if a.ready { a.c.shutter(a.now); a.apply() }
+}
+
+/// Whether the shutter button does something now.
+fn App.can_shoot(a: App) -> bool { !a.view.capturing && a.merging == 0 && (!a.view.switching || a.view.recording) }
+
+/// A tap on the picture at (u, v), where the frame is that bright: focus and meter there.
+pub fn App.tapped(mut a: App, u: f64, v: f64, luma: Option<f64>) {
+    if a.ready { a.c.tap(u, v, luma, a.now); a.apply() }
+    a.ev_until = a.now + EV_SHOWN
+    a.dirty = true
+}
+
+pub fn App.set_ev(mut a: App, ev: f64) {
+    a.ev_until = a.now + EV_SHOWN
+    if a.ready { a.c.set_ev(ev.to_f32()); a.apply() }
+    a.dirty = true
+}
+
+/// A quick flash, so that the press visibly did something.
+fn App.flash(mut a: App) { a.flash_until = a.now + 120 * MS; a.dirty = true }
+
+/// The phone is held another way.
+pub fn App.hold(mut a: App, held: omacam.orientation.Held) {
+    if held == a.held { return }
+    let ignored = false
+    a.turned = a.turn(mut ignored)
+    a.held = held
+    // The short way round.
+    let to = a.goal()
+    if to - a.turned > 180.0 { a.turned += 360.0 }
+    if a.turned - to > 180.0 { a.turned -= 360.0 }
+    a.turning = a.now
+    a.dirty = true
+}
+
+/// How far the controls end up turned, clockwise, for the way the phone is held.
+fn App.goal(a: App) -> f64 { match a.held { .Normal => 0.0, .LeftUp => -90.0, .RightUp => 90.0, .BottomUp => 180.0 } }
+
+/// How far they are turned now.
+fn App.turn(a: App, mut moving: bool) -> f64 {
+    let to = a.goal()
+    let t = if a.turning == 0 { 1.0 } else { std.num.clamp((a.now - a.turning).to_f64() / 250e6, 0.0, 1.0) }
+    if t >= 1.0 { return to }
+    moving = true
+    a.turned + (to - a.turned) * ease(t)
+}
+
+/// The same, for drawing: goes on until they are there.
+fn App.turns(mut a: App) -> f64 {
+    let moving = false
+    let t = a.turn(mut moving)
+    if moving { a.moving = true }
+    t
+}
+
+/// The window can't be seen, or can again.
+pub fn App.set_suspended(mut a: App, on: bool) {
+    if on && a.recording != 0 { a.effects.push(.StopRecording) }
+    if a.suspended == on { return }
+    a.suspended = on
+    if !a.ready { return }
+    if on { a.c.suspend(a.now) } else { a.c.resume(a.now) }
+    a.apply()
+}
+
+/// The window came to the front, or left it.
+pub fn App.set_active(mut a: App, on: bool, visible: bool) {
+    a.unfocused_at = if on { 0 } else { a.now + UNFOCUSED }
+    if on && visible { a.set_suspended(false) }
+    a.dirty = true
+}
+
+/// Recording began or ended.
+pub fn App.set_recording(mut a: App, on: bool) {
+    if on { a.c.refocus(a.now); a.apply() }
+    a.recording = if on { a.now } else { 0 }
+    a.c.set_recording(on)
+    if on && a.settings.shutter_sound { a.effects.push(.Sound) }
+    a.refresh()
+    a.dirty = true
+}
+
+/// GStreamer isn't there: no videos.
+pub fn App.cannot_record(mut a: App) { a.can_record = false; a.dirty = true }
+
+/// A burst was merged, or could not be.
+pub fn App.merged(mut a: App) { a.merging = 0; a.dirty = true }
+
+/// A photo or video was saved.
+pub fn App.saved(mut a: App, path: str) { a.last = path.clone(); a.dirty = true }
+
+pub fn App.set_thumb(mut a: App, side: u32, move pixels: Vec<u32>) {
+    a.thumb_side = side
+    a.thumb = move pixels
+    a.thumb_key += 1
+    a.dirty = true
+}
+
+/// Tells the user. Errors stay for ten seconds, because they often come while the user looks at
+/// the picture.
+pub fn App.error(mut a: App, text: str) {
+    a.effects.push(.Log(.Warn, text.clone()))
+    if a.last_error == text && a.now - a.last_error_at < TOAST { return }
+    a.last_error = text.clone()
+    a.last_error_at = a.now
+    a.toasts.push(text.clone())
+    a.toast_until = a.now + TOAST
+    a.toasting = Fade { on: true, since: a.now }
+    a.dirty = true
+}
+
+fn App.end_toast(mut a: App) {
+    let _ = a.toasts.try_pop()
+    a.toast_until = if a.toasts.is_empty() { 0 } else { a.now + TOAST }
+    a.toasting = Fade { on: true, since: a.now }
+    a.dirty = true
+}
+
+// ---- Pro
+
+/// Puts the slider where the value is.
+fn App.build_knob(mut a: App) {
+    let e = a.view.exposure
+    a.built = .Some(e)
+    a.dirty = true
+    let .Some(k) = a.knob else { return }
+    let n = a.stops(k)
+    let at: Option<u64> = .None
+    match k {
+        .Shutter => if e.pro.shutter is .Some(us) { for i in 0..n { if at is .None && a.shutter_stop(i) >= us { at = .Some(i) } } },
+        .Iso => if e.pro.gain is .Some(g) { let iso = omacam.metering.iso(g.to_f64(), e.base_iso); for i in 0..n { if at is .None && a.iso_stop(i) >= iso { at = .Some(i) } } },
+        .Focus => {
+            let r = e.caps.lens_position ?? (0.0, 1.0)
+            let v = e.pro.lens ?? r.0
+            a.slide = if r.1 > r.0 { ((v - r.0) / (r.1 - r.0)).to_f64() } else { 0.0 }
+            return
+        },
+        .White => return,
+    }
+    a.slide = if n > 1 { (at ?? n / 2).to_f64() / (n - 1).to_f64() } else { 0.0 }
+}
+
+fn App.shutter_stop(a: App, i: u64) -> i32 { let s = omacam.metering.shutter_stops(a.view.exposure.caps.exposure_time ?? (0, 0)); if i < s.len() { s[i] } else { 0 } }
+fn App.iso_stop(a: App, i: u64) -> u32 { let s = omacam.metering.iso_stops(a.view.exposure.base_iso, a.view.exposure.caps.gain ?? (0.0, 0.0)); if i < s.len() { s[i] } else { 0 } }
+
+/// How many places the slider has; the focus has a hundred steps.
+fn App.stops(a: App, k: Knob) -> u64 {
+    let e = a.view.exposure
+    match k {
+        .Shutter => if e.caps.exposure_time is .Some(r) { omacam.metering.shutter_stops(r).len() } else { 0 },
+        .Iso => if e.caps.gain is .Some(r) { omacam.metering.iso_stops(e.base_iso, r).len() } else { 0 },
+        .Focus => 101,
+        .White => 0,
+    }
+}
+
+/// Which of its places the slider is at.
+fn App.stop(a: App, k: Knob) -> u64 { let n = a.stops(k); if n < 2 { 0 } else { (a.slide * (n - 1).to_f64()).round().to_u64() } }
+
+fn App.offered(a: App, k: Knob) -> bool {
+    let c = a.view.exposure.caps
+    match k { .Shutter => c.manual_shutter(), .Iso => c.manual_gain(), .White => c.white_balance(), .Focus => c.lens_position is .Some(_) }
+}
+
+fn App.by_hand(a: App, k: Knob) -> bool {
+    let p = a.view.exposure.pro
+    match k { .Shutter => p.shutter is .Some(_), .Iso => p.gain is .Some(_), .White => p.white_balance is .Some(_), .Focus => p.lens is .Some(_) }
+}
+
+/// Opens the editor of one of the panel's values, or closes it.
+fn App.pick(mut a: App, k: Knob) {
+    a.knob = if a.knob == .Some(k) { .None } else { .Some(k) }
+    a.build_knob()
+}
+
+/// The slider's value, or back to automatic.
+fn App.turn_knob(mut a: App, on: bool) {
+    let .Some(k) = a.knob else { return }
+    let i = a.stop(k)
+    if on && a.stops(k) == 0 && k != .White { return }
+    match k {
+        .Shutter => a.c.set_shutter(if on { .Some(a.shutter_stop(i)) } else { .None }),
+        .Iso => a.c.set_iso(if on { .Some(a.iso_stop(i)) } else { .None }),
+        .White => if !on { a.c.set_white_balance(.None) },
+        .Focus => {
+            let r = a.view.exposure.caps.lens_position ?? (0.0, 1.0)
+            a.c.set_lens_position(if on { .Some(r.0 + (r.1 - r.0) * a.slide.to_f32()) } else { .None })
+        },
+    }
+    a.pro_changed(true)
+}
+
+pub fn App.set_shutter(mut a: App, us: Option<i32>) { a.c.set_shutter(us); a.pro_changed(false) }
+
+/// `here`: by the panel, whose slider stays where the finger is.
+fn App.pro_changed(mut a: App, here: bool) {
+    if here { a.built = .Some(a.c.view().exposure) }
+    a.apply()
+    a.dirty = true
+    if !a.settings.keep_pro || !a.ready { return }
+    let p = a.view.exposure.pro
+    a.settings.pro = omacam.settings.SavedPro {
+        shutter_us: p.shutter,
+        iso: match p.gain { .Some(g) => .Some(omacam.metering.iso(g.to_f64(), a.view.exposure.base_iso)), .None => .None },
+        // The panel sets presets; gains are only what they become.
+        white_balance: if p.white_balance is .Some(.Gains(_, _)) { .None } else { p.white_balance },
+        focus: p.lens,
+    }
+    a.effects.push(.Store)
+}
+
+/// Puts the values of the last time back.
+fn App.restore_pro(mut a: App) {
+    let p = a.settings.pro
+    a.c.set_shutter(p.shutter_us)
+    a.c.set_iso(p.iso)
+    a.c.set_lens_position(p.focus)
+    a.c.set_white_balance(p.white_balance)
+}
+
+// ---- the clock
+
+/// When something is due by itself; 0 for never.
+pub fn App.next_tick(a: App) -> i64 {
+    let first: i64 = 0
+    let waiting = if a.waiting_since != 0 && a.waiting == .Looking { a.waiting_since + NO_CAMERAS_AFTER } else { 0 }
+    let pressed = if a.press.on && !a.press.held && (a.press.act == .None || a.press.act == .Less || a.press.act == .More) { a.press.due } else { 0 }
+    for at in [
+        if a.ready { a.c.next_tick() } else { 0 }, waiting, a.unfocused_at, a.countdown_at, a.zoom_until, a.ev_until, a.flash_until,
+        if a.toasts.is_empty() { 0 } else { a.toast_until }, if a.recording != 0 { a.recording + ((a.now - a.recording) / (1000 * MS) + 1) * 1000 * MS } else { 0 }, pressed, a.tip_at, a.wake,
+    ] { if at > 0 && (first == 0 || at < first) { first = at } }
+    first
+}
+
+/// Does what is due.
+pub fn App.tick(mut a: App) {
+    let now = a.now
+    if a.ready && a.c.next_tick() != 0 && now >= a.c.next_tick() { a.c.tick(now); a.apply() }
+    if a.waiting == .Looking && a.waiting_since != 0 && now - a.waiting_since >= NO_CAMERAS_AFTER { a.waiting = .Nothing; a.dirty = true }
+    if a.unfocused_at != 0 && now >= a.unfocused_at {
+        a.unfocused_at = 0
+        a.log("unfocused for a while: releasing the cameras")
+        a.set_suspended(true)
+    }
+    if a.countdown_at != 0 && now >= a.countdown_at {
+        a.countdown -= 1
+        a.countdown_at = if a.countdown > 0 { a.countdown_at + 1000 * MS } else { 0 }
+        a.dirty = true
+        if a.countdown == 0 { a.take_photo() }
+    }
+    if a.zoom_until != 0 && now >= a.zoom_until {
+        // Not under a finger.
+        if a.press.on && a.press.act == .Zoom { a.zoom_until = now + HIDE_AFTER } else { a.zoom_until = 0; a.zooming.set(false, now); a.dirty = true }
+    }
+    if a.ev_until != 0 && now >= a.ev_until { a.ev_until = 0; a.dirty = true }
+    if a.flash_until != 0 && now >= a.flash_until { a.flash_until = 0; a.dirty = true }
+    if !a.toasts.is_empty() && now >= a.toast_until { a.end_toast() }
+    if a.recording != 0 && (now - a.recording) / (1000 * MS) != a.shown_second { a.dirty = true }
+    if a.wake != 0 && now >= a.wake { a.wake = 0; a.dirty = true }
+    a.tick_press()
+}
+
+// ---- for the log
+
+pub fn App.state_line(a: App) -> str {
+    let v = a.view
+    let line = "state lens=${a.c.lens_name()} zoom=${decimal(v.zoom)} size=${a.size.text()} fps=\"${std.text.fmt_f64_fixed_ties_even(a.fps, 1)}\""
+    if v.last_switch is .Some(ns) { line.push(" switch_ms=${ns / MS}") }
+    line.push(" switching=${v.switching} capturing=${v.capturing}")
+    if a.luma is .Some(l) { line.push(" luma=\"${std.text.fmt_f64_fixed_ties_even(l, 0)}\"") }
+    if a.ae.0 is .Some(us) { line.push(" exposure_us=$us") }
+    if a.ae.1 is .Some(g) { line.push(" gain=${decimal(g.to_f64())}") }
+    line
+}
+
+/// At least one digit after the point.
+fn decimal(v: f64) -> str { let s = "$v"; if s.contains(".") || s.contains("e") { s } else { "$s.0" } }
+
+/// `.5×`, `1×`, `3.2×`.
+pub fn format_zoom(z: f64) -> str {
+    let r = (z * 10.0).round() / 10.0
+    if r < 1.0 { return "${fraction(r)}×" }
+    if (r - r.round()).abs() < 0.05 { "${r.round().to_i64()}×" } else { "${std.text.fmt_f64_fixed_ties_even(r, 1)}×" }
+}
+
+/// What is on a zoom button that isn't the active one.
+pub fn preset_label(z: f64) -> str { if z < 1.0 { fraction((z * 10.0).round() / 10.0) } else { "${z.round().to_i64()}" } }
+
+/// One decimal, without the nought before the point: the full ultrawide (0.45) reads `.5`.
+fn fraction(r: f64) -> str { let s = std.text.fmt_f64_fixed_ties_even(r, 1); if s.starts_with("0") { s[1..s.len()].clone() } else { s } }
+
+/// `0:07`, `12:34`, `1:02:03`.
+pub fn elapsed(ns: i64) -> str {
+    let s = ns / (1000 * MS)
+    if s >= 3600 { "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}" } else { "${s / 60}:${two(s % 60)}" }
+}
+
+priv fn two(v: i64) -> str { if v < 10 { "0$v" } else { "$v" } }

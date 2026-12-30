@@ -1,0 +1,41 @@
+namespace omacam.field
+
+priv fn press(sym: u32, text: u32 = 0, shift: bool = false, ctrl: bool = false) -> omacam.keyboard.Stroke { omacam.keyboard.stroke(sym, text, shift, ctrl) }
+
+test "typing, moving and deleting" {
+    let f = none()
+    let keys: Vec<u32> = ['/', 'a', 'b']
+    for c in keys { let _ = f.key(press(c, c), false) }
+    assert f.text == "/ab" && f.cursor == 3
+    let _ = f.key(press(LEFT), false)
+    let _ = f.key(press(BACKSPACE), false)
+    assert f.text == "/b" && f.cursor == 1
+    let _ = f.key(press(DELETE), false)
+    assert f.text == "/"
+    assert f.key(press(0xff0d, 13), false) is .Nothing
+}
+
+test "a selection is replaced, copied and cut" {
+    let f = of("/home/me/Pictures")
+    assert f.range() == (0, 17)
+    assert f.key(press('c', 'c', false, true), false) is .Copy(all) && all == "/home/me/Pictures"
+    let _ = f.key(press('x', 'x'), false)
+    assert f.text == "x"
+    f = of("/home/me/Pictures")
+    let _ = f.key(press(END), false)
+    let _ = f.key(press(LEFT, 0, true, true), false)
+    assert f.range() == (9, 17)
+    assert f.key(press('x', 'x', false, true), false) is .Copy(some) && some == "Pictures"
+    assert f.text == "/home/me/"
+    assert f.key(press('v', 'v', false, true), false) is .Paste
+}
+
+test "an input method takes away what it replaces" {
+    let f = of("héllo")
+    f.cursor = 6
+    f.anchor = 6
+    f.put("y", 3, 0)
+    assert f.text == "héy"
+    f.put("a\nb", 0, 0)
+    assert f.text == "héya b"
+}

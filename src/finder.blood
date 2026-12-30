@@ -1,0 +1,197 @@
+/// The viewfinder's geometry: where a camera's frame goes on the window, and which part of it.
+///
+/// The picture is the lens's whole field of view (its still mode's); a preview mode that covers
+/// less of it is drawn at its true size inside it, so every lens frames the scene alike and a
+/// lens switch doesn't jump. The picture is fitted inside the viewfinder, so that the whole of it
+/// shows, as the photo will.
+namespace omacam.finder
+
+/// The area of the picture in the window, and what of the frame shows there.
+@derive(Copy, Eq)
+pub struct Place {
+    /// The picture's edges, on whole pixels.
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub w: i32 = 0,
+    pub h: i32 = 0,
+    /// The frame's part of that, and where in the buffer it comes from.
+    pub spot: omacam.wayland.Spot = omacam.wayland.Spot {},
+    /// The part of the upright frame that shows, 0 to 1.
+    pub left: f64 = 0.0,
+    pub top: f64 = 0.0,
+    pub right: f64 = 1.0,
+    pub bottom: f64 = 1.0,
+}
+
+/// The upright size of a frame, and of the picture it covers part of.
+pub fn sizes(t: omacam.framing.Transform, frame: omacam.backend.Size) -> ((f64, f64), (f64, f64)) {
+    let up = omacam.framing.upright_pair((frame.width.to_f64(), frame.height.to_f64()), t.rotation)
+    (up, (up.0 / share(t.coverage.0), up.1 / share(t.coverage.1)))
+}
+
+priv fn share(c: f64) -> f64 { if std.f64.is_finite(c) && c > 0.0 { std.f64.min(c, 1.0) } else { 1.0 } }
+
+/// Where something of `size` lands in `room` with `inset` pixels of controls at the bottom.
+pub fn fit(size: (f64, f64), room: (f64, f64), inset: f64) -> omacam.canvas.Box {
+    if size.0 <= 0.0 || size.1 <= 0.0 || room.0 <= 0.0 || room.1 <= 0.0 { return omacam.canvas.box(0.0, 0.0, 0.0, 0.0) }
+    let s = std.f64.min(room.0 / size.0, room.1 / size.1)
+    let w = size.0 * s
+    let h = size.1 * s
+    let above = std.f64.max(room.1 - inset, 0.0)
+    // Too tall for the space above the controls: start at the top.
+    omacam.canvas.box((room.0 - w) / 2.0, if h <= above { (above - h) / 2.0 } else { 0.0 }, w, h)
+}
+
+/// The largest centred part of an upright picture with that shape (width over height).
+pub fn crop_to_aspect(size: (f64, f64), aspect: Option<f64>) -> (f64, f64) {
+    let .Some(a) = aspect else { return size }
+    if !std.f64.is_finite(a) || a <= 0.0 { return size }
+    if size.0 / size.1 > a { (size.1 * a, size.1) } else { (size.0, size.0 / a) }
+}
+
+/// A point of the whole upright picture to the shown part of it, both 0 to 1.
+pub fn picture_to_shown(u: f64, v: f64, whole: (f64, f64), shown: (f64, f64)) -> (f64, f64) {
+    (0.5 + (u - 0.5) * whole.0 / shown.0, 0.5 + (v - 0.5) * whole.1 / shown.1)
+}
+
+/// Where a point of the whole upright picture is in the viewfinder.
+pub fn picture_to_view(u: f64, v: f64, room: (f64, f64), whole: (f64, f64), aspect: Option<f64>) -> (f64, f64) {
+    let shown = crop_to_aspect(whole, aspect)
+    let r = fit(shown, room, 0.0)
+    let p = picture_to_shown(u, v, whole, shown)
+    (r.x + r.w * p.0, r.y + r.h * p.1)
+}
+
+/// A point of the viewfinder to the whole upright picture (0 to 1), if the picture is there.
+pub fn view_to_picture(x: f64, y: f64, room: (f64, f64), whole: (f64, f64), aspect: Option<f64>) -> Option<(f64, f64)> {
+    let shown = crop_to_aspect(whole, aspect)
+    let r = fit(shown, room, 0.0)
+    if r.w <= 0.0 || x < r.x || y < r.y || x > r.right() || y > r.bottom() { return .None }
+    .Some((0.5 + ((x - r.x) / r.w - 0.5) * shown.0 / whole.0, 0.5 + ((y - r.y) / r.h - 0.5) * shown.1 / whole.1))
+}
+
+/// Places a frame: zoomed about the view's centre, at the size its coverage of the picture gives
+/// it. `part` is what there is of the upright, mirrored frame, in its pixels (x, y, width,
+/// height).
+pub fn place(t: omacam.framing.Transform, frame: omacam.backend.Size, part: (u32, u32, u32, u32), room: (f64, f64), aspect: Option<f64>) -> Place {
+    let (up, whole) = sizes(t, frame)
+    let shown = crop_to_aspect(whole, aspect)
+    let r = fit(shown, room, 0.0)
+    let out = Place {}
+    if r.w <= 0.0 { return out }
+    out.x = r.x.round().to_i32()
+    out.y = r.y.round().to_i32()
+    out.w = r.right().round().to_i32() - out.x
+    out.h = r.bottom().round().to_i32() - out.y
+    // Pixels of screen for one of the frame, and the frame's corner on the screen.
+    let k = r.w / shown.0 * std.f64.max(t.scale, 1.0)
+    let fx = r.x + r.w / 2.0 - (t.center.0 - 0.5) * whole.0 * k - up.0 * k / 2.0
+    let fy = r.y + r.h / 2.0 - (t.center.1 - 0.5) * whole.1 * k - up.1 * k / 2.0
+    out.left = std.num.clamp((r.x - fx) / k / up.0, 0.0, 1.0)
+    out.top = std.num.clamp((r.y - fy) / k / up.1, 0.0, 1.0)
+    out.right = std.num.clamp((r.right() - fx) / k / up.0, 0.0, 1.0)
+    out.bottom = std.num.clamp((r.bottom() - fy) / k / up.1, 0.0, 1.0)
+    let (x, w, left, wide) = along(out.x, out.w, fx + part.0.to_f64() * k, part.2.to_f64(), k)
+    let (y, h, top, high) = along(out.y, out.h, fy + part.1.to_f64() * k, part.3.to_f64(), k)
+    if w > 0 && h > 0 { out.spot = omacam.wayland.Spot { x, y, w, h, left, top, wide, high } }
+    out
+}
+
+/// One direction: the whole pixels of a stretch of screen that `n` source pixels from `from` on
+/// reach, and what of the source shows there.
+priv fn along(at: i32, len: i32, from: f64, n: f64, k: f64) -> (i32, i32, f64, f64) {
+    // A gap of less than half a pixel is none.
+    let a = std.num.max(at, (from + 0.001).round().to_i32())
+    let b = std.num.min(at + len, (from + n * k - 0.001).round().to_i32())
+    if b <= a { return (at, 0, 0.0, 0.0) }
+    let first = std.num.clamp((a.to_f64() - from) / k, 0.0, n)
+    let last = std.num.clamp((b.to_f64() - from) / k, 0.0, n)
+    (a, b - a, first, last - first)
+}
+
+/// The part of the frame to ask the camera's thread for: what shows, and some around it for the
+/// zoom to move in before the next frame is there.
+pub fn wanted(p: Place, mut v: omacam.backend.View) {
+    let mx = (p.right - p.left) * 0.08
+    let my = (p.bottom - p.top) * 0.08
+    v.left = std.f64.max(p.left - mx, 0.0).to_f32()
+    v.top = std.f64.max(p.top - my, 0.0).to_f32()
+    v.right = std.f64.min(p.right + mx, 1.0).to_f32()
+    v.bottom = std.f64.min(p.bottom + my, 1.0).to_f32()
+}
+
+@inline
+fn luma(p: u32) -> f64 { 0.114 * (p & 255).to_f64() + 0.587 * (p >> 8 & 255).to_f64() + 0.299 * (p >> 16 & 255).to_f64() }
+
+/// The mean brightness (0 to 255) of a frame, from every 16th pixel of every 16th row.
+pub fn mean_luma(px: [u32], s: omacam.backend.Shown) -> Option<f64> {
+    let sum = 0.0
+    let n: u32 = 0
+    let y: u32 = 0
+    while y < s.height {
+        let x: u32 = 0
+        while x < s.width {
+            let at = (y * s.stride + x).to_u64()
+            if at < px.len() { sum += luma(px[at]); n += 1 }
+            x += 16
+        }
+        y += 16
+    }
+    if n > 0 { .Some(sum / n.to_f64()) } else { .None }
+}
+
+/// Middle grey, for where there is nothing to look at.
+priv const MID_LUMA: f64 = 118.0
+
+/// The mean brightness of the square around a point of the upright frame (0 to 1), `size` of its
+/// shorter side across.
+pub fn region_luma(px: [u32], s: omacam.backend.Shown, x: f64, y: f64, size: f64) -> f64 {
+    let w = s.upright.width
+    let h = s.upright.height
+    if w == 0 || h == 0 { return MID_LUMA }
+    let half = std.f64.max(std.num.min(w, h).to_f64() * size / 2.0, 1.0)
+    let cx = x * w.to_f64()
+    let cy = y * h.to_f64()
+    let x0 = std.f64.max(cx - half, 0.0).to_u32()
+    let x1 = std.num.min(std.f64.max(cx + half, 0.0).to_u32(), w - 1)
+    let y0 = std.f64.max(cy - half, 0.0).to_u32()
+    let y1 = std.num.min(std.f64.max(cy + half, 0.0).to_u32(), h - 1)
+    if x1 < x0 || y1 < y0 { return MID_LUMA }
+    let step = std.num.max((x1 - x0) / 32, 1)
+    let sum = 0.0
+    let n: u32 = 0
+    let yy = y0
+    while yy <= y1 {
+        let xx = x0
+        while xx <= x1 {
+            if xx >= s.x && yy >= s.y && xx < s.x + s.width && yy < s.y + s.height {
+                let at = ((yy - s.y) * s.stride + xx - s.x).to_u64()
+                if at < px.len() { sum += luma(px[at]); n += 1 }
+            }
+            xx += step
+        }
+        yy += step
+    }
+    if n == 0 { MID_LUMA } else { sum / n.to_f64() }
+}
+
+/// How often each brightness comes, from every 8th pixel of every 8th row, in 32 steps; the most
+/// frequent is 1.
+pub fn histogram(px: [u32], s: omacam.backend.Shown) -> Vec<f32> {
+    let counts: Vec<u32> = Vec.filled(32, 0)
+    let y: u32 = 0
+    while y < s.height {
+        let x: u32 = 0
+        while x < s.width {
+            let at = (y * s.stride + x).to_u64()
+            if at < px.len() { counts[std.num.min((luma(px[at]) / 8.0).to_u64(), 31)] += 1 }
+            x += 8
+        }
+        y += 8
+    }
+    let most: u32 = 1
+    for c in counts { most = std.num.max(most, c) }
+    let out: Vec<f32> = []
+    for c in counts { out.push(c.to_f32() / most.to_f32()) }
+    out
+}

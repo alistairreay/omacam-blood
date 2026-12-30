@@ -1,0 +1,441 @@
+/// Fingers, the mouse and the keys.
+namespace omacam.app
+
+/// A finger on the window, or the mouse (-1) while its button is down.
+@derive(Copy)
+struct Finger {
+    id: i32,
+    x: f64,
+    y: f64,
+    /// It came down on the picture.
+    picture: bool,
+}
+
+/// What the first finger does.
+@derive(Copy)
+struct Press {
+    on: bool = false,
+    id: i32 = 0,
+    act: Act = .None,
+    picture: bool = false,
+    x0: f64 = 0.0,
+    y0: f64 = 0.0,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    since: i64 = 0,
+    /// When holding it still means something.
+    due: i64 = 0,
+    /// It left the place where it came down.
+    moved: bool = false,
+    /// Holding it did something; letting go does nothing more.
+    held: bool = false,
+    /// It drags the zoom, or scrolls the settings, from there.
+    drags: bool = false,
+    base: f64 = 0.0,
+    pulled: f64 = 0.0,
+    /// How fast it moves down, in pixels a millisecond, and when that was.
+    speed: f64 = 0.0,
+    at: i64 = 0,
+}
+
+/// A finger that moves less than this stays where it is.
+const SLOP: f64 = 10.0
+/// A tap is over in this time, and another within it is a double tap.
+const TAP: i64 = 400 * MS
+const LONG: i64 = 500 * MS
+
+/// What is there; `.None` with `false` when there is nothing or it is switched off.
+fn App.hit(a: App, x: f64, y: f64) -> Option<Hit> {
+    let i = a.hits.len()
+    while i > 0 {
+        i -= 1
+        if a.hits[i].area.has(x, y) { return .Some(a.hits[i]) }
+    }
+    .None
+}
+
+pub fn App.pointer_down(mut a: App, id: i32, x: f64, y: f64) {
+    a.keys = false
+    a.tip_at = 0
+    if a.tip_for != .None { a.tip_for = .None; a.dirty = true }
+    let hit = a.hit(x, y)
+    let picture = hit is .None && y < a.finder().1
+    a.fingers.push(Finger { id, x, y, picture })
+    if a.fingers.len() == 2 && a.fingers[0].picture && a.fingers[1].picture {
+        a.press.on = false
+        a.pinch = .Some((a.view.zoom, a.spread()))
+        return
+    }
+    if a.press.on || a.pinch is .Some(_) { return }
+    let act: Act = match hit { .Some(h) => if h.on { h.act } else { .None }, .None => .None }
+    a.press = Press { on: true, id, act, picture, x0: x, y0: y, x, y, since: a.now, due: a.now + LONG, at: a.now }
+    if a.editing && act != .Entry && act != .Apply { a.end_editing() }
+    a.flung = 0.0
+    match act {
+        .Zoom | .Ev | .Slide => a.drag_to(x, y),
+        .Less => { a.press.due = a.now + TAP; a.step_quality(-1) },
+        .More => { a.press.due = a.now + TAP; a.step_quality(1) },
+        .Entry => a.place_cursor(x, false),
+        _ => {},
+    }
+    a.dirty = true
+}
+
+/// How far the first two fingers are apart.
+priv fn App.spread(a: App) -> f64 {
+    let p = a.fingers[0]
+    let q = a.fingers[1]
+    std.f64.max(std.f64.sqrt((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)), 1.0)
+}
+
+pub fn App.pointer_move(mut a: App, id: i32, x: f64, y: f64) {
+    if id < 0 { a.hovered(x, y) }
+    for i in 0..a.fingers.len() { if a.fingers[i].id == id { a.fingers[i].x = x; a.fingers[i].y = y } }
+    if a.pinch is .Some(p) {
+        if a.fingers.len() >= 2 { a.zoom_to(p.0 * a.spread() / p.1, .Gesture) }
+        return
+    }
+    if !a.press.on || a.press.id != id { return }
+    let p = a.press
+    let dt = (a.now - p.at).to_f64() / 1e6
+    if dt > 0.0 {
+        // Recent movement counts most.
+        a.press.speed = p.speed * 0.4 + (y - p.y) / dt * 0.6
+        a.press.at = a.now
+    }
+    a.press.x = x
+    a.press.y = y
+    if !p.moved && ((x - p.x0).abs() > SLOP || (y - p.y0).abs() > SLOP) { a.press.moved = true; a.dirty = true }
+    match p.act {
+        .Zoom | .Ev | .Slide => a.drag_to(x, y),
+        .Entry => if p.moved && !a.press.drags { a.place_cursor(x, true) },
+        .Pills | .Pill(_) => {
+            // Drag sideways across the buttons to zoom smoothly, like the slider.
+            if !p.drags {
+                if (x - p.x0).abs() < 12.0 { return }
+                a.press.drags = true
+                a.press.base = a.c.slider_position()
+            }
+            a.zoom_to(a.c.zoom_for_slider(std.num.clamp(a.press.base + (x - p.x0) / 360.0, 0.0, 1.0)), .Gesture)
+            return
+        },
+        _ => {},
+    }
+    if a.sheet && p.act != .Entry && p.act != .Shade && p.act != .Dismiss && !(p.act is .Choice(_)) {
+        if !p.drags {
+            if (y - p.y0).abs() < SLOP || !(a.press.moved) { return }
+            a.press.drags = true
+            a.press.base = a.scroll + (y - p.y0)
+        }
+        if a.narrow() && p.y0 < a.sheet_at.1 - a.pulled + HEAD { a.pulled = std.f64.max(y - p.y0, 0.0); a.dirty = true; return }
+        let to = a.press.base - (y - p.y0)
+        a.scroll = std.num.clamp(to, 0.0, a.most_scroll())
+        // Beyond the top, or by its head: the sheet itself comes down.
+        a.pulled = if a.narrow() { std.f64.max(-to, 0.0) } else { 0.0 }
+        a.dirty = true
+    }
+}
+
+pub fn App.pointer_up(mut a: App, id: i32) {
+    let i: u64 = 0
+    while i < a.fingers.len() { if a.fingers[i].id == id { let _ = a.fingers.try_remove(i) } else { i += 1 } }
+    if a.pinch is .Some(_) {
+        if a.fingers.len() < 2 { a.pinch = .None; a.zoom_released() }
+        return
+    }
+    if !a.press.on || a.press.id != id { return }
+    let p = a.press
+    a.press.on = false
+    a.dirty = true
+    if p.drags {
+        match p.act {
+            .Pills | .Pill(_) => a.zoom_released(),
+            _ => {
+                if a.pulled > 0.0 {
+                    if a.pulled > 120.0 || p.speed > 0.5 { a.close_sheet() }
+                } else if a.now - p.at < 60 * MS { a.flung = -p.speed; a.flung_at = a.now }
+            },
+        }
+        return
+    }
+    if p.held { return }
+    if p.picture {
+        // Only a short, still touch is a tap; the second of a double tap is none.
+        let near = (p.x - a.tapped_x).abs() < 40.0 && (p.y - a.tapped_y).abs() < 40.0
+        let again = a.tapped_at != 0 && p.since - a.tapped_at < TAP && near
+        a.tapped_at = p.since
+        a.tapped_x = p.x
+        a.tapped_y = p.y
+        if p.moved || again || a.now - p.since >= TAP { return }
+        if a.picture_point(p.x, p.y) is .Some(at) { a.effects.push(.Tap { u: at.0, v: at.1 }) }
+        return
+    }
+    if p.act == .None || p.act == .Less || p.act == .More || p.act == .Entry { return }
+    if a.hit(p.x, p.y) is .Some(h) && h.act == p.act { a.do(p.act) }
+}
+
+pub fn App.pointer_cancel(mut a: App) {
+    a.fingers.clear()
+    if a.pinch is .Some(_) { a.pinch = .None; a.zoom_released() }
+    if a.press.on { a.press.on = false; a.pulled = 0.0; a.dirty = true }
+}
+
+/// Two fingers on a touchpad.
+pub fn App.pinch_begin(mut a: App) { if !a.sheet { a.pinch = .Some((a.view.zoom, 1.0)) } }
+pub fn App.pinch_by(mut a: App, scale: f64) { if a.pinch is .Some(p) && a.fingers.is_empty() { a.zoom_to(p.0 * scale, .Gesture) } }
+pub fn App.pinch_end(mut a: App) { if a.pinch is .Some(_) && a.fingers.is_empty() { a.pinch = .None; a.zoom_released() } }
+
+/// The first finger held still.
+fn App.tick_press(mut a: App) {
+    if a.tip_at != 0 && a.now >= a.tip_at { a.tip_at = 0; a.tip_for = a.under(); a.dirty = true }
+    if !a.press.on || a.press.held || a.now < a.press.due { return }
+    let p = a.press
+    if p.act == .Less || p.act == .More {
+        a.press.due = a.now + 60 * MS
+        a.step_quality(if p.act == .Less { -1 } else { 1 })
+        return
+    }
+    if !p.picture || p.moved { return }
+    a.press.held = true
+    // A long press on the picture: AE/AF lock.
+    if a.picture_point(p.x, p.y) is .Some(_) { a.lock() }
+}
+
+// ---- the mouse
+
+priv fn App.hovered(mut a: App, x: f64, y: f64) {
+    let before = a.under()
+    a.hover = .Some((x, y))
+    let now = a.under()
+    a.hover_text = now == .Entry
+    if now == before { return }
+    a.tip_for = .None
+    a.tip_at = if tip(a, now).is_empty() { 0 } else { a.now + LONG }
+    a.dirty = true
+}
+
+/// What the mouse is on.
+fn App.under(a: App) -> Act {
+    let .Some(at) = a.hover else { return .None }
+    match a.hit(at.0, at.1) { .Some(h) => h.act, .None => .None }
+}
+
+pub fn App.pointer_leave(mut a: App) {
+    a.hover = .None
+    a.tip_at = 0
+    a.tip_for = .None
+    a.dirty = true
+}
+
+pub fn App.wheel(mut a: App, dx: f64, dy: f64, notches: bool) {
+    let by = if dy != 0.0 { dy } else { dx }
+    if a.sheet {
+        if a.choosing is .Some(_) { return }
+        if a.under() == .Less || a.under() == .More { a.step_quality(if by > 0.0 { -1 } else { 1 }); return }
+        a.scroll = std.num.clamp(a.scroll + dy * (if notches { 60.0 } else { 1.0 }), 0.0, a.most_scroll())
+        a.dirty = true
+        return
+    }
+    let step = if notches { by } else { by / 20.0 }
+    match a.under() {
+        .Zoom => a.nudge(.Zoom, -step),
+        .Ev => a.nudge(.Ev, -step),
+        .Slide => a.nudge(.Slide, -step),
+        _ => {},
+    }
+}
+
+// ---- sliders
+
+/// Moves the slider under the finger to it.
+priv fn App.drag_to(mut a: App, x: f64, y: f64) {
+    for h in a.hits.clone() {
+        if h.act != a.press.act { continue }
+        let b = h.area
+        if h.act == .Ev { a.slide_to(.Ev, 1.0 - (y - b.y - KNOB) / (b.h - 2.0 * KNOB)) } else { a.slide_to(h.act, (x - b.x - KNOB) / (b.w - 2.0 * KNOB)) }
+        return
+    }
+}
+
+priv fn App.slide_to(mut a: App, which: Act, position: f64) {
+    let p = std.num.clamp(position, 0.0, 1.0)
+    match which {
+        .Zoom => a.zoom_to(a.c.zoom_for_slider(p), .Gesture),
+        .Ev => a.set_ev((p * 40.0).round() / 10.0 - 2.0),
+        .Slide => {
+            let .Some(k) = a.knob else { return }
+            let n = a.stops(k)
+            if n < 2 { return }
+            let to = (p * (n - 1).to_f64()).round() / (n - 1).to_f64()
+            if to == a.slide && a.by_hand(k) { return }
+            a.slide = to
+            a.turn_knob(true)
+        },
+        _ => {},
+    }
+}
+
+/// Moves a slider by steps.
+priv fn App.nudge(mut a: App, which: Act, by: f64) {
+    match which {
+        .Zoom => a.zoom_to(a.c.zoom_for_slider(std.num.clamp(a.c.slider_position() + by * 0.02, 0.0, 1.0)), .Gesture),
+        .Ev => a.set_ev(std.num.clamp(a.view.exposure.ev_user.to_f64() + by * 0.1, -2.0, 2.0)),
+        .Slide => if a.knob is .Some(k) && a.stops(k) > 1 { a.slide_to(.Slide, a.slide + by / (a.stops(k) - 1).to_f64()) },
+        _ => {},
+    }
+}
+
+// ---- what a control does
+
+pub fn App.do(mut a: App, act: Act) {
+    a.dirty = true
+    match act {
+        .Shutter => a.press_shutter(),
+        .Flip => a.flip(),
+        .Last => if !a.last.is_empty() { a.effects.push(.Open(a.last.clone())) },
+        .Gear => a.open_sheet(),
+        .Close => a.effects.push(.Close),
+        .Hdr => a.set_hdr(!a.settings.hdr),
+        .Fps => a.set_fps(if a.view.video_fps >= 60 { 30 } else { 60 }),
+        .Night | .Photo | .Video => a.set_mode(act),
+        .Pro => a.set_pro(!a.pro),
+        .Pill(n) => a.zoom_to(a.view.presets[n.to_u64()], .Preset),
+        .Toast => a.end_toast(),
+        .Chip(k) => a.pick(k),
+        .Histogram => { a.histogram = !a.histogram; a.bins = [] },
+        .Auto => if a.knob is .Some(k) { a.turn_knob(!a.by_hand(k)) },
+        .Preset(n) => { a.c.set_white_balance(.Some(.Preset(omacam.backend.PRESETS[n.to_u64()]))); a.pro_changed(true) },
+        .AllAuto => { a.c.reset_exposure(); a.pro_changed(false) },
+        _ => a.do_setting(act),
+    }
+}
+
+/// The words that come up when the mouse rests on something.
+fn tip(a: App, act: Act) -> str {
+    let not_offered = "This camera doesn't offer it (yet)"
+    match act {
+        .Shutter => if a.video() { if a.recording != 0 { "Stop recording" } else { "Record" } } else if a.night { "Take a Night photo" } else { "Take a photo" },
+        .Flip => "Switch camera",
+        .Last => "Last photo",
+        .Gear => "Settings",
+        .Hdr => "Merge a burst to keep highlights and shadows",
+        .Fps => "Record at 60 frames per second",
+        .Night => "A burst merged into one clean photo: hold still",
+        .Video => if a.can_record { "" } else { "GStreamer didn't start" },
+        .Pro => "Shutter, ISO, white balance and focus",
+        .Pill(n) => format_zoom(a.view.presets[n.to_u64()]),
+        .Chip(k) => if a.offered(k) { "" } else { not_offered },
+        .Histogram => "Histogram",
+        .Auto => "Automatic",
+        .Slide => if a.knob == .Some(.Focus) { "Far ← → near" } else { "" },
+        .Preset(n) => omacam.backend.PRESETS[n.to_u64()].label(),
+        .LowLight => "Too dark for the telephoto: the main camera shows this zoom",
+        _ => "",
+    }
+}
+
+// ---- keys
+
+const ESCAPE: u32 = 0xff1b
+const RETURN: u32 = 0xff0d
+const ENTER: u32 = 0xff8d
+const TAB: u32 = 0xff09
+const BACK_TAB: u32 = 0xfe20
+const LEFT: u32 = 0xff51
+const UP: u32 = 0xff52
+const RIGHT: u32 = 0xff53
+const DOWN: u32 = 0xff54
+const VOLUME_DOWN: u32 = 0x1008ff11
+const VOLUME_UP: u32 = 0x1008ff13
+
+/// What Escape does while no settings are open.
+@derive(Copy, Eq)
+pub enum Leaving { Ignore, ClosePro, CloseWindow, GoHome }
+
+pub fn leaving(recording: bool, capturing: bool, pro: bool, cameras: bool) -> Leaving {
+    if recording || capturing { .Ignore } else if pro { .ClosePro } else if !cameras { .CloseWindow } else { .GoHome }
+}
+
+pub fn App.key(mut a: App, s: omacam.keyboard.Stroke) {
+    a.dirty = true
+    if s.sym == ESCAPE {
+        if a.choosing is .Some(_) { a.choosing = .None; return }
+        if a.editing { a.end_editing(); return }
+        if a.sheet { a.close_sheet(); return }
+        match leaving(a.recording != 0, a.ready && a.view.capturing, a.pro, a.ready && a.c.has_cameras()) {
+            .Ignore => {},
+            .ClosePro => a.set_pro(false),
+            .CloseWindow => a.effects.push(.Close),
+            .GoHome => a.effects.push(.Home),
+        }
+        return
+    }
+    if s.sym == VOLUME_DOWN || s.sym == VOLUME_UP {
+        if a.settings.volume_shutter { a.press_shutter() }
+        return
+    }
+    if s.ctrl && (s.sym == 'c' || s.sym == 'C') && !a.editing {
+        match a.picked { .Some(.Version) => a.effects.push(.Copy("omacam $VERSION")), .Some(.License) => a.effects.push(.Copy("GPL-3.0-or-later")), .Some(_) => a.effects.push(.Copy("Theme support adapted from gliff by Kevin McConnell (MIT)")), .None => {} }
+        return
+    }
+    if s.sym == TAB || s.sym == BACK_TAB { a.move_focus(s.shift || s.sym == BACK_TAB); return }
+    if a.editing {
+        if s.sym == RETURN || s.sym == ENTER { a.apply_folder(); return }
+        a.typed_at = a.now
+        match a.folder.key(s, a.rtl) { .Copy(text) => a.effects.push(.Copy(text)), .Paste => a.effects.push(.Paste), _ => {} }
+        return
+    }
+    let by: f64 = if s.sym == RIGHT || s.sym == UP { 1.0 } else if s.sym == LEFT || s.sym == DOWN { -1.0 } else { 0.0 }
+    if by != 0.0 {
+        a.keys = true
+        match a.focus {
+            .Zoom | .Ev | .Slide => a.nudge(a.focus, by),
+            .Less | .More => a.step_quality(by.to_i32()),
+            _ => a.move_focus(by < 0.0 && s.sym == LEFT || s.sym == UP),
+        }
+        return
+    }
+    if (s.sym == RETURN || s.sym == ENTER || s.text == ' ') && a.focus != .None {
+        for h in a.hits.clone() { if h.act == a.focus && h.on { if h.act == .Less || h.act == .More { a.step_quality(if h.act == .Less { -1 } else { 1 }) } else { a.do(h.act) }; return } }
+    }
+}
+
+/// To the next control, or the one before.
+priv fn App.move_focus(mut a: App, back: bool) {
+    a.keys = true
+    a.dirty = true
+    if a.editing { a.end_editing() }
+    let stops: Vec<Act> = []
+    // What lies under the settings or a list has no part in it.
+    let from: u64 = 0
+    for i in 0..a.hits.len() { if a.hits[i].act == .Shade || a.hits[i].act == .Dismiss { from = i + 1 } }
+    for i in from..a.hits.len() {
+        let h = a.hits[i]
+        let passive = h.act == .None || h.act == .Sheet || h.act == .Pills || h.act == .LowLight
+        if h.on && !passive && !stops.contains(h.act) { stops.push(h.act) }
+    }
+    let n = stops.len()
+    if n == 0 { return }
+    let at: Option<u64> = .None
+    for i in 0..n { if stops[i] == a.focus { at = .Some(i) } }
+    a.focus = stops[match at { .Some(i) => if back { (i + n - 1) % n } else { (i + 1) % n }, .None => if back { n - 1 } else { 0 } }]
+    a.reveal(a.focus)
+}
+
+/// Text from an input method, or the clipboard.
+pub fn App.insert(mut a: App, text: str, before: u64, after: u64) {
+    if !a.editing { return }
+    a.folder.put(text, before, after)
+    a.typed_at = a.now
+    a.dirty = true
+}
+
+pub fn App.set_preedit(mut a: App, text: str, cursor: i32) {
+    if !a.editing { return }
+    a.folder.preedit = text.clone()
+    a.folder.preedit_at = cursor
+    a.dirty = true
+}
+
+/// Whether text is being typed.
+pub fn App.typing(a: App) -> bool { a.editing }

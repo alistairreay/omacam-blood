@@ -1,0 +1,523 @@
+/// The settings: a sheet from the bottom on a phone, a dialog in the middle of a wide window.
+namespace omacam.app
+
+const HEAD: f64 = 47.0
+const SMALL: f64 = 12.0
+
+fn App.open_sheet(mut a: App) {
+    a.sheet = true
+    a.sliding.set(true, a.now)
+    a.scroll = 0.0
+    a.pulled = 0.0
+    a.flung = 0.0
+    a.folder = omacam.field.of(a.folder_text())
+    a.folder.anchor = a.folder.cursor
+    a.dirty = true
+}
+
+/// For a script: the settings, open on a page, or shut.
+pub fn App.show_sheet(mut a: App, page: Option<u32>) {
+    if page is .Some(n) { if !a.sheet { a.open_sheet() }; a.page = n; a.scroll = 0.0 } else { a.close_sheet() }
+    a.dirty = true
+}
+
+fn App.close_sheet(mut a: App) {
+    a.editing = false
+    a.choosing = .None
+    a.picked = .None
+    a.sheet = false
+    a.sliding.set(false, a.now)
+    a.dirty = true
+}
+
+/// How dark everything below the settings is, 0 to 1.
+pub fn App.shading(a: App) -> f64 {
+    let ignored = false
+    a.sliding.at(a.now, 250, mut ignored)
+}
+
+fn App.narrow(a: App) -> bool { a.w < 600 }
+fn App.most_scroll(a: App) -> f64 { std.f64.max(a.room.0 - a.room.1, 0.0) }
+
+/// Goes on scrolling after a flick, and puts a sheet back that was pulled down too little.
+fn App.glide(mut a: App) {
+    let ms = std.f64.min((a.now - a.flung_at).to_f64() / 1e6, 50.0)
+    a.flung_at = a.now
+    if a.press.on { return }
+    if a.flung != 0.0 {
+        a.scroll += a.flung * ms
+        a.flung *= std.f64.exp(-ms / 325.0)
+        if a.scroll < 0.0 || a.scroll > a.most_scroll() || a.flung.abs() < 0.02 { a.flung = 0.0 } else { a.moving = true }
+        a.scroll = std.num.clamp(a.scroll, 0.0, a.most_scroll())
+    }
+    if a.pulled > 0.0 && a.sheet {
+        a.pulled *= std.f64.exp(-ms / 60.0)
+        if a.pulled < 1.0 { a.pulled = 0.0 } else { a.moving = true }
+    }
+}
+
+/// Scrolls so that a control can be seen.
+fn App.reveal(mut a: App, act: Act) {
+    if !a.sheet { return }
+    for h in a.hits.clone() {
+        if h.act != act { continue }
+        let top = a.sheet_at.1 + HEAD
+        if h.top < top + 8.0 { a.scroll -= top + 8.0 - h.top }
+        if h.bottom > top + a.room.1 - 8.0 { a.scroll += h.bottom - top - a.room.1 + 8.0 }
+        a.scroll = std.num.clamp(a.scroll, 0.0, a.most_scroll())
+        return
+    }
+}
+
+// ---- what they change
+
+fn App.folder_text(a: App) -> str { if a.settings.save_dir.is_empty() { a.photo_dir.clone() } else { a.settings.save_dir.clone() } }
+
+fn App.end_editing(mut a: App) { a.editing = false; a.folder.preedit = ""; a.dirty = true }
+
+fn App.apply_folder(mut a: App) {
+    let text: str = a.folder.text.trim().clone()
+    a.end_editing()
+    a.settings.save_dir = if text == a.photo_dir { "" } else { text }
+    a.folder = omacam.field.of(a.folder_text())
+    a.folder.anchor = a.folder.cursor
+    a.changed()
+}
+
+/// Saves the settings and tells the camera what they mean for it.
+fn App.changed(mut a: App) {
+    a.effects.push(.Store)
+    a.dirty = true
+    if !a.ready { return }
+    a.c.set_tap_to_focus(a.settings.tap_to_focus)
+    a.c.set_low_light(a.settings.low_light, a.now)
+    a.c.set_video_fps(a.settings.video_fps)
+    a.apply()
+}
+
+fn App.step_quality(mut a: App, by: i32) {
+    let to = std.num.clamp(a.settings.jpeg_quality.to_i32() + by, 50, 100).to_u32()
+    if to == a.settings.jpeg_quality { return }
+    a.settings.jpeg_quality = to
+    a.changed()
+}
+
+/// What a list offers, and which of it is chosen.
+fn App.choices(a: App, r: Row) -> (Vec<str>, u32) {
+    let all: Vec<str> = []
+    let at: u32 = 0
+    match r {
+        .Aspect => for v in omacam.settings.ASPECTS { if v == a.settings.aspect { at = all.len().to_u32() }; all.push(v.label()) },
+        .Resolution => for v in omacam.settings.RESOLUTIONS { if v == a.settings.resolution { at = all.len().to_u32() }; all.push(v.label()) },
+        .Timer => for v in omacam.settings.TIMERS { if v == a.settings.timer { at = all.len().to_u32() }; all.push(v.label()) },
+        .Grid => for v in omacam.settings.GRIDS { if v == a.settings.grid { at = all.len().to_u32() }; all.push(v.label()) },
+        .VideoSize => for v in omacam.settings.VIDEO_RESOLUTIONS { if v == a.settings.video_resolution { at = all.len().to_u32() }; all.push(v.label()) },
+        .VideoRate => { all = ["30 fps", "60 fps"]; at = if a.settings.video_fps >= 60 { 1 } else { 0 } },
+        _ => {},
+    }
+    (all, at)
+}
+
+fn App.choose(mut a: App, n: u64) {
+    let .Some(r) = a.choosing else { return }
+    a.choosing = .None
+    match r {
+        .Aspect => a.settings.aspect = omacam.settings.ASPECTS[n],
+        .Resolution => a.settings.resolution = omacam.settings.RESOLUTIONS[n],
+        .Timer => a.settings.timer = omacam.settings.TIMERS[n],
+        .Grid => a.settings.grid = omacam.settings.GRIDS[n],
+        .VideoSize => a.settings.video_resolution = omacam.settings.VIDEO_RESOLUTIONS[n],
+        .VideoRate => a.settings.video_fps = if n == 1 { 60 } else { 30 },
+        _ => {},
+    }
+    a.changed()
+}
+
+fn App.switched(a: App, r: Row) -> bool {
+    let s = a.settings
+    match r {
+        .Sound => s.shutter_sound, .Mirror => s.mirror_front, .Location => s.location, .Steady => s.stabilization, .TapFocus => s.tap_to_focus,
+        .Volume => s.volume_shutter, .KeepPro => s.keep_pro, .LowLight => s.low_light, .Debug => s.debug_overlay, _ => false,
+    }
+}
+
+/// What a tap on a part of the settings does.
+fn App.do_setting(mut a: App, act: Act) {
+    match act {
+        .Shade | .Done => a.close_sheet(),
+        .Page(n) => { a.page = n; a.scroll = 0.0; a.end_editing() },
+        .Dismiss => a.choosing = .None,
+        .Choice(n) => a.choose(n.to_u64()),
+        .Entry => { a.editing = true; a.typed_at = a.now },
+        .Apply => a.apply_folder(),
+        .Row(r) => match r {
+            .Aspect | .Resolution | .Timer | .Grid | .VideoSize | .VideoRate => {
+                a.choosing = .Some(r)
+                if a.keys { a.focus = .Choice(a.choices(r).1) }
+            },
+            .Version | .License | .Credits => a.picked = .Some(r),
+            _ => a.toggle_setting(r),
+        },
+        _ => {},
+    }
+}
+
+priv fn App.toggle_setting(mut a: App, r: Row) {
+    let on = !a.switched(r)
+    match r {
+        .Sound => a.settings.shutter_sound = on,
+        .Mirror => a.settings.mirror_front = on,
+        .Location => { a.settings.location = on; a.effects.push(.Locate(on)) },
+        .Steady => a.settings.stabilization = on,
+        .TapFocus => a.settings.tap_to_focus = on,
+        .Volume => a.settings.volume_shutter = on,
+        .KeepPro => a.settings.keep_pro = on,
+        .LowLight => a.settings.low_light = on,
+        .Debug => a.settings.debug_overlay = on,
+        _ => return,
+    }
+    a.changed()
+}
+
+/// Puts the text cursor under a finger, or stretches the selection to it.
+fn App.place_cursor(mut a: App, x: f64, stretch: bool) {
+    if !a.editing { a.editing = true; a.typed_at = a.now }
+    let least = 1e9
+    let found = false
+    for e in a.edges.clone() {
+        if e.0 <= a.folder.text.len() && (e.1 - x).abs() < least { least = (e.1 - x).abs(); a.folder.cursor = e.0; found = true }
+    }
+    if found && !stretch { a.folder.anchor = a.folder.cursor }
+    a.typed_at = a.now
+    a.dirty = true
+}
+
+// ---- how they look
+
+fn App.ink(a: App, by: f64) -> u32 { omacam.canvas.faded(a.theme.text, by) }
+
+fn App.draw_sheet(mut a: App, mut c: omacam.canvas.Canvas) needs { omacam.sys.Sys, std.os.Libc, omacam.shaping.Native } {
+    let shown = a.sliding.at(a.now, 250, mut a.moving)
+    if shown <= 0.0 { return }
+    let w = a.w.to_f64()
+    let h = a.h.to_f64()
+    let b = if a.narrow() {
+        let high = (h * 0.75).floor()
+        box(0.0, (h - high + a.pulled + (high - a.pulled) * (1.0 - shown)).round(), w, high)
+    } else {
+        let wide = std.f64.min(640.0, w - 48.0)
+        let high = std.f64.min(676.0, h - 48.0)
+        box(((w - wide) / 2.0).floor(), ((h - high) / 2.0).floor(), wide, high)
+    }
+    if !a.narrow() { c.alpha = shown }
+    if a.sheet {
+        a.touch(c, box(0.0, 0.0, w, h), .Shade)
+        a.touch(c, b, .Sheet)
+    }
+    let hits = a.hits.len()
+    a.sheet_at = (b.x, b.y)
+    // Square corners below the edge of the window.
+    c.fill(box(b.x, b.y, b.w, b.h + (if a.narrow() { 20.0 } else { 0.0 })), a.theme.sheet, 12.0)
+
+    // The pages.
+    let names: [(str, omacam.icons.Icon); 3] = [("Photo", .Camera), ("Video", .Video), ("Advanced", .Sliders)]
+    let st = style(TEXT, a.theme.text, true)
+    let each = std.f64.min(120.0, ((b.w - 96.0) / 3.0).floor())
+    let x = (b.x + (b.w - each * 3.0 - 6.0) / 2.0).floor()
+    if x + each * 3.0 + 6.0 > b.right() - 40.0 { x = b.right() - 40.0 - each * 3.0 - 6.0 }
+    for i in 0u32..3u32 {
+        let t = box(x, b.y + 6.0, each, 34.0)
+        let act: Act = .Page(i)
+        let by: f64 = if i == a.page { 0.09 } else if a.shade(act, 0.0) > 0.0 { 0.05 } else { 0.0 }
+        if by > 0.0 { c.fill(t, a.ink(by), 6.0) }
+        let n = names[i.to_u64()]
+        let wide = c.width(n.0, st)
+        let from = (t.x + (each - wide - 24.0) / 2.0).floor()
+        c.icon(from, t.y + 9.0, 16.0, n.1, a.theme.text)
+        let _ = c.label(box(from + 24.0, t.y, wide + 1.0, t.h), n.0, st)
+        a.mark(mut c, t, 6.0, act)
+        a.touch(c, t, act)
+        x += each + 3.0
+    }
+    let k = box(b.right() - 35.0, b.y + 11.0, 24.0, 24.0)
+    c.fill(k, a.ink(a.shade(.Done, 0.1)), 12.0)
+    c.icon_in(k, 14.0, .X, a.theme.text)
+    a.mark(mut c, k, 12.0, .Done)
+    a.touch(c, k.inset(-8.0), .Done)
+
+    // The page, scrolled.
+    let view = box(b.x, b.y + HEAD, b.w, b.h - HEAD)
+    let resized = a.room.1 != view.h
+    a.room.1 = view.h
+    let old = c.clip_to(view)
+    let wide = std.f64.min(b.w - 34.0, 600.0)
+    let left = (b.x + (b.w - wide) / 2.0).floor()
+    let from = (view.y - a.scroll).round()
+    let y = from + 30.0
+    match a.page {
+        0 => {
+            a.group(mut c, left, wide, mut y, "Picture", "", [
+                line(.Aspect, "Aspect ratio", "Cropped from the center of the frame"),
+                line(.Resolution, "Resolution", "Full is each lens's largest mode"),
+                line(.Quality, "JPEG quality", "Higher keeps more detail in bigger files"),
+            ])
+            a.group(mut c, left, wide, mut y, "Taking photos", "", [
+                line(.Timer, "Timer", ""),
+                line(.Grid, "Grid", ""),
+                line(.Level, "Level", "Coming later"),
+                line(.Sound, "Shutter sound", "Play a sound when a photo is taken"),
+                line(.Mirror, "Save selfies as previewed", "Mirror front camera photos, as the preview shows them"),
+            ])
+            a.group(mut c, left, wide, mut y, "Saving", "", [
+                line(.Location, "Location tags", "Record where photos and videos are taken (GeoClue)"),
+                line(.Folder, "Save photos in", ""),
+            ])
+        },
+        1 => a.group(mut c, left, wide, mut y, "Video", "Videos are saved in ${a.video_dir} as MP4: H.264 video, Opus sound.", [
+            line(.VideoSize, "Resolution", "Landscape frames, turned upright by the player"),
+            line(.VideoRate, "Frame rate", "60 fps where the lens's mode allows it, else 30"),
+            line(.Steady, "Stabilization", "Steadies videos with the gyroscope; crops 10 % more"),
+        ]),
+        _ => {
+            a.group(mut c, left, wide, mut y, "Advanced", "", [
+                line(.TapFocus, "Tap to focus", "Tap the picture to focus there"),
+                line(.Volume, "Volume keys take photos", "While the camera is in front"),
+                line(.KeepPro, "Keep Pro settings", "Off: every launch starts fully automatic"),
+                line(.LowLight, "Low-light lens", "In dim light, the main camera shows the telephoto's zoom (not in Pro)"),
+                line(.Raw, "RAW (DNG) with JPEG", "Coming later"),
+                line(.Debug, "Debug overlay", "Frame rate, lens and switch time over the picture"),
+            ])
+            a.group(mut c, left, wide, mut y, "About", "", [
+                line(.Version, "Camera", "omacam $VERSION"),
+                line(.License, "License", "GPL-3.0-or-later"),
+                line(.Credits, "Credits", "Theme support adapted from gliff by Kevin McConnell (MIT)"),
+            ])
+        },
+    }
+    a.room.0 = y - from
+    c.clip = old
+    c.alpha = 1.0
+    if !a.sheet { a.hits.truncate(hits) }
+    if a.scroll > a.most_scroll() { a.scroll = a.most_scroll(); a.wake_at(a.now) }
+    // The keyboard on the screen took room away: keep what is typed in sight.
+    if resized && a.editing { let was = a.scroll; a.reveal(.Entry); if a.scroll != was { a.wake_at(a.now) } }
+}
+
+struct Line { row: Row, title: str, about: str }
+fn line(row: Row, title: str, about: str) -> Line { Line { row, title: title.clone(), about: about.clone() } }
+
+/// A title and the card with its rows; `y` moves below it.
+fn App.group(mut a: App, mut c: omacam.canvas.Canvas, x: f64, w: f64, mut y: f64, title: str, about: str, lines: [Line]) needs { omacam.sys.Sys, std.os.Libc, omacam.shaping.Native } {
+    let _ = c.text(x, y, title, style(TEXT, a.theme.text, true))
+    y += c.line_height(TEXT)
+    if !about.is_empty() {
+        y += 4.0
+        y += c.paragraph(x, y, w, about, style(TEXT, a.ink(0.55)))
+    }
+    y += 14.0
+    // How high the rows are: what is said about one may need two lines.
+    let small = style(SMALL, a.ink(0.55))
+    let heights: Vec<f64> = []
+    let all: f64 = 0.0
+    for l in lines {
+        let h = 54.0
+        if !l.about.is_empty() { h = std.f64.max(h, c.line_height(TEXT) + c.paragraph_height(w - 28.0 - side_room(l.row), l.about, small) + 18.0) }
+        heights.push(h)
+        all += h + 1.0
+    }
+    all -= 1.0
+    c.fill(box(x - 1.0, y - 1.0, w + 2.0, all + 3.0), 0x12000000, 13.0)
+    c.fill(box(x, y, w, all), a.theme.card, 12.0)
+    for i in 0..lines.len() {
+        let l = lines[i]
+        let b = box(x, y, w, heights[i])
+        if i > 0 { c.fill(box(x, y - 1.0, w, 1.0), a.ink(0.07)) }
+        a.row(mut c, b, l, small)
+        y += heights[i] + 1.0
+    }
+    y += 31.0
+}
+
+/// How much of a row its control takes.
+fn side_room(r: Row) -> f64 {
+    match r {
+        .Aspect | .Resolution | .Timer | .Grid | .VideoSize | .VideoRate => 130.0,
+        .Quality => 112.0,
+        .Level | .Raw | .Version | .License | .Credits | .Folder => 0.0,
+        _ => 58.0,
+    }
+}
+
+fn App.row(mut a: App, mut c: omacam.canvas.Canvas, b: omacam.canvas.Box, l: Line, small: omacam.canvas.Style) needs { omacam.sys.Sys, std.os.Libc, omacam.shaping.Native } {
+    if l.row == .Folder { a.folder_row(mut c, b, l.title); return }
+    let act: Act = .Row(l.row)
+    let later = l.row == .Level || l.row == .Raw
+    let plain = later || l.row == .Quality
+    let was = c.alpha
+    if later { c.alpha = was * 0.5 }
+    if !plain && a.shade(act, 0.0) > 0.0 { c.fill(b, a.ink(0.04), if b.h > 40.0 { 12.0 } else { 0.0 }) }
+    let high = c.line_height(TEXT)
+    let left = b.x + 14.0
+    if l.about.is_empty() {
+        let _ = c.label(box(left, b.y, b.w, b.h), l.title, style(TEXT, a.theme.text))
+    } else {
+        let room = b.w - 28.0 - side_room(l.row)
+        let deep = c.paragraph_height(room, l.about, small)
+        let top = b.y + ((b.h - high - deep) / 2.0).floor()
+        let _ = c.text(left, top, l.title, style(TEXT, a.theme.text))
+        if a.picked == .Some(l.row) { c.fill(box(left - 1.0, top + high, c.width(l.about, small).ceil() + 2.0, deep), omacam.canvas.faded(a.theme.accent, 0.35)) }
+        let _ = c.paragraph(left, top + high, room, l.about, small)
+    }
+    let right = b.right() - 14.0
+    let middle = b.y + b.h / 2.0
+    match l.row {
+        .Aspect | .Resolution | .Timer | .Grid | .VideoSize | .VideoRate => {
+            let choices = a.choices(l.row)
+            // On the row there is no room for what a choice is good for.
+            let whole = choices.0[choices.1.to_u64()].clone()
+            let _ = c.label(box(b.x + 14.0, b.y, right - 24.0 - b.x - 14.0, b.h), short_label(whole), style(TEXT, a.theme.text), .Right)
+            c.icon(right - 16.0, (middle - 8.0).round(), 16.0, .ChevronDown, a.theme.text)
+            if a.choosing == .Some(l.row) { a.choosing_at = c.visible(b) }
+        },
+        .Quality => {
+            let _ = c.label(box(right - 116.0, b.y, 40.0, b.h), "${a.settings.jpeg_quality}", style(TEXT, a.theme.text), .Center)
+            for i in 0..2 {
+                let k = box(right - 72.0 + i.to_f64() * 40.0, (middle - 15.0).round(), 30.0, 30.0)
+                let act: Act = if i == 0 { .Less } else { .More }
+                let on = if i == 0 { a.settings.jpeg_quality > 50 } else { a.settings.jpeg_quality < 100 }
+                let before = c.alpha
+                if !on { c.alpha = before * 0.5 }
+                c.fill(k, a.ink(a.shade(act, 0.09)), 15.0)
+                c.icon_in(k, 14.0, if i == 0 { .Minus } else { .Plus }, a.theme.text)
+                c.alpha = before
+                a.mark(mut c, k, 15.0, act)
+                a.touch(c, k.inset(-5.0), act, on)
+            }
+        },
+        .Level | .Raw | .Version | .License | .Credits => {},
+        _ => {
+            let on = a.switched(l.row)
+            let k = box(right - 46.0, (middle - 13.0).round(), 46.0, 26.0)
+            c.fill(k, if on { a.theme.accent } else { a.ink(0.14) }, 13.0)
+            let x = if on { k.right() - 23.0 } else { k.x + 3.0 }
+            c.fill(box(x - 0.5, k.y + 3.0, 21.0, 21.0), 0x26000000, 10.5)
+            c.fill(box(x, k.y + 3.0, 20.0, 20.0), WHITE, 10.0)
+            a.mark(mut c, k, 13.0, act)
+        },
+    }
+    c.alpha = was
+    if side_room(l.row) == 130.0 { a.mark(mut c, b.inset(3.0), 9.0, act) }
+    if !plain { a.touch(c, b, act) }
+}
+
+/// A choice without what it says in brackets.
+fn short_label(s: str) -> str {
+    let at = s.find(" (") catch { std.NotFound { .. } => s.len() }
+    s[0..at].clone()
+}
+
+/// Where photos are saved: text that can be changed.
+fn App.folder_row(mut a: App, mut c: omacam.canvas.Canvas, b: omacam.canvas.Box, title: str) needs { omacam.sys.Sys, std.os.Libc, omacam.shaping.Native } {
+    let st = style(TEXT, a.theme.text)
+    let high = c.line_height(TEXT)
+    let top = b.y + ((b.h - high - c.line_height(SMALL)) / 2.0).floor()
+    let left = b.x + 14.0
+    let room = b.w - 28.0 - 40.0
+    let _ = c.text(left, top, title, style(SMALL, if a.editing { a.theme.accent } else { a.ink(0.55) }))
+    top += c.line_height(SMALL)
+    let f = a.folder.clone()
+    let on = a.editing
+    let shown = f.text.clone()
+    let cursor = f.cursor
+    let anchor = f.anchor
+    let composing = !f.preedit.is_empty()
+    let from = cursor
+    if composing {
+        shown = "${shown[0..cursor]}${f.preedit}${shown[cursor..shown.len()]}"
+        cursor += if f.preedit_at < 0 { f.preedit.len() } else { std.num.min(f.preedit_at.to_u64(), f.preedit.len()) }
+        anchor = cursor
+    }
+    let whole = c.width(shown, st)
+    a.rtl = c.from_right(shown)
+    let start = left + (if a.rtl && whole < room { room - whole } else { 0.0 })
+    let edges = c.edges(shown, st)
+    let at: f64 = 0.0
+    for e in edges { if e.at == cursor { at = e.x } }
+    let shift = if on { std.num.clamp(f.shift, at - room + 2.0, std.f64.max(at, at - room + 2.0)) } else { 0.0 }
+    shift = std.num.clamp(shift, 0.0, std.f64.max(whole - room + 2.0, 0.0))
+    a.folder.shift = shift
+    a.edges.clear()
+    if !composing { for e in edges { a.edges.push((e.at, start - shift + e.x)) } }
+    let old = c.clip
+    let _ = c.clip_to(box(left - 1.0, b.y, room + 1.0, b.h))
+    if on && anchor != cursor {
+        for m in c.marked(shown, st, std.num.min(anchor, cursor), std.num.max(anchor, cursor)) { c.fill(box(start - shift + m.0, top, m.1 - m.0, high), omacam.canvas.faded(a.theme.accent, 0.35)) }
+    }
+    if on && composing { for m in c.marked(shown, st, from, from + f.preedit.len()) { c.fill(box(start - shift + m.0, top + high - 1.0, m.1 - m.0, 1.0), a.theme.text) } }
+    let _ = c.text(start - shift, top, shown, st)
+    if on {
+        let place = std.f64.min(start - shift + at, left + room - 1.0)
+        a.caret = (place.to_i32(), top.to_i32(), 1i32, high.to_i32())
+        // Blinks twice a second, from when something was last typed.
+        let beat = (a.now - a.typed_at) / (500 * MS)
+        if beat % 2 == 0 && !(composing && f.preedit_at < 0) { c.fill(box(place, top, 1.0, high), a.theme.text) }
+        a.wake_at(a.typed_at + (beat + 1) * 500 * MS)
+    }
+    c.clip = old
+    a.mark(mut c, b.inset(3.0), 9.0, .Entry)
+    a.touch(c, b, .Entry)
+    let k = box(b.right() - 14.0 - 34.0, b.y + ((b.h - 34.0) / 2.0).round(), 34.0, 34.0)
+    if f.text != a.folder_text() {
+        c.fill(k, a.theme.accent, 17.0)
+        c.icon_in(k, 16.0, .Check, a.theme.on_accent)
+        a.mark(mut c, k, 17.0, .Apply)
+        a.touch(c, k, .Apply)
+    } else if !on { c.icon_in(k, 16.0, .Pencil, a.theme.text) }
+}
+
+/// Over everything: a list to choose from, or the words about what the mouse rests on.
+fn App.draw_over(mut a: App, mut c: omacam.canvas.Canvas) needs { omacam.sys.Sys, std.os.Libc, omacam.shaping.Native } {
+    let w = a.w.to_f64()
+    let h = a.h.to_f64()
+    if a.choosing is .Some(r) {
+        let choices = a.choices(r)
+        let st = style(TEXT, a.theme.text)
+        let wide = 0.0
+        for s in choices.0 { wide = std.f64.max(wide, c.width(s, st).ceil()) }
+        wide = std.f64.min(wide + 60.0, w - 16.0)
+        let high = choices.0.len().to_f64() * 38.0 + 12.0
+        let x = std.num.clamp(a.choosing_at.right() - wide - 6.0, 8.0, std.f64.max(w - wide - 8.0, 8.0))
+        // Below the row, or above where there is no room.
+        let y = a.choosing_at.bottom() - 4.0
+        if y + high > h - 8.0 { y = std.f64.max(a.choosing_at.y + 4.0 - high, 8.0) }
+        a.touch(c, box(0.0, 0.0, w, h), .Dismiss)
+        let b = box(x, y, wide, high)
+        for i in 1..5 { c.fill(box(b.x - i.to_f64(), b.y - i.to_f64() + 2.0, b.w + 2.0 * i.to_f64(), b.h + 2.0 * i.to_f64()), 0x0a000000, 12.0 + i.to_f64()) }
+        c.fill(b, a.theme.popover, 12.0)
+        a.touch(c, b, .None, false)
+        for i in 0..choices.0.len() {
+            let k = box(b.x + 6.0, b.y + 6.0 + i.to_f64() * 38.0, b.w - 12.0, 38.0)
+            let act: Act = .Choice(i.to_u32())
+            if a.shade(act, 0.0) > 0.0 { c.fill(k, a.ink(0.07), 8.0) }
+            let _ = c.label(box(k.x + 10.0, k.y, k.w - 44.0, k.h), choices.0[i], st)
+            if i.to_u32() == choices.1 { c.icon(k.right() - 28.0, k.y + 11.0, 16.0, .Check, a.theme.text) }
+            a.mark(mut c, k.inset(2.0), 8.0, act)
+            a.touch(c, k, act)
+        }
+        return
+    }
+    if a.tip_for == .None { return }
+    let text = tip(a, a.tip_for)
+    if text.is_empty() { return }
+    let under: Option<omacam.canvas.Box> = .None
+    for i in 0..a.hits.len() { if a.hits[i].act == a.tip_for { under = .Some(a.hits[i].area) } }
+    let .Some(u) = under else { return }
+    let st = style(TEXT, WHITE)
+    let wide = std.f64.min(c.width(text, st).ceil(), std.f64.min(w - 36.0, 360.0))
+    let high = c.paragraph_height(wide, text, st)
+    let x = std.num.clamp((u.x + u.w / 2.0 - wide / 2.0 - 10.0).floor(), 8.0, std.f64.max(w - wide - 28.0, 8.0))
+    let y = u.bottom() + 8.0
+    if y + high + 12.0 > h - 4.0 { y = std.f64.max(u.y - high - 20.0, 4.0) }
+    c.fill(box(x, y, wide + 20.0, high + 12.0), 0xe6202020, 9.0)
+    let _ = c.paragraph(x + 10.0, y + 6.0, wide, text, st)
+}
