@@ -55,6 +55,8 @@ pub enum Event {
     Shown { slot: u32 },
     /// The same for a frame in the camera's own memory: its stream and number.
     GaveBack { generation: u64, buffer: u32 },
+    /// The compositor can't use the camera's memory after all.
+    Refused,
 }
 
 priv fn none2() -> (i32, i32) { (0, 0) }
@@ -170,9 +172,13 @@ priv const COLORS: [u32; 20] = [
 @derive(Copy)
 struct Frame { id: u32, pool: u32, slot: u32, w: u32, h: u32, stride: u32, busy: bool }
 
-/// A camera's own buffer at the compositor.
+/// The layout of a dmabuf whose maker doesn't name it: high and low half.
+priv const NO_LAYOUT: (u32, u32) = (0x00ff_ffff, 0xffff_ffff)
+
+/// A camera's own buffer at the compositor. While that looks at it, `id` is 0 and `params` is what
+/// the answer comes to.
 @derive(Copy)
-struct Lent { id: u32, generation: u64, buffer: u32, busy: bool }
+struct Lent { id: u32, params: u32, generation: u64, buffer: u32, busy: bool, spot: Spot, size: (u32, u32), turned: u32 }
 
 /// What an input method was last told.
 struct Told { text: str = "", cursor: u64 = 0, anchor: u64 = 0, at: (i32, i32, i32, i32) = none4() }
@@ -207,6 +213,11 @@ pub struct Window {
     priv pools: Vec<(u32, u32)> = [],
     priv frames: Vec<Frame> = [],
     priv lent: Vec<Lent> = [],
+    /// The one of them that is to show once the compositor has it, by its `params`.
+    priv offered: u32 = 0,
+    /// The formats the compositor takes from other devices with one row after the other, and
+    /// whether it calls that layout by its name.
+    priv formats: Vec<(u32, bool)> = [],
     /// Something changed that shows only when the window itself is committed.
     priv stale: bool = false,
     priv want_w: i32 = 0,
@@ -509,6 +520,9 @@ priv fn Window.handle(mut w: Window, object: u32, op: u32, d: [u8]) needs { omac
         w.events.push(.Frame)
     } else if object == i.wm {
         w.call(i.wm, 3, [get(d, 0)])
+    } else if object == i.dmabuf && i.dmabuf != 0 {
+        let (high, low) = (get(d, 4), get(d, 8))
+        if op == 1 && (high == 0 && low == 0 || high == NO_LAYOUT.0 && low == NO_LAYOUT.1) { w.formats.push((get(d, 0), low == 0)) }
     } else if object == i.toplevel {
         if op == 0 { w.states(d) } else if op == 1 { w.events.push(.Close) }
     } else if object == i.xdg {
@@ -541,7 +555,7 @@ priv fn Window.handle(mut w: Window, object: u32, op: u32, d: [u8]) needs { omac
         w.keyboard_event(op, d)
     } else if object == i.input {
         w.input_event(op, d)
-    } else if !w.released(object) && !w.board_event(object, op, d) {
+    } else if !w.released(object) && !w.answered(object, if op == 0 { get(d, 0) } else { 0 }) && !w.board_event(object, op, d) {
         for n in 0..w.outputs.len() {
             if w.outputs[n].0 == object {
                 if op == 3 { w.outputs[n].1 = int(d, 0); w.whole_scale() }
@@ -590,6 +604,28 @@ priv fn Window.whole_turn(mut w: Window) {
     let turn = w.turned
     for o in w.outputs { if w.on_outputs.contains(o.0) || w.on_outputs.is_empty() && w.outputs.len() == 1 { turn = o.2 % 4 * 90 } }
     if turn != w.turned { w.turned = turn; w.events.push(.Turned { degrees: turn }) }
+}
+
+/// The compositor's answer about a camera's buffer: its number, or 0. False when `object` asked
+/// nothing of the kind.
+priv fn Window.answered(mut w: Window, object: u32, id: u32) -> bool {
+    for n in 0..w.lent.len() {
+        let l = w.lent[n]
+        if l.params != object { continue }
+        w.call(object, 0, [])
+        w.lent[n].params = 0
+        w.lent[n].id = id
+        if id != 0 && w.offered == object {
+            w.show_video(id, l.spot, l.size, l.turned)
+        } else {
+            // A newer picture shows already, or there is nothing to show it with.
+            w.lent[n].busy = false
+            w.events.push(.GaveBack { generation: l.generation, buffer: l.buffer })
+        }
+        if id == 0 { let _ = w.lent.swap_remove(n) ?? l; w.events.push(.Refused) }
+        return true
+    }
+    false
 }
 
 /// Notes that the compositor is done with a buffer. False when it isn't one.
@@ -1046,8 +1082,8 @@ priv fn Window.buffer(mut w: Window, wide: i32, high: i32, format: u32) -> Buffe
     let bytes = (wide * high * 4).to_u64()
     let b = Buffer { id: 0, addr: 0, bytes, w: wide, h: high, busy: false, seen: [] }
     if bytes == 0 { return b }
-    let fd = omacam.sys.Sys.memfd_create("omacam\0", 1) catch { std.os.Errno { .. } => return b }
-    let _ = omacam.sys.Sys.ftruncate(fd, bytes.to_i64()) catch { std.os.Errno { .. } => 0i32 }
+    let fd = omacam.sys.shared_memory("omacam\0", bytes)
+    if fd < 0 { return b }
     let addr = omacam.sys.Sys.mmap(0, bytes, 3, 1, fd, 0)
     if addr != ~0u64 {
         let pool = w.shared_pool(fd, bytes.to_u32())
@@ -1111,6 +1147,7 @@ pub fn Window.move_video(mut w: Window, s: Spot, size: (u32, u32)) {
 /// taken until `Event.Shown` names it.
 pub fn Window.show_slot(mut w: Window, slot: omacam.pool.Slot, wide: u32, high: u32, stride: u32, s: Spot) needs { omacam.sys.Sys } {
     let id = w.slot_buffer(slot, wide, high, stride)
+    w.offered = 0
     w.show_video(id, s, (wide, high), 0)
 }
 
@@ -1162,13 +1199,23 @@ pub fn Window.forget_slots(mut w: Window, there: Vec<u32>) {
     }
 }
 
-/// Whether the compositor takes the camera's own buffers.
-pub fn Window.takes_dmabuf(w: Window) -> bool { w.ids.dmabuf != 0 }
+/// Whether the compositor takes a camera's own buffers of this kind; `.None` as long as it hasn't
+/// said.
+pub fn Window.takes_dmabuf(w: Window, l: omacam.backend.Layout) -> Option<bool> {
+    if w.ids.dmabuf == 0 { return .Some(false) }
+    if w.formats.is_empty() { return .None }
+    .Some(w.formats.contains((l.shared(), true)) || w.formats.contains((l.shared(), false)))
+}
 
 /// Shows a frame in the camera's own memory, turned by the compositor: clockwise, and then left
 /// and right change places. `size` is the frame's as the camera has it.
 pub fn Window.show_dmabuf(mut w: Window, f: omacam.backend.Frame, rotation: u32, mirror: bool, s: Spot) needs { omacam.sys.Sys } {
     let .Dmabuf { fd, offset, buffer } = f.pixels else { return }
+    // What the content was turned by already, counter-clockwise: the compositor undoes it.
+    let quarters = rotation / 90 % 4
+    let size = if quarters % 2 == 1 { (f.size.height, f.size.width) } else { (f.size.width, f.size.height) }
+    let turned = if mirror { 4 + quarters } else { quarters }
+    w.offered = 0
     let i: u64 = 0
     let id: u32 = 0
     while i < w.lent.len() {
@@ -1177,23 +1224,25 @@ pub fn Window.show_dmabuf(mut w: Window, f: omacam.backend.Frame, rotation: u32,
         if l.generation == f.generation && l.buffer == buffer { w.lent[i].busy = true; id = l.id }
         i += 1
     }
-    if id == 0 {
-        let params = w.make(w.ids.dmabuf, 1, [])
-        let at = w.begin(params, 1)
-        for v in [0u32, offset, f.stride, 0, 0] { w.out.push_u32_le(v) } // plane 0, linear
-        w.end(at)
-        w.send_with(at, fd)
-        id = w.make(params, 3, [f.size.width, f.size.height, f.layout.fourcc(), 0])
-        w.call(params, 0, [])
-        w.lent.push(Lent { id, generation: f.generation, buffer, busy: true })
+    if id != 0 {
+        w.show_video(id, s, size, turned)
+        return
     }
-    // What the content was turned by already, counter-clockwise: the compositor undoes it.
-    let turned = rotation / 90 % 4
-    let size = if turned % 2 == 1 { (f.size.height, f.size.width) } else { (f.size.width, f.size.height) }
-    w.show_video(id, s, size, if mirror { 4 + turned } else { turned })
+    // The compositor may refuse it, which it says in its answer.
+    let code = f.layout.shared()
+    let layout = if w.formats.contains((code, true)) { (0u32, 0u32) } else { NO_LAYOUT }
+    let params = w.make(w.ids.dmabuf, 1, [])
+    let at = w.begin(params, 1)
+    for v in [0u32, offset, f.stride, layout.0, layout.1] { w.out.push_u32_le(v) } // plane 0
+    w.end(at)
+    w.send_with(at, fd)
+    w.call(params, 2, [f.size.width, f.size.height, code, 0])
+    w.lent.push(Lent { id: 0, params, generation: f.generation, buffer, busy: true, spot: s, size, turned })
+    w.offered = params
 }
 
 pub fn Window.hide_video(mut w: Window) {
+    w.offered = 0
     let l = w.video
     w.hide(mut l)
     w.video = l

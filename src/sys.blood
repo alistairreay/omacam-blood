@@ -291,6 +291,19 @@ pub fn wall() -> (i64, i64) needs { Sys } {
     if narrow() { (ts.sec & 0xffff_ffff, (ts.sec >> 32 & 0xffff_ffff) / 1_000_000) } else { (ts.sec, ts.nsec / 1_000_000) }
 }
 
+/// Memory to share with the compositor, as a file without a name; -1 when there is none. `name`
+/// ends in a zero byte. It is whole pages and can't shrink, which lets a compositor with
+/// /dev/udmabuf give it to the graphics chip as it is, without a copy.
+pub fn shared_memory(name: str, bytes: u64) -> i32 needs { Sys } {
+    let fd = Sys.memfd_create(name, 3) catch { std.os.Errno { .. } => return -1 } // close-on-exec, may be sealed
+    if (Sys.ftruncate(fd, ((bytes + 4095) & ~4095u64).to_i64()) catch { std.os.Errno { .. } => -1i32 }) != 0 {
+        let _ = Sys.close(fd)
+        return -1
+    }
+    let _ = Sys.fcntl(fd, 1033, 2) catch { std.os.Errno { .. } => 0i32 } // F_ADD_SEALS, F_SEAL_SHRINK
+    fd
+}
+
 /// Something one thread writes and another waits for in its `poll`.
 pub fn event() -> i32 needs { Sys } { Sys.eventfd(0, O_CLOEXEC | O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 } }
 pub fn ring(fd: i32) needs { Sys } {

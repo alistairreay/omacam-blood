@@ -205,7 +205,7 @@ priv const BLOCK: u32 = 64
 priv fn paired(j: Job, src: [u8], mut out: [u32], out_stride: u64) {
     let p = j.part
     if j.rotation % 180 == 0 && p.x % 2 == 0 && p.w % 2 == 0 {
-        let c = colours(j.layout)
+        let full = j.layout == .YuyvFull
         let f = inside(j, p)
         let under = j.rotation % 360 == 180
         let back = under != j.mirror
@@ -215,13 +215,12 @@ priv fn paired(j: Job, src: [u8], mut out: [u32], out_stride: u64) {
             let row = src[from..from + p.w.to_u64() * 2]
             let to = y * out_stride
             let end = to + p.w.to_u64()
-            if back { colour_back(c, row, mut out[to..end]) } else { colour(c, row, mut out[to..end]) }
+            if back { colour_back(full, row, mut out[to..end]) } else { colour(full, row, mut out[to..end]) }
         }
         return
     }
     // 64 rows of 66 pixels: one more pair of columns, so that pairs stay whole at either side.
     let square: [u8; 16896] = [0; 16896]
-    let c = colours(j.layout)
     let y: u32 = 0
     while y < p.h {
         let h = std.num.min(p.h - y, BLOCK)
@@ -236,7 +235,7 @@ priv fn paired(j: Job, src: [u8], mut out: [u32], out_stride: u64) {
             let bytes = wide.to_u64() * 4
             for r in 0..f.h.to_u64() {
                 let from = (f.y.to_u64() + r) * j.stride.to_u64() + left.to_u64() * 2
-                colour_bytes(c, src[from..from + bytes / 2], mut square[r * bytes..(r + 1) * bytes])
+                colour_row(j.layout, src[from..from + bytes / 2], mut square[r * bytes..(r + 1) * bytes])
             }
             let part = match j.rotation % 360 {
                 90 => Part { x: 0, y: before, w, h },
@@ -253,26 +252,42 @@ priv fn paired(j: Job, src: [u8], mut out: [u32], out_stride: u64) {
     }
 }
 
-/// The pixels of one row, in pairs, as 32-bit ones.
-priv fn colour(c: Colours, row: [u8], mut out: [u32]) {
+/// The pixels of one row, in pairs, as 32-bit ones. A loop for each range of brightness.
+priv fn colour(full: bool, row: [u8], mut out: [u32]) {
+    if full { ahead(true, row, mut out) } else { ahead(false, row, mut out) }
+}
+
+/// The same from the row's end to its start.
+priv fn colour_back(full: bool, row: [u8], mut out: [u32]) {
+    if full { astern(true, row, mut out) } else { astern(false, row, mut out) }
+}
+
+/// The pixels of one row, in pairs, as the bytes of 32-bit ones.
+pub fn colour_row(l: omacam.backend.Layout, row: [u8], mut out: [u8]) {
+    if l == .YuyvFull { colour_bytes(true, row, mut out) } else { colour_bytes(false, row, mut out) }
+}
+
+@inline(always)
+priv fn ahead(full: bool, row: [u8], mut out: [u32]) {
     let n = out.len()
     let x: u64 = 0
     while x + 8 <= n {
-        let (a, b) = eight(std.simd.u32x4.load(row, x * 2), c)
+        let (a, b) = eight(std.simd.u32x4.load(row, x * 2), full)
         std.simd.u32x4.store_slice(a, mut out, x)
         std.simd.u32x4.store_slice(b, mut out, x + 4)
         x += 8
     }
-    if x < n { rest(eight(last(row, x * 2), c), mut out[x..n]) }
+    if x < n { rest(eight(last(row, x * 2), full), mut out[x..n]) }
 }
 
-/// The same from the row's end to its start: the pairs change places, and in each the two
-/// brightnesses, which lie where red and blue do in a pixel.
-priv fn colour_back(c: Colours, row: [u8], mut out: [u32]) {
+/// The pairs change places, and in each the two brightnesses, which lie where red and blue do in a
+/// pixel.
+@inline(always)
+priv fn astern(full: bool, row: [u8], mut out: [u32]) {
     let n = out.len()
     let x: u64 = 0
     while x + 8 <= n {
-        let (a, b) = eight(swapped(backwards(std.simd.u32x4.load(row, (n - x - 8) * 2))), c)
+        let (a, b) = eight(swapped(backwards(std.simd.u32x4.load(row, (n - x - 8) * 2))), full)
         std.simd.u32x4.store_slice(a, mut out, x)
         std.simd.u32x4.store_slice(b, mut out, x + 4)
         x += 8
@@ -281,7 +296,7 @@ priv fn colour_back(c: Colours, row: [u8], mut out: [u32]) {
         let four: [u8; 16] = [0; 16]
         let from = (n - x) * 2
         for i in 0..from { four[16 - from + i] = row[i] }
-        rest(eight(swapped(backwards(std.simd.u32x4.load(four, 0))), c), mut out[x..n])
+        rest(eight(swapped(backwards(std.simd.u32x4.load(four, 0))), full), mut out[x..n])
     }
 }
 
@@ -296,20 +311,18 @@ priv fn rest(of: (simd<u32, 4>, simd<u32, 4>), mut out: [u32]) {
     for i in 0..out.len() { out[i] = if i < 4 { a[i] } else { b[i - 4] } }
 }
 
-/// The pixels of one row, in pairs, as the bytes of 32-bit ones.
-pub fn colour_row(l: omacam.backend.Layout, row: [u8], mut out: [u8]) { colour_bytes(colours(l), row, mut out) }
-
-priv fn colour_bytes(c: Colours, row: [u8], mut out: [u8]) {
+@inline(always)
+priv fn colour_bytes(full: bool, row: [u8], mut out: [u8]) {
     let n = std.num.min(row.len() / 2, out.len() / 4)
     let i: u64 = 0
     while i + 8 <= n {
-        let (a, b) = eight(std.simd.u32x4.load(row, i * 2), c)
+        let (a, b) = eight(std.simd.u32x4.load(row, i * 2), full)
         std.simd.u32x4.store(a, mut out, i * 4)
         std.simd.u32x4.store(b, mut out, i * 4 + 16)
         i += 8
     }
     if i == n { return }
-    let (a, b) = eight(last(row, i * 2), c)
+    let (a, b) = eight(last(row, i * 2), full)
     let ends: [u8; 32] = [0; 32]
     std.simd.u32x4.store(a, mut ends, 0)
     std.simd.u32x4.store(b, mut ends, 16)
@@ -334,32 +347,6 @@ priv fn last(row: [u8], at: u64) -> simd<u32, 4> {
     std.simd.u32x4.load(four, 0)
 }
 
-/// How much of what goes into red, green and blue: 64ths, and 256ths beside them where that is
-/// too coarse.
-@derive(Copy)
-struct Colours {
-    /// What black has, and brightness: 64ths and halves of a 64th.
-    black: simd<i16, 8>,
-    light: simd<i16, 8>,
-    light_half: simd<i16, 8>,
-    red: simd<i16, 8>,
-    red_fine: simd<i16, 8>,
-    blue: simd<i16, 8>,
-    blue_fine: simd<i16, 8>,
-    green_blue: simd<i16, 8>,
-    green_red: simd<i16, 8>,
-}
-
-/// BT.601: red is brightness and 1.402 of its difference, blue 1.772, and green lacks 0.344 and
-/// 0.714 of the two. From 16 to 235, brightness counts 255/219 and the colours 255/224.
-priv fn colours(l: omacam.backend.Layout) -> Colours {
-    if l == .YuyvFull {
-        Colours { black: all(0), light: all(64), light_half: all(0), red: all(64), red_fine: all(103), blue: all(64), blue_fine: all(198), green_blue: all(88), green_red: all(183) }
-    } else {
-        Colours { black: all(16), light: all(74), light_half: all(1), red: all(64), red_fine: all(153), blue: all(129), blue_fine: all(0), green_blue: all(100), green_red: all(208) }
-    }
-}
-
 @inline(always)
 priv fn halves(v: simd<u32, 4>) -> simd<i16, 8> {
     let b = [0u8; 16]
@@ -367,44 +354,67 @@ priv fn halves(v: simd<u32, 4>) -> simd<i16, 8> {
     std.simd.i16x8.load(b, 0)
 }
 
-@inline
-priv fn all(n: i16) -> simd<i16, 8> { std.simd.i16x8.splat(n) }
-
-/// 64ths to 0 to 255, two in a word.
 @inline(always)
-@overflow(wrap)
-priv fn bytes(v: simd<i16, 8>) -> simd<u32, 4> {
-    let (zero, most) = (std.simd.i16x8.splat(0), std.simd.i16x8.splat(255))
-    let n = std.simd.i16x8.sat_add(v, std.simd.i16x8.splat(32)) >> std.simd.i16x8.splat(6)
-    let up = std.simd.i16x8.select(n < zero, zero, n)
+priv fn words(v: simd<i16, 8>) -> simd<u32, 4> {
     let b = [0u8; 16]
-    std.simd.i16x8.store(std.simd.i16x8.select(up > most, most, up), mut b, 0)
+    std.simd.i16x8.store(v, mut b, 0)
     std.simd.u32x4.load(b, 0)
 }
 
-/// Eight pixels.
+@inline(always)
+priv fn all(n: i16) -> simd<i16, 8> { std.simd.i16x8.splat(n) }
+
+/// Blue and red take turns, as they do in the frame.
+@inline(always)
+priv fn turns(blue: i16, red: i16) -> simd<i16, 8> { std.simd.i16x8.from_array([blue, red, blue, red, blue, red, blue, red]) }
+
+/// One of each two, twice: the first, or the second.
+@inline(always)
+priv fn twice(v: simd<i16, 8>, n: u64) -> simd<i16, 8> { picked(v, n, n) }
+
+@inline(always)
+priv fn picked(v: simd<i16, 8>, a: u64, b: u64) -> simd<i16, 8> {
+    std.simd.i16x8.from_array([std.simd.i16x8.lane(v, a), std.simd.i16x8.lane(v, b), std.simd.i16x8.lane(v, a + 2), std.simd.i16x8.lane(v, b + 2), std.simd.i16x8.lane(v, a + 4), std.simd.i16x8.lane(v, b + 4), std.simd.i16x8.lane(v, a + 6), std.simd.i16x8.lane(v, b + 6)])
+}
+
+/// 0 to 255, two in a word.
+@inline(always)
+priv fn bytes(v: simd<i16, 8>) -> simd<u32, 4> { words(std.simd.i16x8.min(std.simd.i16x8.max(v, all(0)), all(255))) }
+
+/// 64ths to whole ones.
+@inline(always)
+priv fn whole(v: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.sat_add(v, all(32)) >> all(6) }
+
+/// Eight pixels: four pairs, whose colours are worked out once for both. BT.601: red is brightness
+/// and 1.402 of its difference, blue 1.772, and green lacks 0.344 and 0.714 of the two. Unless
+/// `full`, brightness goes from 16 to 235 and counts 255/219, and the colours count 255/224.
 @inline(always)
 @overflow(wrap)
-priv fn eight(v: simd<u32, 4>, c: Colours) -> (simd<u32, 4>, simd<u32, 4>) {
-    let one = std.simd.i16x8.splat(1)
-    let two = std.simd.i16x8.splat(2)
-    let middle = std.simd.i16x8.splat(128)
-    let (w8, w16, w24) = (std.simd.u32x4.splat(8), std.simd.u32x4.splat(16), std.simd.u32x4.splat(24))
-    let u = v >> w8 & std.simd.u32x4.splat(0xff)
-    let w = v >> w24
-    let y = halves(v & std.simd.u32x4.splat(0x00ff00ff)) - c.black
-    let cb = halves(u | u << w16) - middle
-    let cr = halves(w | w << w16) - middle
-    let light = y * c.light + (y >> one) * c.light_half
-    let r = bytes(std.simd.i16x8.sat_add(light, cr * c.red + (cr * c.red_fine >> two)))
-    let g = bytes(light - (cb * c.green_blue >> two) - (cr * c.green_red >> two))
-    let b = bytes(std.simd.i16x8.sat_add(light, cb * c.blue + (cb * c.blue_fine >> two)))
-    // Blue and green of two pixels in a word, and red with what is unused.
-    let bg = b | g << w8
-    let ra = r | std.simd.u32x4.splat(0xff00ff00)
-    let even = bg & std.simd.u32x4.splat(0xffff) | ra << w16
-    let odd = bg >> w16 | ra & std.simd.u32x4.splat(0xffff0000)
-    (zip(even, odd, 0), zip(even, odd, 2))
+priv fn eight(v: simd<u32, 4>, full: bool) -> (simd<u32, 4>, simd<u32, 4>) {
+    let two = all(2)
+    let (w8, w16) = (std.simd.u32x4.splat(8), std.simd.u32x4.splat(16))
+    // The brightnesses of a pair, and its blue and red, side by side in a word.
+    let y = halves(v & std.simd.u32x4.splat(0x00ff00ff))
+    let uv = halves(v >> w8 & std.simd.u32x4.splat(0x00ff00ff)) - all(128)
+    // 64ths, from 64ths and 256ths. Both pixels lack the same green: what blue and red take, in
+    // either half.
+    let take = uv * (if full { turns(88, 183) } else { turns(100, 208) }) >> two
+    let less = take + picked(take, 1, 0)
+    let (even, odd, g) = if full {
+        // Brightness is whole: rounding the colours once is the same.
+        let more = uv + (((uv * turns(198, 103) >> two) + all(32)) >> all(6))
+        (bytes(twice(y, 0) + more), bytes(twice(y, 1) + more), bytes(y + ((all(32) - less) >> all(6))))
+    } else {
+        let over = y - all(16)
+        let light = over * all(74) + (over >> all(1))
+        let more = uv * turns(129, 64) + (uv * turns(0, 153) >> two)
+        (bytes(whole(std.simd.i16x8.sat_add(twice(light, 0), more))), bytes(whole(std.simd.i16x8.sat_add(twice(light, 1), more))), bytes(whole(light - less)))
+    }
+    let opaque = std.simd.u32x4.splat(0xff000000)
+    let up = g << w8
+    let a = even | up & std.simd.u32x4.splat(0xffff) | opaque
+    let b = odd | up >> w16 | opaque
+    (zip(a, b, 0), zip(a, b, 2))
 }
 
 @inline(always)

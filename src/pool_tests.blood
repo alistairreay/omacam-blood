@@ -1,6 +1,19 @@
 /// Slots come back, and go when their size is no longer wanted.
 namespace omacam.pool
 
+test "what is shared is whole pages and can't shrink" {
+    provide { omacam.sys.Sys } {
+        let fd = omacam.sys.shared_memory("omacam-test\0", 5000)
+        assert fd >= 0
+        // F_GET_SEALS
+        assert (omacam.sys.Sys.fcntl(fd, 1034, 0) catch { std.os.Errno { .. } => -1i32 }) == 2
+        // Not smaller, so it is no smaller than two pages, nor larger.
+        assert (omacam.sys.Sys.ftruncate(fd, 8191) catch { std.os.Errno { .. } => -1i32 }) == -1
+        assert (omacam.sys.Sys.ftruncate(fd, 8192) catch { std.os.Errno { .. } => -1i32 }) == 0
+        let _ = omacam.sys.Sys.close(fd)
+    }
+}
+
 test "a slot is reused once every holder let go, and unmapped when the size changes" {
     provide { omacam.sys.Sys } {
         let p = new()

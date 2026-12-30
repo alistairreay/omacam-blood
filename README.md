@@ -27,7 +27,7 @@ device with finished pictures, as on the iPad 2 and 3
 
 |                                       | Original | This port |
 |---------------------------------------|---------:|----------:|
-| Program                               |  4.19 MB |   1.26 MB |
+| Program                               |  4.19 MB |   1.27 MB |
 | Libraries it loads                    |   110 MB |     25 MB |
 | Memory with the viewfinder open (PSS) |   153 MB |     56 MB |
 | of which picture and window buffers   |    54 MB |     45 MB |
@@ -106,6 +106,17 @@ balance or focus by hand. What it has is an exposure bias: the EV slider uses it
 and so does HDR, to take its darker frames. A lens table can name these cameras
 like any others.
 
+In the dark some drivers expose for longer than their frame rate allows. In the
+viewfinder and in videos such a camera is asked to keep its rate
+(`exposure_dynamic_framerate`), so the picture gets darker instead; photos keep
+the longer exposure. The control goes back to what it was afterwards.
+
+`--display dmabuf` shows the camera's own memory, so that nothing is converted or
+copied. It needs a compositor that takes linear YUYV from the camera's driver;
+without one the program goes back to copies by itself. While a video is recorded
+or the histogram shows, it copies too. With a camera that uses the full range of
+brightness the viewfinder has somewhat more contrast that way than the photo.
+
 ### 32-bit ARM
 
 The package for ARMv7 is built on an x86-64 machine, with the
@@ -116,9 +127,10 @@ The package for ARMv7 is built on an x86-64 machine, with the
 `pkgbuild/armv7` lists what that needs. It fetches the compiler (140 MB) and
 libcamera's headers the first time. It leaves
 `dist/omacam-blood-armv7h.pkg.tar.zst`, for `sudo pacman -U` on the device. The
-program is 2.3 MB: it is built for speed (`--opt 2`) and for the Cortex-A9 with
+program is 2.4 MB: it is built for speed (`--opt 2`) and for the Cortex-A9 with
 NEON, because these processors are slow. A Night photo of 12 MP needs more than
-800 MB of memory for a moment, HDR somewhat less; one of 5 MP, as from an iPad 3, about 260 MB.
+800 MB of memory for a moment, HDR somewhat less; one of 5 MP, as from an iPad 3,
+about 260 MB.
 
 ## What it was tested on
 
@@ -137,9 +149,15 @@ in Qt 6 (not the original of this port), with the rear camera:
 | Memory (PSS)                        |            69.9 MiB |            19.5 MiB |
 | Time the GPU was busy               |                48 % |                 2 % |
 
-Both showed about 9 pictures a second from the rear camera, the port 15 from the
-front one and 30 from a made-up one. Why the rear one is slower hasn't been looked
-into, and the CPU time with the real cameras hasn't been compared. Night, HDR and videos have only been tried with a stand-in that answers as the
+Both showed about 9 pictures a second from the rear camera, in dim light: the
+iPad's driver then exposes for longer than a thirtieth of a second. At that rate
+this port took a third of one processor core, and Orchard's app a sixth. Since
+then the viewfinder and videos ask the driver to keep its full rate, the colours
+of the picture take about half the arithmetic to convert, and `--display dmabuf`
+does without converting at all. None of these three have been measured on the
+iPad yet.
+
+Night, HDR and videos have only been tried with a stand-in that answers as the
 iPad's driver does, and videos not on 32-bit ARM. Reading cameras was also
 tried on a 32-bit ARM kernel with its virtual camera.
 

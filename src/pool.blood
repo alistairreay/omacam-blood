@@ -45,11 +45,10 @@ priv fn Pool.take(mut p: Pool, bytes: u64) -> Option<Slot> needs { omacam.sys.Sy
         }
     }
     if p.slots.len() >= MOST { return .None }
-    let fd = omacam.sys.Sys.memfd_create("omacam-frame\0", 1) catch { std.os.Errno { .. } => -1i32 }
+    let fd = omacam.sys.shared_memory("omacam-frame\0", bytes)
     if fd < 0 { return .None }
-    let ok = (omacam.sys.Sys.ftruncate(fd, bytes.to_i64()) catch { std.os.Errno { .. } => -1i32 }) == 0
     // Read and write, shared.
-    let at = if ok { omacam.sys.Sys.mmap(0, bytes, 3, 1, fd, 0) } else { ~0u64 }
+    let at = omacam.sys.Sys.mmap(0, bytes, 3, 1, fd, 0)
     if at == ~0u64 {
         let _ = omacam.sys.Sys.close(fd)
         return .None

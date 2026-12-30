@@ -127,6 +127,10 @@ pub fn Layout.bytes_per_pixel(l: Layout) -> u32 { match l { .Xrgb8888 | .Xbgr888
 /// Two pixels share their colour.
 pub fn Layout.in_pairs(l: Layout) -> bool { l == .Yuyv || l == .YuyvFull }
 
+/// The DRM fourcc code for a compositor, which has none for `YuyvFull`: it takes that for `Yuyv`,
+/// with somewhat more contrast.
+pub fn Layout.shared(l: Layout) -> u32 { if l == .YuyvFull { Layout.Yuyv.fourcc() } else { l.fourcc() } }
+
 /// The DRM fourcc code (`YuyvFull` has none: this one is Omacam's own).
 pub fn Layout.fourcc(l: Layout) -> u32 {
     match l { .Xrgb8888 => 0x34325258, .Xbgr8888 => 0x34324258, .Rgb888 => 0x34324752, .Bgr888 => 0x34324742, .Yuyv => 0x56595559, .YuyvFull => 0x46595559 }
@@ -350,6 +354,9 @@ pub enum Command {
     Release,
     /// The window is done with a `Pixels.Dmabuf`.
     GiveBack { generation: u64, buffer: u32 },
+    /// Whether the window takes pictures of a V4L2 camera in the camera's memory. From the next one
+    /// on they come as copies, or no longer.
+    Lend { on: bool },
 }
 
 /// From a backend to the program.

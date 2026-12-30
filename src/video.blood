@@ -15,6 +15,7 @@ priv const QUERYCAP: u32 = 0x80685600
 priv const ENUM_FMT: u32 = 0xc0405602
 priv const S_PARM: u32 = 0xc0cc5616
 priv const REQBUFS: u32 = 0xc0145608
+priv const EXPBUF: u32 = 0xc0405610
 priv const STREAMON: u32 = 0x40045612
 priv const STREAMOFF: u32 = 0x40045613
 priv const G_CTRL: u32 = 0xc008561b
@@ -47,6 +48,8 @@ priv const FULL_RANGE: u32 = 1
 /// The frame has errors.
 priv const BUF_ERROR: u32 = 0x40
 
+/// Whether the camera may slow down for a longer exposure (`exposure_dynamic_framerate`).
+priv const SLOW_FOR_LIGHT: u32 = 0x9a0903
 priv const EXPOSURE_BIAS: u32 = 0x9a0913
 priv const ORIENTATION: u32 = 0x9a0922
 priv const SENSOR_ROTATION: u32 = 0x9a0923
@@ -58,6 +61,8 @@ priv const PREVIEW_PIXELS: u64 = 1920 * 1440
 priv const PREVIEW_FPS: f64 = 24.0
 /// Fewer than these and a driver may starve while a picture is copied.
 priv const LEAST_BUFFERS: u32 = 3
+/// So many more when pictures are lent: the compositor keeps the one it shows and the next.
+priv const LENT_BUFFERS: u32 = 2
 
 /// A size a camera offers, and its highest frame rate (0 when it doesn't say).
 @derive(Copy, Eq)
@@ -81,11 +86,30 @@ pub struct Device {
     priv streams: bool = false,
     /// The exposure biases it takes, in thousandths of an EV.
     priv biases: Vec<i64> = [],
-    priv bias: Option<u32> = .None,
+    /// Controls that were changed, and what they were: a driver keeps them for the next program.
+    priv changed: Vec<(u32, i32)> = [],
+    /// The buffers as dmabufs, once asked for: the buffer, and its descriptor.
+    priv lent: Vec<(u32, i32)> = [],
+    /// Those of the stream before. The window may still be about to pass one on.
+    priv retired: Vec<i32> = [],
 }
 
 /// No camera yet.
 pub fn none() -> Device { Device {} }
+
+/// How to stream.
+@derive(Copy)
+pub struct Wish {
+    /// The camera's largest size when there is none.
+    pub size: Option<omacam.backend.Size> = .None,
+    pub buffers: u32 = 0,
+    pub ev: Option<f32> = .None,
+    /// Keep the frame rate when it gets dark, for a viewfinder and videos; a photo is better off
+    /// with the longer exposure.
+    pub steady: bool = false,
+    /// Pictures will be lent with `lend`.
+    pub lending: bool = false,
+}
 
 /// What a start came to.
 @derive(Copy)
@@ -104,6 +128,7 @@ fn long(d: [u8], at: u64) -> i64 {
     if v >> 63 == 0 { v.to_i64() } else { 0 - (~v).to_i64() - 1 }
 }
 fn signed(v: u32) -> i32 { if v < 0x8000_0000 { v.to_i32() } else { (v.to_i64() - 0x1_0000_0000).to_i32() } }
+fn unsigned(v: i32) -> u32 { if v < 0 { (v.to_i64() + 0x1_0000_0000).to_u32() } else { v.to_u32() } }
 fn zeros(n: u64) -> Vec<u8> { Vec.filled(n, 0) }
 
 /// Asks the kernel. Answers 0, or an errno.
@@ -369,14 +394,14 @@ pub fn problem(code: i32) -> str {
     }
 }
 
-/// Opens a camera and starts it at the size nearest to `wanted`, its largest when there is none.
-/// After a failure `stop` lets go of what there was.
-pub fn Device.start(mut v: Device, path: str, wanted: Option<omacam.backend.Size>, buffers: u32, ev: Option<f32>) -> Running needs { omacam.sys.Sys } fails { omacam.bridge.Failed } {
+/// Opens a camera and starts it at the size nearest to the one wanted. After a failure `stop` lets
+/// go of what there was.
+pub fn Device.start(mut v: Device, path: str, want: Wish) -> Running needs { omacam.sys.Sys } fails { omacam.bridge.Failed } {
     v.stop()
     let fd = open(path)
     if fd < 0 { fail failed("acquire", -fd) }
     v.fd = fd
-    let size = wanted ?? (choose(modes(fd)).1 ?? omacam.backend.size(1280, 720))
+    let size = want.size ?? (choose(modes(fd)).1 ?? omacam.backend.size(1280, 720))
 
     let f = zeros(208)
     let at = format_at()
@@ -403,7 +428,7 @@ pub fn Device.start(mut v: Device, path: str, wanted: Option<omacam.backend.Size
     }
 
     let r = zeros(20)
-    put(mut r, 0, std.num.max(buffers, LEAST_BUFFERS))
+    put(mut r, 0, std.num.max(want.buffers, LEAST_BUFFERS) + (if want.lending { LENT_BUFFERS } else { 0 }))
     put(mut r, 4, CAPTURE)
     put(mut r, 8, MMAP)
     code = ask(fd, REQBUFS, mut r)
@@ -423,8 +448,8 @@ pub fn Device.start(mut v: Device, path: str, wanted: Option<omacam.backend.Size
     }
 
     v.biases = biases(fd)
-    v.bias = .None
-    v.expose(ev ?? 0.0)
+    v.expose(want.ev ?? 0.0)
+    if want.steady { v.set(SLOW_FOR_LIGHT, 0) }
     let on = zeros(4)
     put(mut on, 0, CAPTURE)
     code = ask(fd, STREAMON, mut on)
@@ -471,15 +496,42 @@ pub fn Device.requeue(v: Device, index: u32) -> i32 needs { omacam.sys.Sys } {
     ask(v.fd, qbuf(), mut b)
 }
 
+/// A frame's memory as a dmabuf, to be lent until it is given back. The descriptor stays this
+/// device's. -1 when the driver can't.
+pub fn Device.lend(mut v: Device, index: u32) -> i32 needs { omacam.sys.Sys } {
+    for l in v.lent { if l.0 == index { return l.1 } }
+    let d = zeros(64)
+    put(mut d, 0, CAPTURE)
+    put(mut d, 4, index)
+    put(mut d, 12, omacam.sys.O_CLOEXEC.to_u32()) // and to be read only
+    if ask(v.fd, EXPBUF, mut d) != 0 { return -1 }
+    v.lent.push((index, signed(get(d, 16))))
+    signed(get(d, 16))
+}
+
 /// Sets the exposure bias, where the camera has one. Answers 0, or an errno.
 pub fn Device.expose(mut v: Device, ev: f32) -> i32 needs { omacam.sys.Sys } {
-    let n = nearest(v.biases, ev)
-    if n == .None || n == v.bias { return 0 }
-    v.bias = n
+    if nearest(v.biases, ev) is .Some(n) { v.set(EXPOSURE_BIAS, n.to_i32()) } else { 0 }
+}
+
+/// Sets a control, where the camera has it, until `stop`. Answers 0, or an errno.
+priv fn Device.set(mut v: Device, id: u32, value: i32) -> i32 needs { omacam.sys.Sys } {
+    let before = control(v.fd, id)
+    if before is .Some(old) && old != value {
+        let code = change(v.fd, id, value)
+        let known = false
+        for c in v.changed { if c.0 == id { known = true } }
+        if code == 0 && !known { v.changed.push((id, old)) }
+        return code
+    }
+    0
+}
+
+priv fn change(fd: i32, id: u32, value: i32) -> i32 needs { omacam.sys.Sys } {
     let d = zeros(8)
-    put(mut d, 0, EXPOSURE_BIAS)
-    put(mut d, 4, n ?? 0)
-    ask(v.fd, S_CTRL, mut d)
+    put(mut d, 0, id)
+    put(mut d, 4, unsigned(value))
+    ask(fd, S_CTRL, mut d)
 }
 
 /// Stops the stream and lets go of the camera. Answers 0, or an errno.
@@ -490,11 +542,23 @@ pub fn Device.stop(mut v: Device) -> i32 needs { omacam.sys.Sys } {
         put(mut off, 0, CAPTURE)
         code = ask(v.fd, STREAMOFF, mut off)
     }
+    for c in v.changed { let _ = change(v.fd, c.0, c.1) }
+    v.changed.clear()
     for m in v.maps { let _ = omacam.sys.Sys.munmap(m.0, m.1) }
     v.maps.clear()
+    // What is lent stays with the compositor until it is done with it, whatever is closed here.
+    v.forget()
+    for l in v.lent { v.retired.push(l.1) }
+    v.lent.clear()
     // Closing it frees its buffers.
     if v.fd >= 0 { let _ = omacam.sys.Sys.close(v.fd) }
     v.fd = -1
     v.streams = false
     code
+}
+
+/// Closes what the stream before had lent.
+pub fn Device.forget(mut v: Device) needs { omacam.sys.Sys } {
+    for fd in v.retired { let _ = omacam.sys.Sys.close(fd) }
+    v.retired.clear()
 }

@@ -346,6 +346,8 @@ priv struct Server {
     known: Vec<str> = [],
     models: Vec<str> = [],
     announced: bool = false,
+    /// The window shows V4L2 pictures in the camera's own memory.
+    lending: bool = false,
     /// It was said that there is no library, and that a node can't be opened.
     complained: bool = false,
     refused: bool = false,
@@ -358,7 +360,7 @@ priv const NO_RAW_STREAM: str = "raw stream beside the processed one"
 priv const EINVAL: i32 = 22
 
 priv fn serve(p: Post) needs { omacam.sys.Sys, omacam.dl.Dl, omacam.bridge.Bridge, Turner } {
-    let s = Server { bell: omacam.sys.event() }
+    let s = Server { bell: omacam.sys.event(), lending: p.options.dmabuf }
     // Without a single media controller libcamera has nothing to find: where there is a camera of
     // another kind it isn't even loaded.
     if omacam.video.any_media() || s.others(p, false).is_empty() {
@@ -396,6 +398,7 @@ priv fn serve(p: Post) needs { omacam.sys.Sys, omacam.dl.Dl, omacam.bridge.Bridg
         if s.live && s.stream.direct { s.frames(p) }
     }
     s.stop(p)
+    s.device.forget()
     s.library.close()
     let _ = omacam.sys.Sys.close(s.bell)
 }
@@ -520,7 +523,7 @@ priv fn Server.show(mut s: Server, p: Post, request: u32, meta: omacam.backend.F
 }
 
 /// The frames of a V4L2 camera that wait.
-priv fn Server.frames(mut s: Server, p: Post) needs { omacam.sys.Sys, Turner } {
+priv fn Server.frames(mut s: Server, p: Post) needs { omacam.sys.Sys, omacam.bridge.Bridge, Turner } {
     // As in `news`: for the screen only the last one counts.
     let last: Option<omacam.video.Ready> = .None
     while true {
@@ -543,6 +546,16 @@ priv fn Server.frames(mut s: Server, p: Post) needs { omacam.sys.Sys, Turner } {
     }
     let .Some(f) = last else { return }
     let t = s.stream
+    if s.lending {
+        let fd = s.device.lend(f.index)
+        if fd >= 0 {
+            s.stream.lent.push(f.index)
+            if p.show(s.frame(.Dmabuf { fd, offset: 0, buffer: f.index }, omacam.backend.Shown {}, meta_of(f), .None)) is .Some(old) && old.pixels is .Dmabuf { buffer, .. } { s.give_back(p, buffer) }
+            return
+        }
+        s.lending = false
+        p.log(.Warn, "the driver doesn't share its memory: copying camera=\"${t.camera}\"")
+    }
     let (at, length) = s.device.memory(f.index)
     let bytes = std.num.min(t.stride.to_u64() * t.size.height.to_u64(), length)
     let got = p.slot(t.generation, t.size, t.stride, t.layout, .Raw { at, bytes })
@@ -575,7 +588,8 @@ priv fn Server.hand_back(mut s: Server, p: Post, index: u32) needs { omacam.sys.
 
 /// Starts a V4L2 camera.
 priv fn Server.begin_direct(mut s: Server, p: Post, generation: u64, camera: str, size: Option<omacam.backend.Size>, buffers: u32, still: bool, controls: omacam.backend.Controls) needs { omacam.sys.Sys } fails { omacam.bridge.Failed } {
-    let run = s.device.start(camera, size, buffers, if controls.settings is .Some(e) { .Some(e.ev) } else { .None })?
+    let ev: Option<f32> = if controls.settings is .Some(e) { .Some(e.ev) } else { .None }
+    let run = s.device.start(camera, omacam.video.Wish { size, buffers, ev, steady: !still, lending: s.lending && !still })?
     p.log(.Info, "V4L2 stream generation=$generation camera=\"$camera\" purpose=${if still { "Still" } else { "Preview" }} asked=${named(size)} size=${run.size.text()} buffers=${run.buffers} max_fps=${if run.max_fps is .Some(f) { "$f" } else { "none" }}")
     s.stream = Stream { direct: true, generation, camera: camera.clone(), size: run.size, stride: run.stride, layout: run.layout, still, max_fps: run.max_fps }
     s.live = true
@@ -611,7 +625,7 @@ priv fn Server.give_back(mut s: Server, p: Post, buffer: u32) needs { omacam.sys
     for i in 0..s.stream.lent.len() {
         if s.stream.lent[i] == buffer {
             let _ = s.stream.lent.swap_remove(i) ?? 0
-            s.requeue(p, buffer)
+            if s.stream.direct { s.hand_back(p, buffer) } else { s.requeue(p, buffer) }
             return
         }
     }
@@ -641,12 +655,14 @@ priv fn Server.command(mut s: Server, p: Post, move command: omacam.backend.Comm
         },
         .Release => {
             s.stop(p)
+            s.device.forget()
             if s.library.is_open() {
                 s.library.close()
                 p.log(.Info, "camera manager released")
             }
             omacam.pool.clear(p.pool)
         }
+        .Lend { on } => s.lending = on && p.options.dmabuf,
         .GiveBack { generation, buffer } => if s.live && s.stream.generation == generation { s.give_back(p, buffer) },
     }
 }
@@ -654,9 +670,9 @@ priv fn Server.command(mut s: Server, p: Post, move command: omacam.backend.Comm
 /// Stops the stream, if there is one, and says so.
 priv fn Server.stop(mut s: Server, p: Post) needs { omacam.sys.Sys, omacam.bridge.Bridge } {
     if !s.live { return }
-    // The window gets a moment to hand back lent buffers: they are closed with the camera.
+    // The window gets a moment to hand back lent buffers: libcamera's are closed with the camera.
     let until = omacam.sys.now_ms() + LENT_WAIT
-    while !s.stream.lent.is_empty() {
+    while !s.stream.lent.is_empty() && !s.stream.direct {
         let left = until - omacam.sys.now_ms()
         if left <= 0 || !omacam.sys.wait_for(p.asked, left.to_i32()) { break }
         let (commands, end) = p.commands()
@@ -665,9 +681,10 @@ priv fn Server.stop(mut s: Server, p: Post) needs { omacam.sys.Sys, omacam.bridg
                 for i in 0..s.stream.lent.len() { if i < s.stream.lent.len() && s.stream.lent[i] == buffer { let _ = s.stream.lent.swap_remove(i) ?? 0 } }
             } else { s.deferred.push(c) }
         }
-        if end { break }
+        // Whoever called this still has to hear of it: the bell was silenced just now.
+        if end { omacam.sys.ring(p.asked); break }
     }
-    if !s.stream.lent.is_empty() { p.log(.Warn, "stopping with buffers still lent count=${s.stream.lent.len()}") }
+    if !s.stream.lent.is_empty() && !s.stream.direct { p.log(.Warn, "stopping with buffers still lent count=${s.stream.lent.len()}") }
     let direct = s.stream.direct
     let code = if direct { s.device.stop() } else { s.library.stop() }
     if code != 0 { p.log(.Warn, "stop failed error=\"${if direct { omacam.video.problem(code) } else { s.library.reason(code) }}\"") }

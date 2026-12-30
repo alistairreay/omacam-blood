@@ -48,6 +48,7 @@ test "numbers in the kernel's structures" {
     assert signed(0xffff_ffff) == -1
     assert signed(0x8000_0000) == std.i32.MIN
     assert signed(7) == 7
+    for v in [0i32, 7, -1, std.i32.MIN, std.i32.MAX] { assert signed(unsigned(v)) == v }
     put(mut d, 0, 0xffff_f830)
     put(mut d, 4, 0xffff_ffff)
     assert long(d, 0) == -2000

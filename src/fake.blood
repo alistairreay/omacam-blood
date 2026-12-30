@@ -136,7 +136,7 @@ pub fn Fake.handle(mut f: Fake, move cmd: omacam.backend.Command, now: i64, mut 
         }
         .Release => f.stop(mut out),
         // Every frame is a copy of its own: nothing was lent.
-        .GiveBack { .. } => {}
+        .GiveBack { .. } | .Lend { .. } => {}
     }
 }
 
