@@ -124,14 +124,24 @@ NEON, because these processors are slow. A Night photo of 12 MP needs more than
 
 Not on a phone yet.
 
-On an iPad 3, version 0.3.3 ran before it could read that iPad's cameras, with a
-made-up one: 30 pictures a second, 11 MB of memory (PSS), 0.4 s from the start to
-the first picture, and 4 % of the GPU's time, all of it the compositor's. It took
-69 % of one core, part of which made up the pictures. The code for the real
-cameras was tried with a stand-in that answers as `apple-h4isp` does (photos,
-Night, HDR, videos, both cameras, all turns of the screen; on ARMv7 without the
-videos), and with the virtual camera of a 32-bit ARM kernel. It hasn't run on the
-iPad yet.
+On an iPad 3 (32-bit ARM, 1 GB of memory, a screen of 2048x1536) it ran with that
+iPad's own cameras, read through V4L2. Both viewfinders were upright, and both
+cameras took photos, of 2592x1936 and of 640x480. Compared with the camera app
+that came with its system, [Orchard Linux's](https://github.com/OrchardLinux/camera)
+in Qt 6 (not the original of this port), with the rear camera:
+
+|                                     | Orchard's, 1280x720 | This port, 1280x960 |
+|-------------------------------------|--------------------:|--------------------:|
+| Start to first picture, first time  |               3.5 s |               0.6 s |
+| Start to first picture, again       |               2.2 s |               0.5 s |
+| Memory (PSS)                        |            69.9 MiB |            19.5 MiB |
+| Time the GPU was busy               |                48 % |                 2 % |
+
+Both showed about 9 pictures a second from the rear camera, the port 15 from the
+front one and 30 from a made-up one. Why the rear one is slower hasn't been looked
+into, and the CPU time with the real cameras hasn't been compared. Night, HDR and videos have only been tried with a stand-in that answers as the
+iPad's driver does, and videos not on 32-bit ARM. Reading cameras was also
+tried on a 32-bit ARM kernel with its virtual camera.
 
 On x86-64 the whole program ran, with a real compositor and
 with libcamera's made-up cameras: photos, Night, videos, all lenses, touch and
