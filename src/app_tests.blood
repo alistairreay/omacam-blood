@@ -1,0 +1,142 @@
+namespace omacam.app
+
+const S: i64 = 1_000_000_000
+
+/// The app with made up cameras, and the time as the test says.
+struct Stage { a: App, f: omacam.fake.Fake, now: i64 = 0, saved: u32 = 0, sounds: u32 = 0, homes: u32 = 0, closed: bool = false }
+
+fn stage(cameras: bool) -> Stage {
+    let f = omacam.fake.Fake.new(omacam.fake.Options {})
+    let spec = omacam.lens.TableSpec.builtin(["google,cheetah"])
+    let a = new(Start { script: true }, omacam.settings.Settings {}, omacam.theme.stock(false), omacam.lens.TableSpec.empty())
+    a.w = 480
+    a.h = 1040
+    let s = Stage { a: move a, f: move f, now: S }
+    s.a.now = s.now
+    let list: Vec<omacam.backend.CameraInfo> = if cameras { s.f.cameras() } else { [] }
+    s.a.cameras(spec, list)
+    s
+}
+
+/// Lets so much time pass.
+fn Stage.run(mut s: Stage, ms: i64) {
+    let until = s.now + ms * 1_000_000
+    while s.now < until {
+        s.now += 5_000_000
+        s.a.now = s.now
+        let out: Vec<omacam.backend.Event> = []
+        if s.f.next_wake() != 0 && s.f.next_wake() <= s.now { s.f.step(s.now, mut out) }
+        s.serve(mut out)
+        s.a.tick()
+        s.serve(mut out)
+    }
+}
+
+fn Stage.serve(mut s: Stage, mut out: Vec<omacam.backend.Event>) {
+    while !out.is_empty() || !s.a.effects.is_empty() {
+        for e in move std.mem.take(mut out) { s.a.on_event(move e) }
+        for e in move std.mem.take(mut s.a.effects) {
+            match move e {
+                .Send(command) => s.f.handle(move command, s.now, mut out),
+                .Save(_) => s.saved += 1,
+                .Sound => s.sounds += 1,
+                .Home => s.homes += 1,
+                .Close => s.closed = true,
+                _ => {},
+            }
+        }
+    }
+}
+
+fn key(sym: u32) -> omacam.keyboard.Stroke { omacam.keyboard.stroke(sym, 0, false, false) }
+
+test "what Escape does" {
+    // Nothing while something is being taken; then the Pro panel closes; then it goes home, or
+    // closes a window without cameras.
+    assert leaving(true, false, true, true) == .Ignore
+    assert leaving(false, true, true, true) == .Ignore
+    assert leaving(false, false, true, true) == .ClosePro
+    assert leaving(false, false, true, false) == .ClosePro
+    assert leaving(false, false, false, true) == .GoHome
+    assert leaving(false, false, false, false) == .CloseWindow
+}
+
+test "Escape goes from the inside out" {
+    let s = stage(true)
+    s.run(500)
+    s.a.set_pro(true)
+    s.a.show_sheet(.Some(0))
+    s.a.key(key(0xff1b))
+    assert !s.a.sheet && s.a.pro
+    s.a.key(key(0xff1b))
+    s.run(10)
+    assert !s.a.pro && s.homes == 0
+    s.a.key(key(0xff1b))
+    s.run(10)
+    assert s.homes == 1 && !s.closed
+}
+
+test "without cameras it says so after ten seconds" {
+    let s = stage(false)
+    s.run(9_900)
+    assert s.a.waiting == .Looking
+    s.run(200)
+    assert s.a.waiting == .Nothing
+    s.a.key(key(0xff1b))
+    s.run(10)
+    assert s.closed
+}
+
+test "a photo makes a sound, a flash and a file" {
+    let s = stage(true)
+    s.run(800)
+    assert s.a.camera == s.f.cameras()[1].id
+    s.a.press_shutter()
+    s.run(2500)
+    assert s.saved == 1 && s.sounds == 1
+    // The volume keys do it, too, unless that is off.
+    s.a.key(key(0x1008ff11))
+    s.run(2500)
+    assert s.saved == 2
+    s.a.settings.volume_shutter = false
+    s.a.key(key(0x1008ff13))
+    s.run(2500)
+    assert s.saved == 2
+}
+
+test "the timer counts down first" {
+    let s = stage(true)
+    s.run(800)
+    s.a.settings.timer = .Three
+    s.a.press_shutter()
+    s.run(2800)
+    assert s.saved == 0
+    s.run(2500)
+    assert s.saved == 1
+}
+
+test "a pinch zooms and a preset goes back" {
+    let s = stage(true)
+    s.run(800)
+    s.a.pointer_down(1, 180.0, 400.0)
+    s.a.pointer_down(2, 300.0, 400.0)
+    for i in 1..11 {
+        s.a.pointer_move(1, 180.0 - i.to_f64() * 6.0, 400.0)
+        s.a.pointer_move(2, 300.0 + i.to_f64() * 6.0, 400.0)
+    }
+    s.a.pointer_up(1)
+    s.a.pointer_up(2)
+    s.run(1000)
+    assert (s.a.view.zoom - 2.0).abs() < 0.05
+    s.a.zoom_to(1.0, .Preset)
+    s.run(1000)
+    assert s.a.view.zoom == 1.0
+}
+
+test "HDR from the command line isn't kept" {
+    let a = new(Start { taking: .Hdr }, omacam.settings.Settings {}, omacam.theme.stock(false), omacam.lens.TableSpec.empty())
+    assert a.settings.hdr && !a.stored().hdr
+    a.set_hdr(false)
+    a.set_hdr(true)
+    assert a.stored().hdr
+}

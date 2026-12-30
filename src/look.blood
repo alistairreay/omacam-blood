@@ -448,12 +448,20 @@ fn App.draw_toast(mut a: App, mut c: omacam.canvas.Canvas) needs { omacam.sys.Sy
     let shown = a.toasting.at(a.now, 250, mut a.moving)
     let text = a.toasts[a.toasts.len() - 1].clone()
     let st = style(TEXT, WHITE, true)
-    let most = std.f64.max(std.f64.min(a.w.to_f64() - 32.0, 520.0) - 66.0, 60.0)
+    // Towards the side of the picture that is down with the phone on its side; 0 upright.
+    let lean = std.f64.sin(deg * std.f64.PI / 180.0)
+    let side = lean.abs()
+    let (tall, low) = (a.finder().1, a.h.to_f64())
+    let along = a.w.to_f64() + (tall - a.w.to_f64()) * side
+    let most = std.f64.max(std.f64.min(along - 32.0, 520.0) - 66.0, 60.0)
     let wide = std.f64.min(c.width(text, st).ceil(), most)
     let high = c.paragraph_height(wide, text, st)
     let w = wide + 66.0
     let h = high + 24.0
-    let b = box(((a.w.to_f64() - w) / 2.0).floor(), a.h.to_f64() - 24.0 - h + (1.0 - shown) * (h + 24.0), w, h)
+    let edge = 24.0 + h / 2.0 - (1.0 - shown) * (h + 24.0)
+    let x = a.w.to_f64() / 2.0 * (1.0 - side) + (if lean < 0.0 { a.w.to_f64() - edge } else { edge }) * side
+    let y = (low - edge) * (1.0 - side) + tall / 2.0 * side
+    let b = box((x - w / 2.0).floor(), (y - h / 2.0).round(), w, h)
     let t = c.turn(b, deg)
     c.alpha = shown
     c.fill(b, 0xf2303030, std.f64.min(h / 2.0, 21.0))

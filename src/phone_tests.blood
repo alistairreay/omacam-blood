@@ -1,0 +1,20 @@
+namespace omacam.phone
+
+test "a place" {
+    let f = fix_from(52.5, 13.4, 34.0, 12.0, 7)
+    assert f == .Some(Fix { latitude: 52.5, longitude: 13.4, altitude: .Some(34.0), accuracy: 12.0, at: 7 })
+    // GeoClue's word for an altitude it doesn't know is the lowest number there is.
+    if fix_from(0.0, 0.0, -1.7976931348623157e308, std.f64.INFINITY, 0) is .Some(g) { assert g.altitude is .None && g.accuracy == std.f64.INFINITY } else { assert false }
+    assert fix_from(91.0, 0.0, 0.0, 1.0, 0) is .None
+    assert fix_from(std.f64.INFINITY, 0.0, 0.0, 1.0, 0) is .None
+}
+
+test "a gyroscope record" {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(1_000_000_123)
+    for v in [0.5f32, -0.25f32, 2.0f32] { b.push_u32_le(std.f32.to_bits(v)) }
+    b.push_u32_le(7)
+    assert b.len() == RECORD
+    let r = record(b.view_of())
+    assert r.t_ns == 1_000_000_123 && r.x == 0.5 && r.y == -0.25
+}
