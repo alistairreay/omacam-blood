@@ -1,0 +1,200 @@
+/// What the raw merge's finish takes: the ISP's numbers from a frame's metadata, and the look from
+/// the camera's libcamera tuning file.
+namespace omacam.merge
+
+/// Hue and vibrance by hue, and the shadow lift (libcamera's Look).
+@derive(Copy, Eq)
+pub struct Look {
+    /// Hue shift in radians at 0, 30, ... 330 degrees.
+    pub hue_shift: [f32; 12] = [0.0; 12],
+    pub vibrance: [f32; 12] = [0.0; 12],
+    pub vibrance_limit: f32 = 1.0,
+    pub tone_lift: f32 = 0.0,
+}
+
+/// The post-filter's strengths (libcamera's Detail, scaled by gain).
+@derive(Copy, Eq)
+pub struct Detail {
+    pub denoise: f32 = 0.0,
+    pub chroma_denoise: f32 = 0.0,
+    pub sharpen: f32 = 0.0,
+}
+
+/// The strengths libcamera's Detail sets for a frame at `gain` (analog times digital), from the
+/// tuning's base values and the Sharpness control.
+pub fn Detail.for_gain(base: Detail, sharpness: f32, gain: f32) -> Detail {
+    let g = std.f32.max(gain, 1.0)
+    Detail {
+        denoise: std.f32.min(base.denoise * std.f32.sqrt(g), 0.15),
+        chroma_denoise: std.f32.min(base.chroma_denoise * std.f32.sqrt(g), 0.25),
+        sharpen: base.sharpen * sharpness / (1.0 + std.f32.log2(g) / 3.0),
+    }
+}
+
+/// libcamera's radial lens shading (Omamobile's LensShading), as the tuning file gives it: each
+/// colour times 1 + k1 r^2 + k2 r^4, after the black level and before the white balance, with r the
+/// distance from the sensor's centre over half its diagonal.
+@derive(Copy, Eq)
+pub struct Shading {
+    pub k1: [f32; 3] = [0.0; 3],
+    pub k2: [f32; 3] = [0.0; 3],
+    /// Red's and blue's further gain over the frame, 1 + c . (x, y, x^2, y^2, xy, x^2 y^2, x^4,
+    /// y^4) with x and y from its centre in fractions of its size (LensShading's colourR and
+    /// colourB).
+    pub color_r: [f32; 8] = [0.0; 8],
+    pub color_b: [f32; 8] = [0.0; 8],
+}
+
+/// What a camera's libcamera tuning file (the simple pipeline's YAML) says about the finish. The
+/// rest of `Isp` comes from each frame's metadata.
+@derive(Copy, Eq)
+pub struct Tuning {
+    pub look: Look = Look {},
+    pub detail: Detail = Detail {},
+    pub shading: Option<Shading> = .None,
+}
+
+/// Reads the `Look`, `Detail` and `LensShading` sections of a tuning file. Missing sections or keys
+/// keep libcamera's defaults (no look, no detail). Only the flow style the tuning files use is
+/// understood: `key: 1.0` and `key: [ 1, 2, ... ]`, a list possibly over several lines.
+pub fn Tuning.parse(yaml: str) -> Tuning {
+    let t = Tuning {}
+    let section = ""
+    let key = ""
+    // The numbers of a list still open.
+    let open = false
+    let nums: Vec<f32> = []
+    for raw in yaml.split("\n") {
+        let text = raw.split("#")[0].trim()
+        let value = ""
+        if open {
+            value = text
+        } else if text.starts_with("- ") {
+            let name = text.replace("- ", "")
+            section = name.replace(":", "")
+            continue
+        } else {
+            let pair = text.split_once(":") catch { _ => continue }
+            key = pair.before.trim()
+            value = pair.after.trim()
+            nums = []
+            open = value.starts_with("[")
+        }
+        if value.contains("]") { open = false }
+        for part in value.replace("[", "").replace("]", "").split(",") {
+            nums.push(std.num.parse_f32(part.trim()) catch { _ => continue })
+        }
+        if !open { t.take(section, key, nums) }
+    }
+    if open { t.take(section, key, nums) }
+    t
+}
+
+priv fn Tuning.take(mut t: Tuning, section: str, key: str, nums: Vec<f32>) {
+    let one: Option<f32> = if nums.is_empty() { .None } else { .Some(nums[0]) }
+    match (section, key) {
+        ("Look", "hueShift") => { if nums.len() == 12 { for i in 0u64..12 { t.look.hue_shift[i] = nums[i] * (std.f32.PI / 180.0) } } }
+        ("Look", "vibrance") => { if nums.len() == 12 { for i in 0u64..12 { t.look.vibrance[i] = std.f32.max(nums[i], 0.0) } } }
+        ("Look", "vibranceLimit") => t.look.vibrance_limit = std.f32.max(one ?? 1.0, 0.05),
+        ("Look", "toneLift") => t.look.tone_lift = std.f32.max(one ?? 0.0, 0.0),
+        ("Detail", "sharpen") => t.detail.sharpen = one ?? 0.0,
+        ("Detail", "denoise") => t.detail.denoise = one ?? 0.0,
+        ("Detail", "chromaDenoise") => t.detail.chroma_denoise = one ?? 0.0,
+        ("LensShading", _) => {
+            let s = t.shading ?? Shading {}
+            match (key, nums.len()) {
+                ("k1", 3) => { for i in 0u64..3 { s.k1[i] = nums[i] } }
+                ("k2", 3) => { for i in 0u64..3 { s.k2[i] = nums[i] } }
+                ("colourR", 8) => { for i in 0u64..8 { s.color_r[i] = nums[i] } }
+                ("colourB", 8) => { for i in 0u64..8 { s.color_b[i] = nums[i] } }
+                _ => return
+            }
+            t.shading = .Some(s)
+        }
+        _ => {}
+    }
+}
+
+/// Where libcamera's simple pipeline looks for a sensor's tuning file, in order.
+pub const TUNING_DIRS: [str; 2] = ["/etc/libcamera/ipa/simple", "/usr/share/libcamera/ipa/simple"]
+
+/// The tuning files libcamera's simple pipeline tries for a camera, in order (Omamobile's libcamera
+/// looks for a camera's own tuning file first): the model and the last two parts of the camera's
+/// id, its bus and address, then the model alone.
+pub fn tuning_names(model: str, id: str) -> Vec<str> {
+    let parts = id.split("/")
+    let names: Vec<str> = []
+    if parts.len() >= 2 && parts[parts.len() - 2] != "" { names.push("$model-${parts[parts.len() - 2]}-${parts[parts.len() - 1]}.yaml") }
+    names.push("$model.yaml")
+    names
+}
+
+/// Everything the software ISP's debayer and post-filter take.
+@derive(Copy, Eq)
+pub struct Isp {
+    /// Black level on the 0..1 scale of the ISP's 8-bit samples.
+    pub black: f32 = 0.0,
+    /// White balance gains: red, green, blue.
+    pub awb: [f32; 3] = [1.0; 3],
+    /// The colour matrix with the saturation folded in, row by row.
+    pub ccm: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+    /// Exponent of the display encoding.
+    pub gamma: f32 = 0.454_545_44,
+    /// The contrast curve's exponent (`contrast_exp`).
+    pub contrast_exp: f32 = 1.0,
+    pub look: Look = Look {},
+    pub detail: Detail = Detail {},
+    pub shading: Option<Shading> = .None,
+}
+
+/// The finish the ISP would give the frame `raw`, from its metadata and its sensor's tuning.
+pub fn Isp.of(raw: omacam.backend.IspMeta, meta: omacam.backend.FrameMeta, tuning: Tuning) -> Isp {
+    let gains: (f32, f32) = meta.color_gains ?? (1.0, 1.0)
+    let gain = (meta.analog_gain ?? 1.0) * std.f32.max(meta.digital_gain ?? 1.0, 1.0)
+    let p = Isp {
+        // SensorBlackLevels count on a 16-bit scale; the ISP takes the 8 high bits.
+        black: (raw.black_level ?? 0.0) / 256.0 / 255.0,
+        awb: [gains.0, 1.0, gains.1],
+        gamma: 1.0 / (raw.gamma ?? 2.2),
+        contrast_exp: contrast_exp(raw.contrast ?? 1.0),
+        look: tuning.look,
+        detail: tuning.detail.for_gain(raw.sharpness ?? 1.0, gain),
+        shading: tuning.shading,
+    }
+    // Without a matrix the ISP applies no saturation either.
+    if raw.color_matrix is .Some(m) { p.ccm = with_saturation(m, raw.saturation ?? 1.0) }
+    p
+}
+
+/// libcamera's contrast exponent for a Contrast control value.
+pub fn contrast_exp(contrast: f32) -> f32 {
+    let a = std.f64.clamp(contrast.to_f64() * (std.f64.PI / 4.0), 0.0, std.f64.HALF_PI - 0.00001)
+    (std.f64.sin(a) / std.f64.cos(a)).to_f32()
+}
+
+/// A colour matrix with libcamera's saturation folded in: through BT.601 YCbCr, the chroma scaled.
+pub fn with_saturation(ccm: [f32; 9], saturation: f32) -> [f32; 9] {
+    let to_ycc: [f64; 9] = [
+        0.256788235294, 0.504129411765, 0.0979058823529,
+        -0.148223529412, -0.290992156863, 0.439215686275,
+        0.439215686275, -0.367788235294, -0.0714274509804,
+    ]
+    let s = saturation.to_f64()
+    let from_ycc: [f64; 9] = [
+        1.16438356164, 0.0, 1.59602678571 * s,
+        1.16438356164, -0.391762290094 * s, -0.812967647235 * s,
+        1.16438356164, 2.01723214285 * s, 0.0,
+    ]
+    let m: [f64; 9] = [0.0; 9]
+    for i in 0u64..9 { m[i] = ccm[i].to_f64() }
+    let all = matrix_product(matrix_product(from_ycc, to_ycc), m)
+    let out: [f32; 9] = [0.0; 9]
+    for i in 0u64..9 { out[i] = all[i].to_f32() }
+    out
+}
+
+priv fn matrix_product(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
+    let o: [f64; 9] = [0.0; 9]
+    for i in 0u64..3 { for j in 0u64..3 { for k in 0u64..3 { o[3 * i + j] += a[3 * i + k] * b[3 * k + j] } } }
+    o
+}

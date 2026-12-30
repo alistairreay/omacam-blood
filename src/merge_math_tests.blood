@@ -1,0 +1,13 @@
+namespace omacam.merge
+
+test "exp8 follows exp" {
+    let worst: f32 = 0.0
+    for i in 0..4000 {
+        let x = 0.0f32 - i.to_f32() * 0.0021
+        let got = exp8(f8(x)).lane(3)
+        let want = std.f32.exp(x)
+        worst = std.f32.max(worst, std.f32.abs(got / want - 1.0))
+    }
+    dbg(worst)
+    assert worst < 3.0e-7
+}

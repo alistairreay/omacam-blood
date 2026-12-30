@@ -1,0 +1,474 @@
+/// From a picture on the screen to a picture for the video encoder, in one pass: the part that
+/// is recorded, scaled to the video's size, turned to the file's orientation, as brightness
+/// (one byte a pixel) and colour (two bytes for every four).
+///
+/// The numbers are those of BT.709 in their limited range, and a colour sample sits on the left
+/// of its four pixels: what GStreamer's own converter makes for the same video, and what players
+/// expect of an HD film that says nothing else.
+///
+/// The work goes in tiles that fit the processor's nearest cache. Of the two directions to
+/// scale in, the first is done on the rows as they lie in memory; then the colours are
+/// calculated and written as columns, so the second direction lies along rows as well.
+namespace omacam.convert
+
+/// Which part of a picture becomes a video frame, and how.
+@derive(Copy)
+pub struct Job {
+    /// The picture: 4 bytes a pixel (blue, green, red, unused), `stride` pixels in a row.
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    /// The part to record, in pixels of the picture; fractions count.
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    /// Left and right change places first: what a mirror showed becomes what the camera saw.
+    pub mirror: bool = false,
+    /// Then the picture turns clockwise by these degrees.
+    pub turn: u32 = 0,
+    /// The video frame. Both sides are multiples of 8.
+    pub out_width: u32,
+    pub out_height: u32,
+    /// Colour samples in pairs after the brightness (NV12), or first all of one kind and then
+    /// all of the other (I420).
+    pub nv12: bool = false,
+}
+
+/// The bytes of a video frame.
+pub fn frame_bytes(width: u32, height: u32) -> u64 { width.to_u64() * height.to_u64() * 3 / 2 }
+
+/// A place between two rows (or columns): the first of them, and how much of the second, in 128ths.
+@derive(Copy)
+struct At { i: u32, w: u32 }
+
+/// Where `n` samples lie, spread over `size` pixels from `from`, inside `whole` pixels. `half`
+/// samples are apart twice as far; `on` puts each on the first of its two, not between them.
+priv fn places(n: u64, from: f64, size: f64, whole: u32, back: bool, half: bool, on: bool) -> Vec<At> {
+    let out: Vec<At> = Vec.with_capacity(n)
+    let step = size / n.to_f64()
+    let count = if half { n / 2 } else { n }
+    // Pairs of pixels have their middle half a pixel further on, and there are half as many.
+    let most = (if half { whole / 2 } else { whole }) - 1
+    for i in 0..count {
+        let t = if !half { i.to_f64() + 0.5 } else if on { i.to_f64() * 2.0 + 0.5 } else { i.to_f64() * 2.0 + 1.0 }
+        let p = if back { from + size - t * step } else { from + t * step } - 0.5
+        let q = std.f64.clamp(if half { (p - 0.5) / 2.0 } else { p }, 0.0, most.to_f64())
+        let v = (q * 128.0).round().to_u32()
+        // The last one is all of the second row, for there is no third.
+        out.push(if v / 128 >= most { At { i: most - 1, w: 128 } } else { At { i: v / 128, w: v % 128 } })
+    }
+    out
+}
+
+/// Video columns (or rows) done at a time, and picture columns in a tile.
+priv const DEEP: u64 = 32
+priv const WIDE: u64 = 128
+/// A tile with the columns that the samples at its end need too.
+priv const ROW: u64 = 136
+
+/// The buffers a tile goes through.
+struct Tile {
+    /// Rows of the picture, scaled in the first direction: the last one of the tiles before,
+    /// then `DEEP` new ones.
+    rows: Vec<u32>,
+    /// Brightness and colour with rows and columns exchanged: `DEEP` bytes a row.
+    light: Vec<u32>,
+    tint: Vec<u32>,
+}
+
+/// Fills `out` with the video frame. False when something doesn't fit.
+pub fn convert(j: Job, src: [u8], mut out: [u8]) -> bool {
+    let ow = j.out_width.to_u64()
+    let oh = j.out_height.to_u64()
+    if ow == 0 || oh == 0 || ow % 8 != 0 || oh % 8 != 0 || ow > 8192 || oh > 8192 || j.width < 16 || j.height < 2 || j.width % 2 != 0 || j.stride < j.width { return false }
+    if out.len() < frame_bytes(j.out_width, j.out_height) || src.len() < ((j.height.to_u64() - 1) * j.stride.to_u64() + j.width.to_u64()) * 4 { return false }
+    if !(j.w > 0.0 && j.h > 0.0 && std.f64.is_finite(j.x) && std.f64.is_finite(j.y) && std.f64.is_finite(j.w) && std.f64.is_finite(j.h)) { return false }
+    let turned = j.turn % 180 == 90
+    // First direction: down the picture. Second: across it.
+    let na = if turned { ow } else { oh }
+    let nb = if turned { oh } else { ow }
+    let a_back = j.turn % 360 == 90 || j.turn % 360 == 180
+    let b_back = (j.turn % 360 == 180 || j.turn % 360 == 270) != j.mirror
+    let down = places(na, j.y, j.h, j.height, a_back, false, false)
+    // In the order of the picture; `b_back` says the video has them the other way round.
+    let across = places(nb, j.x, j.w, j.width, false, false, false)
+    let tints = places(nb, j.x, j.w, j.width, false, true, !turned && !b_back)
+    if !turned && b_back { shift_tints(mut tints, j) }
+    let t = Tile { rows: Vec.filled((DEEP + 1) * ROW, 0), light: Vec.filled(ROW * DEEP / 4, 0), tint: Vec.filled(ROW / 2 * DEEP / 4, 0) }
+    let edges: Vec<u32> = Vec.filled(j.width.to_u64() + ROW, 0)
+    let start = across[0].i.to_u64() & ~7u64
+    if tints[0].i.to_u64() * 2 < start { start = tints[0].i.to_u64() * 2 & ~7u64 }
+    let k: u64 = 0
+    while k < na {
+        let left = start
+        let b: u64 = 0
+        let c: u64 = 0
+        while b < nb || c < nb / 2 {
+            // The samples that lie in this tile.
+            let b1 = b
+            while b1 < nb && across[b1].i.to_u64() < left + WIDE { b1 += 1 }
+            let c1 = c
+            while c1 < nb / 2 && tints[c1].i.to_u64() * 2 < left + WIDE { c1 += 1 }
+            if b1 > b || c1 > c {
+                let cols = std.num.min(ROW, j.width.to_u64() - left)
+                blend_rows(j, src, down, k, left, cols, mut t.rows.view_of_mut(), mut edges.view_of_mut())
+                lights(t.rows, cols, mut t.light.view_of_mut())
+                colours(t.rows, cols, turned, mut t.tint.view_of_mut())
+                if turned {
+                    put(j, t, across, tints, left, k, b, b1, c, c1, b_back, mut out)
+                } else {
+                    put_across(j, t, across, tints, left, k, b, b1, c, c1, b_back, mut out)
+                }
+            }
+            b = b1
+            c = c1
+            left += WIDE
+        }
+        k += DEEP
+    }
+    true
+}
+
+/// A mirrored video row counts from the picture's right: the colour sample then sits on the
+/// right one of its two pixels.
+priv fn shift_tints(mut tints: Vec<At>, j: Job) {
+    let n = tints.len() * 2
+    let step = j.w / n.to_f64()
+    let most = (j.width / 2 - 1).to_f64()
+    for i in 0..tints.len() {
+        let p = j.x + (i.to_f64() * 2.0 + 1.5) * step - 0.5
+        let v = (std.f64.clamp((p - 0.5) / 2.0, 0.0, most) * 128.0).round().to_u32()
+        tints[i] = if v / 128 >= j.width / 2 - 1 { At { i: j.width / 2 - 2, w: 128 } } else { At { i: v / 128, w: v % 128 } }
+    }
+}
+
+@inline(always)
+priv fn halves(v: simd<u32, 4>) -> simd<i16, 8> {
+    let b = [0u8; 16]
+    std.simd.u32x4.store(v, mut b, 0)
+    std.simd.i16x8.load(b, 0)
+}
+
+@inline(always)
+priv fn whole(v: simd<i16, 8>) -> simd<u32, 4> {
+    let b = [0u8; 16]
+    std.simd.i16x8.store(v, mut b, 0)
+    std.simd.u32x4.load(b, 0)
+}
+
+@inline(always)
+priv fn unsigned(v: simd<i32, 4>) -> simd<u32, 4> {
+    let b = [0u8; 16]
+    std.simd.i32x4.store(v, mut b, 0)
+    std.simd.u32x4.load(b, 0)
+}
+
+/// Between two rows, byte by byte: `w` 128ths of the second.
+@inline(always)
+@overflow(wrap)
+priv fn between(a: simd<u32, 4>, b: simd<u32, 4>, w: simd<i16, 8>) -> simd<u32, 4> {
+    let low = std.simd.u32x4.splat(0x00ff00ff)
+    let eight = std.simd.u32x4.splat(8)
+    let round = std.simd.i16x8.splat(64)
+    let seven = std.simd.i16x8.splat(7)
+    let ea = halves(a & low)
+    let oa = halves(a >> eight & low)
+    let e = ea + ((halves(b & low) - ea) * w + round >> seven)
+    let o = oa + ((halves(b >> eight & low) - oa) * w + round >> seven)
+    whole(e) | whole(o) << eight
+}
+
+/// The mean of two, byte by byte, rounded up.
+@inline(always)
+@overflow(wrap)
+priv fn mean(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
+    (a | b) - ((a ^ b) >> std.simd.u32x4.splat(1) & std.simd.u32x4.splat(0x7f7f7f7f))
+}
+
+/// The rows for `DEEP` samples from `k`, `cols` pixels from `left`. The row before them is kept
+/// in `edges` from the last time.
+@overflow(wrap)
+priv fn blend_rows(j: Job, src: [u8], down: [At], k: u64, left: u64, cols: u64, mut rows: [u32], mut edges: [u32]) {
+    for i in 0..DEEP {
+        let p = down[std.num.min(k + i, down.len() - 1)]
+        let a = (p.i.to_u64() * j.stride.to_u64() + left) * 4
+        let above = src[a..a + cols * 4]
+        let b = a + j.stride.to_u64() * 4
+        let below = src[b..b + cols * 4]
+        let to = (i + 1) * ROW
+        let w = std.simd.i16x8.splat(p.w.to_i16())
+        let c: u64 = 0
+        while c + 4 <= cols {
+            std.simd.u32x4.store_slice(between(std.simd.u32x4.load(above, c * 4), std.simd.u32x4.load(below, c * 4), w), mut rows, to + c)
+            c += 4
+        }
+        // The last two of an even width.
+        while c < cols {
+            rows[to + c] = blend1(above, below, c, p.w)
+            c += 1
+        }
+    }
+    for c in 0..cols { rows[c] = if k == 0 { rows[ROW + c] } else { edges[left + c] } }
+    for c in 0..std.num.min(cols, WIDE) { edges[left + c] = rows[DEEP * ROW + c] }
+    if cols > WIDE && left + cols == j.width.to_u64() { for c in WIDE..cols { edges[left + c] = rows[DEEP * ROW + c] } }
+    // Past the picture's edge its last pixel goes on.
+    for i in 0..=DEEP { for c in cols..ROW { rows[i * ROW + c] = rows[i * ROW + cols - 1] } }
+}
+
+priv fn blend1(above: [u8], below: [u8], c: u64, w: u32) -> u32 {
+    let out: u32 = 0
+    for b in 0u64..4 {
+        let v = above[c * 4 + b].to_u32() * (128 - w) + below[c * 4 + b].to_u32() * w + 64 >> 7
+        out |= v << (b * 8).to_u32()
+    }
+    out
+}
+
+/// The brightness of 4 pixels, 0 to 255 each.
+@inline(always)
+@overflow(wrap)
+priv fn light(v: simd<u32, 4>, br: simd<i16, 8>, g: simd<i16, 8>, add: simd<i32, 4>) -> simd<u32, 4> {
+    let low = std.simd.u32x4.splat(0x00ff00ff)
+    let s = std.simd.i16x8.madd(halves(v & low), br) + std.simd.i16x8.madd(halves(v >> std.simd.u32x4.splat(8) & low), g) + add
+    unsigned(s >> std.simd.i32x4.splat(15))
+}
+
+/// Pixel rows become brightness columns: four pixels of four rows are the bytes of four words.
+@overflow(wrap)
+priv fn lights(rows: [u32], cols: u64, mut out: [u32]) {
+    // Blue and red, green (times 32768), and the 16 that black has.
+    let br = std.simd.i16x8.from_array([2032, 5983, 2032, 5983, 2032, 5983, 2032, 5983])
+    let g = std.simd.i16x8.from_array([20127, 0, 20127, 0, 20127, 0, 20127, 0])
+    let add = std.simd.i32x4.splat(16 * 32768 + 16384)
+    let n = (cols + 3) / 4
+    for r in 0..DEEP / 4 {
+        let at = (r * 4 + 1) * ROW
+        for i in 0..n {
+            let c = i * 4
+            let a = light(std.simd.u32x4.load_slice(rows, at + c), br, g, add)
+            let b = light(std.simd.u32x4.load_slice(rows, at + ROW + c), br, g, add)
+            let d = light(std.simd.u32x4.load_slice(rows, at + 2 * ROW + c), br, g, add)
+            let e = light(std.simd.u32x4.load_slice(rows, at + 3 * ROW + c), br, g, add)
+            let v = a | b << std.simd.u32x4.splat(8) | d << std.simd.u32x4.splat(16) | e << std.simd.u32x4.splat(24)
+            let to = c * (DEEP / 4) + r
+            out[to] = std.simd.u32x4.lane(v, 0)
+            out[to + DEEP / 4] = std.simd.u32x4.lane(v, 1)
+            out[to + DEEP / 2] = std.simd.u32x4.lane(v, 2)
+            out[to + DEEP / 4 * 3] = std.simd.u32x4.lane(v, 3)
+        }
+    }
+}
+
+/// The two colour samples of four pixels, as the lower two bytes of each word (the first and
+/// the second), 0 to 255 each.
+@inline(always)
+@overflow(wrap)
+priv fn tint(v: simd<u32, 4>) -> simd<u32, 4> {
+    let low = std.simd.u32x4.splat(0x00ff00ff)
+    let br = halves(v & low)
+    let g = halves(v >> std.simd.u32x4.splat(8) & low)
+    let add = std.simd.i32x4.splat(128 * 32768 + 16384)
+    let down = std.simd.i32x4.splat(15)
+    let u = std.simd.i16x8.madd(br, std.simd.i16x8.from_array([14392, -3298, 14392, -3298, 14392, -3298, 14392, -3298])) + std.simd.i16x8.madd(g, std.simd.i16x8.from_array([-11094, 0, -11094, 0, -11094, 0, -11094, 0])) + add >> down
+    let w = std.simd.i16x8.madd(br, std.simd.i16x8.from_array([-1320, 14392, -1320, 14392, -1320, 14392, -1320, 14392])) + std.simd.i16x8.madd(g, std.simd.i16x8.from_array([-13072, 0, -13072, 0, -13072, 0, -13072, 0])) + add >> down
+    unsigned(u) | unsigned(w) << std.simd.u32x4.splat(8)
+}
+
+/// Rows of pixels become columns of colour samples, one for each two rows and two columns, the
+/// two kinds side by side.
+/// In a turned picture a sample sits on the first of its two rows (a quarter of it comes from
+/// each neighbour), else between them.
+@overflow(wrap)
+priv fn colours(rows: [u32], cols: u64, turned: bool, mut out: [u32]) {
+    let n = (cols + 7) / 8
+    for r in 0..DEEP / 4 {
+        let at = (r * 4 + 1) * ROW
+        for i in 0..n {
+            let c = i * 8
+            let a = tint(quarter(rows, at + c, turned))
+            let b = tint(quarter(rows, at + 2 * ROW + c, turned))
+            let v = a | b << std.simd.u32x4.splat(16)
+            let to = i * 4 * (DEEP / 4) + r
+            out[to] = std.simd.u32x4.lane(v, 0)
+            out[to + DEEP / 4] = std.simd.u32x4.lane(v, 1)
+            out[to + DEEP / 2] = std.simd.u32x4.lane(v, 2)
+            out[to + DEEP / 4 * 3] = std.simd.u32x4.lane(v, 3)
+        }
+    }
+}
+
+/// Eight pixels of the row at `at` and the one after it (and the one before) as four.
+@inline(always)
+@overflow(wrap)
+priv fn quarter(rows: [u32], at: u64, turned: bool) -> simd<u32, 4> {
+    let a = std.simd.u32x4.load_slice(rows, at)
+    let b = std.simd.u32x4.load_slice(rows, at + 4)
+    let c = std.simd.u32x4.load_slice(rows, at + ROW)
+    let d = std.simd.u32x4.load_slice(rows, at + ROW + 4)
+    if turned {
+        c = mean(c, std.simd.u32x4.load_slice(rows, at - ROW))
+        d = mean(d, std.simd.u32x4.load_slice(rows, at - ROW + 4))
+    }
+    let e = mean(a, c)
+    let f = mean(b, d)
+    mean(four(e, f, 0), four(e, f, 1))
+}
+
+/// Every other pixel of eight.
+@inline(always)
+@overflow(wrap)
+priv fn four(a: simd<u32, 4>, b: simd<u32, 4>, n: u64) -> simd<u32, 4> {
+    std.simd.u32x4.from_array([std.simd.u32x4.lane(a, n), std.simd.u32x4.lane(a, n + 2), std.simd.u32x4.lane(b, n), std.simd.u32x4.lane(b, n + 2)])
+}
+
+/// One finished row of `DEEP` bytes from a tile of columns.
+@inline(always)
+@overflow(wrap)
+priv fn finish(tile: [u32], p: At, first: u64) -> (simd<u32, 4>, simd<u32, 4>) {
+    let at = (p.i.to_u64() - first) * (DEEP / 4)
+    let w = std.simd.i16x8.splat(p.w.to_i16())
+    let next = at + DEEP / 4
+    (between(std.simd.u32x4.load_slice(tile, at), std.simd.u32x4.load_slice(tile, next), w), between(std.simd.u32x4.load_slice(tile, at + 4), std.simd.u32x4.load_slice(tile, next + 4), w))
+}
+
+/// The same for colours; for I420 the first 16 bytes are of the first kind.
+@inline(always)
+priv fn finish_tint(tile: [u32], p: At, first: u64, pairs: bool) -> (simd<u32, 4>, simd<u32, 4>) {
+    let v = finish(tile, p, first)
+    if pairs { return v }
+    let eight = std.simd.u32x4.splat(8)
+    (evens(v.0, v.1), evens(v.0 >> eight, v.1 >> eight))
+}
+
+/// Every other byte of 32.
+@inline(always)
+priv fn evens(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
+    let low = std.simd.u32x4.splat(0x00ff00ff)
+    let eight = std.simd.u32x4.splat(8)
+    let x = a & low
+    let y = b & low
+    let c = halves(x | x >> eight)
+    let d = halves(y | y >> eight)
+    whole(std.simd.i16x8.from_array([std.simd.i16x8.lane(c, 0), std.simd.i16x8.lane(c, 2), std.simd.i16x8.lane(c, 4), std.simd.i16x8.lane(c, 6), std.simd.i16x8.lane(d, 0), std.simd.i16x8.lane(d, 2), std.simd.i16x8.lane(d, 4), std.simd.i16x8.lane(d, 6)]))
+}
+
+/// Turned by a quarter: a tile's rows are rows of the video.
+@overflow(wrap)
+priv fn put(j: Job, t: Tile, across: [At], tints: [At], left: u64, k: u64, b0: u64, b1: u64, c0: u64, c1: u64, back: bool, mut out: [u8]) {
+    let ow = j.out_width.to_u64()
+    let oh = j.out_height.to_u64()
+    let n = std.num.min(DEEP, ow - k)
+    for s in b0..b1 {
+        let r = if back { oh - 1 - s } else { s }
+        let v = finish(t.light, across[s], left)
+        store(v.0, v.1, mut out, r * ow + k, n)
+    }
+    let whole = ow * oh
+    for s in c0..c1 {
+        let r = if back { oh / 2 - 1 - s } else { s }
+        let v = finish_tint(t.tint, tints[s], left / 2, j.nv12)
+        if j.nv12 {
+            store(v.0, v.1, mut out, whole + r * ow + k, n)
+        } else {
+            store(v.0, v.0, mut out, whole + r * ow / 2 + k / 2, n / 2)
+            store(v.1, v.1, mut out, whole + whole / 4 + r * ow / 2 + k / 2, n / 2)
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store(a: simd<u32, 4>, b: simd<u32, 4>, mut out: [u8], at: u64, n: u64) {
+    if n == 32 {
+        std.simd.u32x4.store(a, mut out, at)
+        std.simd.u32x4.store(b, mut out, at + 16)
+    } else if n == 16 {
+        std.simd.u32x4.store(a, mut out, at)
+    } else {
+        let d = [0u8; 32]
+        std.simd.u32x4.store(a, mut d, 0)
+        std.simd.u32x4.store(b, mut d, 16)
+        for i in 0..n { out[at + i] = d[i] }
+    }
+}
+
+/// Not turned, or upside down: a tile's rows are columns of the video.
+priv fn put_across(j: Job, t: Tile, across: [At], tints: [At], left: u64, k: u64, b0: u64, b1: u64, c0: u64, c1: u64, back: bool, mut out: [u8]) {
+    let ow = j.out_width.to_u64()
+    let oh = j.out_height.to_u64()
+    let n = std.num.min(DEEP, oh - k)
+    let whole = ow * oh
+    columns(t.light, false, across, left, b0, b1, 0, n, k * ow, ow, back, mut out)
+    if j.nv12 {
+        for s in c0..c1 {
+            let v = finish_tint(t.tint, tints[s], left / 2, j.nv12)
+            let d = [0u8; 32]
+            std.simd.u32x4.store(v.0, mut d, 0)
+            std.simd.u32x4.store(v.1, mut d, 16)
+            let x = if back { ow / 2 - 1 - s } else { s }
+            for i in 0..n / 2 {
+                out[whole + (k / 2 + i) * ow + x * 2] = d[i * 2]
+                out[whole + (k / 2 + i) * ow + x * 2 + 1] = d[i * 2 + 1]
+            }
+        }
+    } else {
+        columns(t.tint, true, tints, left / 2, c0, c1, 0, n / 2, whole + k / 2 * (ow / 2), ow / 2, back, mut out)
+        columns(t.tint, true, tints, left / 2, c0, c1, 2, n / 2, whole + whole / 4 + k / 2 * (ow / 2), ow / 2, back, mut out)
+    }
+}
+
+/// Writes samples `s0` to `s1` of a tile as columns of a plane that starts at `base` and has
+/// `wide` bytes a row: `n` rows, from the eights of bytes that start with number `from`.
+@overflow(wrap)
+priv fn columns(tile: [u32], tint: bool, p: [At], first: u64, s0: u64, s1: u64, from: u64, n: u64, base: u64, wide: u64, back: bool, mut out: [u8]) {
+    let s = s0
+    let d: [u64; 32] = [0; 32]
+    while s < s1 {
+        let m = std.num.min(s1 - s, 8)
+        for i in 0..8u64 {
+            // Short of eight, the last is there again, and written first or not at all.
+            let place = p[std.num.min(s + i, s1 - 1)]
+            let v = if tint { finish_tint(tile, place, first, false) } else { finish(tile, place, first) }
+            let at = if back { 7 - i } else { i }
+            for q in 0..2u64 {
+                d[q * 8 + at] = std.simd.u32x4.lane(v.0, q * 2).to_u64() | std.simd.u32x4.lane(v.0, q * 2 + 1).to_u64() << 32
+                d[(q + 2) * 8 + at] = std.simd.u32x4.lane(v.1, q * 2).to_u64() | std.simd.u32x4.lane(v.1, q * 2 + 1).to_u64() << 32
+            }
+        }
+        for g in 0..n / 8 {
+            let q = (g + from) * 8
+            swap_bytes(mut d, q)
+            for r in 0..8u64 {
+                let at = base + (g * 8 + r) * wide
+                if m == 8 {
+                    std.bytes.store_u64_le_slice(mut out, at + (if back { wide - 8 - s } else { s }), d[q + r])
+                } else if back {
+                    for i in 0..m { out[at + wide - 1 - s - i] = (d[q + r] >> ((7 - i) * 8) & 0xff).to_u8() }
+                } else {
+                    for i in 0..m { out[at + s + i] = (d[q + r] >> (i * 8) & 0xff).to_u8() }
+                }
+            }
+        }
+        s += m
+    }
+}
+
+/// Eight words of eight bytes change rows and columns.
+@overflow(wrap)
+priv fn swap_bytes(mut d: [u64; 32], q: u64) {
+    for i in 0..4u64 { swap(mut d, q + i * 2, q + i * 2 + 1, 8, 0x00ff00ff00ff00ff) }
+    for i in 0..2u64 {
+        swap(mut d, q + i * 4, q + i * 4 + 2, 16, 0x0000ffff0000ffff)
+        swap(mut d, q + i * 4 + 1, q + i * 4 + 3, 16, 0x0000ffff0000ffff)
+    }
+    for i in 0..4u64 { swap(mut d, q + i, q + i + 4, 32, 0x00000000ffffffff) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn swap(mut d: [u64; 32], a: u64, b: u64, bits: u64, mask: u64) {
+    let x = (d[a] >> bits ^ d[b]) & mask
+    d[b] ^= x
+    d[a] ^= x << bits
+}

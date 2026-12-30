@@ -1,0 +1,73 @@
+/// What the file shows, its numbers and its pipeline. (`check` and `clip` record real ones.)
+namespace omacam.record
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() < 1e-9 }
+
+test "a crop takes 16:9 out of 4:3 and zooms about the centre" {
+    // The ultrawide's 2008x1508 to 1920x1080: full width, 1129.5 rows.
+    let (x, y, w, h) = crop_for(2008, 1508, 1.0, 1.0, 1920.0 / 1080.0, Look {})
+    assert near(x, 0.0) && near(w, 2008.0) && near(h, 1129.5) && near(y, (1508.0 - 1129.5) / 2.0)
+    // At 2x, half of that each way.
+    let z = crop_for(2008, 1508, 1.0, 1.0, 1920.0 / 1080.0, Look { scale: 2.0 })
+    assert near(z.0, 502.0) && near(z.2, 1004.0) && near(z.3, 564.75)
+    // Below 1 never widens past the frame.
+    assert crop_for(2008, 1136, 1.0, 1.0, 16.0 / 9.0, Look { scale: 0.5 }) == crop_for(2008, 1136, 1.0, 1.0, 16.0 / 9.0, Look {})
+    // An upright picture: the same with the sides exchanged.
+    let u = crop_for(1508, 2008, 1.0, 1.0, 1080.0 / 1920.0, Look {})
+    assert near(u.1, 0.0) && near(u.3, 2008.0) && near(u.2, 1129.5)
+}
+
+test "crops stay inside the frame" {
+    let nan: f64 = std.f64.NAN
+    let sizes: [(u32, u32); 4] = [(2008, 1136), (2008, 1508), (1912, 1368), (640, 480)]
+    let shifts: [(f64, f64); 4] = [(0.0, 0.0), (0.04, -0.04), (-0.5, 0.5), (nan, 0.0)]
+    let scales: [f64; 6] = [1.0, 1.3, 2.0, 3.7, 10.0, nan]
+    for (fw, fh) in sizes {
+        for scale in scales {
+            for (dx, dy) in shifts {
+                let (x, y, w, h) = crop_for(fw, fh, 1.0, 1.0, 16.0 / 9.0, Look { scale, dx, dy })
+                assert x >= 0.0 && y >= 0.0 && w >= 2.0 && h >= 2.0
+                assert x + w <= fw.to_f64() + 1e-9 && y + h <= fh.to_f64() + 1e-9
+            }
+        }
+    }
+}
+
+test "crops follow the centre, the shift and the coverage" {
+    // At 2x, a centre 0.1 right of the middle moves the crop 200 pixels.
+    let a = crop_for(2000, 1500, 1.0, 1.0, 4.0 / 3.0, Look { scale: 2.0 })
+    let b = crop_for(2000, 1500, 1.0, 1.0, 4.0 / 3.0, Look { scale: 2.0, cx: 0.6 })
+    let c = crop_for(2000, 1500, 1.0, 1.0, 4.0 / 3.0, Look { scale: 2.0, dx: 0.1 })
+    assert near(b.0 - a.0, 200.0) && near(c.0, b.0)
+    // A 16:9 frame that covers 74 % of a 4:3 picture's height, into 16:9 at 1x: the whole frame.
+    let d = crop_for(2016, 1136, 0.988, 0.74, 16.0 / 9.0, Look {})
+    assert d.2 > 2014.0 && d.3 > 1133.0
+    // At 2x it shows the same share of the scene as a lens that covers the whole picture.
+    let e = crop_for(2016, 1136, 0.988, 0.74, 16.0 / 9.0, Look { scale: 2.0 })
+    assert (e.2 - 2016.0 * 0.5 / 0.988).abs() < 1e-6
+}
+
+test "bitrates grow with the size" {
+    assert bitrate_kbps(1920, 1080, 30) == 11820
+    assert bitrate_kbps(1280, 720, 30) == 5253
+    assert bitrate_kbps(64, 64, 30) == 500
+}
+
+test "elapsed time reads like a clock" {
+    assert format_elapsed(7) == "0:07"
+    assert format_elapsed(754) == "12:34"
+    assert format_elapsed(3723) == "1:02:03"
+}
+
+test "the pipeline says what the original's says" {
+    let o = Options { dir: "/x", stamp: "s", width: 1920, height: 1080, rotation: 270, created: .Some("2026-10-14T15:24:10.123-04:00\" ! x") }
+    assert tags(o) == "image-orientation=rotate-270,datetime=(datetime)2026-10-14T15:24:10.123-04:00x"
+    let t = describe(o, .X264, .Microphone, "/x/a\"b.mp4")
+    assert t.contains("format=I420,width=1920,height=1080")
+    assert t.contains("x264enc speed-preset=ultrafast tune=zerolatency bitrate=11820 key-int-max=60 threads=0 ! video/x-h264,profile=baseline,stream-format=avc,alignment=au")
+    assert t.contains("mp4mux name=mux ! filesink async=false location=\"/x/ab.mp4\" pipewiresrc ! queue")
+    let v = describe(o, .V4l2H264, .None, "/x/a.mp4")
+    assert v.contains("format=NV12") && v.contains("video_bitrate=11820000,frame_level_rate_control_enable=1,video_gop_size=60") && !v.contains("opusenc")
+    assert describe(o, .Vp8, .None, "/x/a.webm").contains("vp8enc deadline=1 cpu-used=8 threads=4 target-bitrate=11820000 keyframe-max-dist=60 ! taginject")
+    assert orientation_tag(90) == "rotate-90" && orientation_tag(0) == "rotate-0"
+}

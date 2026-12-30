@@ -1,0 +1,445 @@
+/// libcamera, which speaks only C++, by the C functions of `bridge/omacam-camera.h`. The library
+/// is opened when the first real camera is needed. This file turns its words into the program's
+/// types and back; when to do what is decided in `omacam.camera`.
+namespace omacam.bridge
+
+pub shareable extern service Bridge {
+    @indirect priv fn plain_c(fp: u64, o: std.ffi.CSize) -> i32
+    @indirect priv fn close_c(fp: u64, o: std.ffi.CSize)
+    @indirect priv fn open_c(fp: u64, bell: i32, mut error: i32) -> std.ffi.CSize
+    @indirect priv fn text_c(fp: u64, code: i32, @ptr mut text: [u8], size: i32)
+    @indirect priv fn camera_c(fp: u64, o: std.ffi.CSize, index: i32, @ptr mut words: [u32], @ptr mut text: [u8], size: i32)
+    @indirect priv fn configure_c(fp: u64, o: std.ffi.CSize, @ptr id: [u8], @ptr want: [u32], @ptr mut got: [u32], @ptr mut text: [u8], size: i32) -> i32
+    @indirect priv fn run_c(fp: u64, o: std.ffi.CSize, @ptr controls: [u32], count: i32, @ptr mut got: [u32]) -> i32
+    @indirect priv fn take_c(fp: u64, o: std.ffi.CSize, @ptr mut words: [u32], @ptr mut text: [u8], size: i32) -> i32
+    @indirect priv fn buffer_c(fp: u64, o: std.ffi.CSize, request: i32, raw: i32, @ptr mut words: [u32]) -> std.ffi.CSize
+    @indirect priv fn requeue_c(fp: u64, o: std.ffi.CSize, request: i32, @ptr controls: [u32], count: i32) -> i32
+}
+
+/// The functions, in this order.
+priv const NAMES: [str; 12] = [
+    "omc_abi", "omc_open", "omc_close", "omc_error_text", "omc_cameras", "omc_camera", "omc_configure", "omc_run",
+    "omc_stop", "omc_take", "omc_buffer", "omc_requeue",
+]
+/// The version of the header.
+priv const ABI: i32 = 1
+
+/// A slot: how many words, and the words.
+priv const SLOT: u64 = 10
+
+// `enum omc_control`.
+priv const AE_ENABLE: u32 = 0
+priv const AE_METERING_MODE: u32 = 1
+priv const EXPOSURE_VALUE: u32 = 2
+priv const EXPOSURE_TIME: u32 = 3
+priv const EXPOSURE_TIME_MODE: u32 = 4
+priv const ANALOGUE_GAIN: u32 = 5
+priv const ANALOGUE_GAIN_MODE: u32 = 6
+priv const AWB_ENABLE: u32 = 7
+priv const AWB_MODE: u32 = 8
+priv const COLOUR_GAINS: u32 = 9
+priv const COLOUR_TEMPERATURE: u32 = 10
+priv const FRAME_DURATION_LIMITS: u32 = 11
+priv const AF_MODE: u32 = 12
+priv const AF_METERING: u32 = 13
+priv const AF_WINDOWS: u32 = 14
+priv const AF_TRIGGER: u32 = 15
+priv const AF_PAUSE: u32 = 16
+priv const LENS_POSITION: u32 = 17
+priv const CONTROLS: u64 = 18
+/// `OMC_META_GAMMA` and one.
+priv const METAS: u64 = 14
+priv const TEXT: u64 = 1024
+
+/// The open library, and libcamera while it runs.
+pub struct Library {
+    priv calls: Vec<u64> = [],
+    /// libcamera's camera manager and what belongs to it; 0 while it is let go.
+    priv at: u64 = 0,
+    priv words: Vec<u32> = [],
+    priv text: Vec<u8> = [],
+}
+
+/// Nothing is opened yet.
+pub fn new() -> Library { Library {} }
+
+/// What a configuration came to.
+pub struct Proposal {
+    /// How far it is from the wish: 0 as asked, 1 adjusted, 2 not possible.
+    pub status: u32 = 0,
+    pub fourcc: u32 = 0,
+    /// Not linear.
+    pub modifier: bool = false,
+    pub size: omacam.backend.Size = omacam.backend.Size {},
+    pub stride: u32 = 0,
+    pub frame_bytes: u32 = 0,
+    pub buffers: u32 = 0,
+    /// The raw stream: where its red sample sits, size and stride, when its format is one the
+    /// merge reads.
+    pub first_red: Option<(u8, u8)> = .None,
+    pub raw_size: omacam.backend.Size = omacam.backend.Size {},
+    pub raw_stride: u32 = 0,
+    /// As libcamera writes it.
+    pub text: str = "",
+}
+
+/// What a start came to.
+@derive(Copy)
+pub struct Running {
+    pub buffers: u32 = 0,
+    /// Requests that couldn't be queued.
+    pub idle: u32 = 0,
+    pub max_fps: Option<f64> = .None,
+}
+
+/// A step that failed, and why.
+pub struct Failed {
+    pub step: str,
+    pub why: str,
+    /// ENOMEM: worth another try with less.
+    pub memory: bool = false,
+}
+
+/// Something new.
+pub enum News {
+    Nothing,
+    /// A frame, in the buffers of `request`; the camera wants it back.
+    Frame { request: u32, complete: bool, picture: bool, raw: bool },
+    Added,
+    Removed(str),
+}
+
+/// A picture in the camera's own memory.
+@derive(Copy)
+pub struct Memory { pub at: u64 = 0, pub fd: i32 = -1, pub offset: u32 = 0, pub length: u32 = 0 }
+
+priv fn size(v: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(v) }
+priv fn signed(v: u32) -> i32 { if v < 0x8000_0000 { v.to_i32() } else { (v.to_i64() - 0x1_0000_0000).to_i32() } }
+priv fn bits(v: i32) -> u32 { if v >= 0 { v.to_u32() } else { (v.to_i64() + 0x1_0000_0000).to_u32() } }
+
+/// Opens the first of these files that is there. Answers what went wrong, or nothing.
+pub fn Library.load(mut l: Library, paths: [str]) -> str needs { Bridge, omacam.dl.Dl, omacam.sys.Sys } {
+    if !l.calls.is_empty() { return "" }
+    let lib = omacam.dl.open(paths)
+    if lib == 0 { return omacam.dl.error() }
+    let calls: Vec<u64> = []
+    if !omacam.dl.find_all(lib, NAMES, mut calls) { return omacam.dl.error() }
+    let abi = Bridge.plain_c(calls[0], size(0))
+    if abi != ABI { return "the camera library is of another version ($abi instead of $ABI)" }
+    l.calls = calls
+    l.words = Vec.filled(256, 0)
+    l.text.resize_u8(TEXT, 0)
+    ""
+}
+
+pub fn Library.is_loaded(l: Library) -> bool { !l.calls.is_empty() }
+pub fn Library.is_open(l: Library) -> bool { l.at != 0 }
+
+/// Starts libcamera; `bell` is rung when `take` has something. Answers 0, or an errno.
+pub fn Library.open(mut l: Library, bell: i32) -> i32 needs { Bridge } {
+    let error: i32 = 0
+    if l.at == 0 { l.at = Bridge.open_c(l.calls[1], bell, mut error).to_u64() }
+    error
+}
+
+/// Lets go of every camera and of libcamera.
+pub fn Library.close(mut l: Library) needs { Bridge } {
+    if l.at != 0 { Bridge.close_c(l.calls[2], size(l.at)) }
+    l.at = 0
+}
+
+/// An errno in words, as Rust's programs write it.
+pub fn Library.reason(mut l: Library, code: i32) -> str needs { Bridge } {
+    Bridge.text_c(l.calls[3], code, mut l.text.view_of_mut(), TEXT.to_i32())
+    "${l.said()} (os error $code)"
+}
+
+/// The text the library just wrote.
+priv fn Library.said(l: Library) -> str { std.text.from_utf8_lossy(l.text[0..std.bytes.find_byte(l.text, 0, l.text.len(), 0)]) }
+
+/// The cameras there are.
+pub fn Library.cameras(mut l: Library) -> Vec<omacam.backend.CameraInfo> needs { Bridge } {
+    let out: Vec<omacam.backend.CameraInfo> = []
+    if l.at == 0 { return out }
+    let n = Bridge.plain_c(l.calls[4], size(l.at))
+    for i in 0..n {
+        Bridge.camera_c(l.calls[5], size(l.at), i, mut l.words.view_of_mut(), mut l.text.view_of_mut(), TEXT.to_i32())
+        let id = l.said()
+        let from = id.len() + 1
+        let model = std.text.from_utf8_lossy(l.text[from..std.bytes.find_byte(l.text, from, l.text.len(), 0)])
+        out.push(camera(id, model, l.words))
+    }
+    out
+}
+
+/// One camera from the words of `omc_camera`.
+priv fn camera(id: str, model: str, w: [u32]) -> omacam.backend.CameraInfo {
+    let caps = caps(w)
+    omacam.backend.CameraInfo {
+        id: id.clone(),
+        location: if w[0] == 0 { .External } else { match w[1] { 0 => .Front, 1 => .Back, _ => .External } },
+        rotation: if w[SLOT] == 0 { 0 } else { ((signed(w[SLOT + 1]) % 360 + 360) % 360).to_u32() },
+        model: model.clone(),
+        autofocus: has(w, AF_MODE),
+        af_windows: has(w, AF_WINDOWS),
+        // The coordinates AfWindows use: ScalerCropMaximum where the camera reports it, else (the
+        // simple pipeline) the sensor's active area, from its origin.
+        crop_maximum: if w[2 * SLOT] >= 4 {
+            .Some(omacam.backend.Rect { x: signed(w[2 * SLOT + 1]), y: signed(w[2 * SLOT + 2]), width: w[2 * SLOT + 3], height: w[2 * SLOT + 4] })
+        } else if w[3 * SLOT] >= 4 {
+            .Some(omacam.backend.Rect { x: 0, y: 0, width: w[3 * SLOT + 3], height: w[3 * SLOT + 4] })
+        } else { .None },
+        caps,
+    }
+}
+
+/// Where a control's range starts among the words.
+priv fn place(key: u32) -> u64 { 4 * SLOT + 4 * key.to_u64() }
+priv fn has(w: [u32], key: u32) -> bool { w[place(key)] != 0 }
+
+/// The range at `at`, when it is one of numbers.
+priv fn range(w: [u32], at: u64) -> Option<(f64, f64)> {
+    let (lo, hi) = match w[at] {
+        2 => (signed(w[at + 1]).to_f64(), signed(w[at + 2]).to_f64()),
+        3 => (std.f32.from_bits(w[at + 1]).to_f64(), std.f32.from_bits(w[at + 2]).to_f64()),
+        _ => (0.0f64, -1.0f64),
+    }
+    if hi >= lo { .Some((lo, hi)) } else { .None }
+}
+priv fn floats(r: Option<(f64, f64)>) -> Option<(f32, f32)> { if r is .Some(v) { .Some((v.0.to_f32(), v.1.to_f32())) } else { .None } }
+priv fn wholes(r: Option<(f64, f64)>) -> Option<(i32, i32)> { if r is .Some(v) { .Some((v.0.to_i32(), v.1.to_i32())) } else { .None } }
+
+/// What the camera offers for exposure, white balance and focus by hand. A libcamera without one
+/// of the controls just leaves it disabled in the app.
+priv fn caps(w: [u32]) -> omacam.backend.Caps {
+    let awb = has(w, AWB_ENABLE)
+    omacam.backend.Caps {
+        ev: floats(range(w, place(EXPOSURE_VALUE))),
+        exposure_time: wholes(range(w, place(EXPOSURE_TIME))),
+        gain: floats(range(w, place(ANALOGUE_GAIN))),
+        manual_exposure: has(w, EXPOSURE_TIME_MODE) || has(w, AE_ENABLE),
+        awb_modes: has(w, AWB_MODE),
+        color_temperature: if awb { wholes(range(w, place(COLOUR_TEMPERATURE))) } else { .None },
+        lens_position: if has(w, AF_MODE) { floats(range(w, place(LENS_POSITION))) } else { .None },
+        ae_enable: has(w, AE_ENABLE),
+        ae_metering: has(w, AE_METERING_MODE) && has(w, AF_WINDOWS),
+        af_pause: has(w, AF_PAUSE),
+        color_gains: if awb { floats(range(w, place(COLOUR_GAINS))) } else { .None },
+    }
+}
+
+/// Takes a camera and asks for a processed stream (and a raw one beside it) of `wanted`, the
+/// library's own choice when there is none. `read`: the processor reads the frames.
+pub fn Library.configure(mut l: Library, id: str, wanted: Option<omacam.backend.Size>, buffers: u32, raw: bool, read: bool) -> Proposal needs { Bridge } fails { Failed } {
+    let s = wanted ?? omacam.backend.Size {}
+    let want: [u32; 5] = [s.width, s.height, buffers, if raw { 1 } else { 0 }, if read { 1 } else { 0 }]
+    let step = Bridge.configure_c(l.calls[6], size(l.at), "$id\0", want, mut l.words.view_of_mut(), mut l.text.view_of_mut(), TEXT.to_i32())
+    let w: [u32] = l.words
+    let code = signed(w[0])
+    if step != 0 { fail l.failure(step, code) }
+    Proposal {
+        status: w[1], fourcc: w[2], modifier: w[3] != 0, size: omacam.backend.size(w[4], w[5]), stride: w[6], frame_bytes: w[7], buffers: w[8],
+        // RGGB, GRBG, GBRG, BGGR.
+        first_red: if w[9] < 4 { .Some(((w[9] % 2).to_u8(), (w[9] / 2).to_u8())) } else { .None },
+        raw_size: omacam.backend.size(w[10], w[11]), raw_stride: w[12], text: l.said(),
+    }
+}
+
+/// Starts what `configure` proposed.
+pub fn Library.run(mut l: Library, controls: Vec<u32>) -> Running needs { Bridge } fails { Failed } {
+    let step = Bridge.run_c(l.calls[7], size(l.at), controls, controls.len().to_i32(), mut l.words.view_of_mut())
+    let w: [u32] = l.words
+    let code = signed(w[0])
+    if step != 0 { fail l.failure(step, code) }
+    Running {
+        buffers: w[1], idle: w[2],
+        // The shortest duration of a frame says how fast the mode can run.
+        max_fps: if range(w, 3) is .Some(us) && us.0 > 0.0 { .Some(1e6 / us.0) } else { .None },
+    }
+}
+
+priv fn Library.failure(mut l: Library, step: i32, code: i32) -> Failed needs { Bridge } {
+    // `enum omc_step`; what to say where libcamera gives no errno.
+    let (name, why) = match step {
+        1 => ("find camera", "no such camera"),
+        2 => ("acquire", ""),
+        3 => ("generate configuration", "no configuration"),
+        4 => ("configure", ""),
+        5 => ("stream", "no stream after configure"),
+        6 => ("raw stream", "no raw stream after configure"),
+        7 => ("allocate buffers", ""),
+        8 => ("allocate raw buffers", ""),
+        9 => ("map buffer", "mapping a buffer"),
+        10 => ("create request", "create_request failed"),
+        11 => ("add buffer", ""),
+        12 => ("add raw buffer", ""),
+        _ => ("start", ""),
+    }
+    Failed { step: name, why: if code != 0 { l.reason(code) } else { why }, memory: code == 12 }
+}
+
+/// Stops the stream and lets go of the camera. Answers 0, or an errno.
+pub fn Library.stop(mut l: Library) -> i32 needs { Bridge } { if l.at == 0 { 0 } else { Bridge.plain_c(l.calls[8], size(l.at)) } }
+
+/// The next news. A frame's metadata stays readable by `meta` and `isp` until the next call.
+pub fn Library.take(mut l: Library) -> News needs { Bridge } {
+    if l.at == 0 { return .Nothing }
+    match Bridge.take_c(l.calls[9], size(l.at), mut l.words.view_of_mut(), mut l.text.view_of_mut(), TEXT.to_i32()) {
+        1 => .Frame { request: l.words[0], complete: l.words[1] != 0, picture: l.words[2] != 0, raw: l.words[3] != 0 },
+        2 => .Added,
+        3 => .Removed(l.said()),
+        _ => .Nothing,
+    }
+}
+
+/// Where a request's picture lies, or its raw one.
+pub fn Library.memory(mut l: Library, request: u32, raw: bool) -> Memory needs { Bridge } {
+    let w: [u32; 3] = [0, 0, 0]
+    let at = Bridge.buffer_c(l.calls[10], size(l.at), request.to_i32(), if raw { 1 } else { 0 }, mut w).to_u64()
+    if at == 0 { Memory {} } else { Memory { at, fd: signed(w[0]), offset: w[1], length: w[2] } }
+}
+
+/// Gives a request back to the camera. Answers 0, or an errno.
+pub fn Library.requeue(l: Library, request: u32, controls: Vec<u32>) -> i32 needs { Bridge } {
+    Bridge.requeue_c(l.calls[11], size(l.at), request.to_i32(), controls, controls.len().to_i32())
+}
+
+/// The metadata's words of one kind, when there are `n` or more.
+priv fn meta(w: [u32], key: u64, n: u32) -> Option<u64> {
+    let at = 8 + key * SLOT
+    if w[at] >= n { .Some(at + 1) } else { .None }
+}
+priv fn whole(w: [u32], key: u64) -> Option<i32> { if meta(w, key, 1) is .Some(at) { .Some(signed(w[at])) } else { .None } }
+priv fn float(w: [u32], key: u64) -> Option<f32> { if meta(w, key, 1) is .Some(at) { .Some(std.f32.from_bits(w[at])) } else { .None } }
+
+/// What the camera says about the frame that `take` just gave.
+pub fn Library.frame_meta(l: Library) -> omacam.backend.FrameMeta {
+    let w: [u32] = l.words
+    omacam.backend.FrameMeta {
+        sequence: w[4],
+        timestamp_ns: if meta(w, 0, 2) is .Some(at) { ((w[at + 1] & 0x7fff_ffff).to_u64() << 32 | w[at].to_u64()).to_i64() } else { 0 },
+        exposure_us: whole(w, 1),
+        analog_gain: float(w, 2),
+        digital_gain: float(w, 3),
+        color_gains: if meta(w, 4, 2) is .Some(at) { .Some((std.f32.from_bits(w[at]), std.f32.from_bits(w[at + 1]))) } else { .None },
+        af_state: match whole(w, 5) { .Some(0) => .Some(.Idle), .Some(1) => .Some(.Scanning), .Some(2) => .Some(.Focused), .Some(3) => .Some(.Failed), _ => .None },
+        lens_position: float(w, 6),
+        ae_state: match whole(w, 7) { .Some(0) => .Some(.Idle), .Some(1) => .Some(.Searching), .Some(2) => .Some(.Converged), _ => .None },
+    }
+}
+
+/// What the software ISP used for that frame.
+pub fn Library.isp_meta(l: Library, sensor_model: Option<str>) -> omacam.backend.IspMeta {
+    let w: [u32] = l.words
+    let black: Option<f32> = .None
+    if meta(w, 8, 4) is .Some(at) {
+        let sum: f32 = 0.0
+        for i in 0u64..4u64 { sum += signed(w[at + i]).to_f32() }
+        black = .Some(sum / 4.0)
+    }
+    let matrix: Option<[f32; 9]> = .None
+    if meta(w, 9, 9) is .Some(at) {
+        let m: [f32; 9] = [0.0; 9]
+        for i in 0u64..9u64 { m[i] = std.f32.from_bits(w[at + i]) }
+        matrix = .Some(m)
+    }
+    omacam.backend.IspMeta {
+        sensor_model: sensor_model.clone(), black_level: black, color_matrix: matrix,
+        saturation: float(w, 10), contrast: float(w, 11), sharpness: float(w, 12), gamma: float(w, 13),
+    }
+}
+
+// Controls, as the list of operations the library takes. A later one of the same key wins, and
+// the library leaves out what the camera hasn't got.
+
+priv fn number(mut out: Vec<u32>, key: u32, v: i32) { out.push(key); out.push(1); out.push(bits(v)) }
+priv fn real(mut out: Vec<u32>, key: u32, v: f32) { out.push(key); out.push(1); out.push(std.f32.to_bits(v)) }
+
+/// Writes `c` as operations. The exposure and gain hints go along only with `hints`: whether an IPA
+/// takes them as a start or as the final word is its own affair.
+pub fn operations(c: omacam.backend.Controls, hints: bool, mut out: Vec<u32>) {
+    if c.af_continuous { number(mut out, AF_MODE, 2) }
+    if c.settings is .Some(s) { settings(s, mut out) }
+    if c.metering_window is .Some(w) { window(w, mut out) }
+    if c.af_window is .Some(w) {
+        // Continuous focus follows this window from now on.
+        number(mut out, AF_MODE, 2)
+        window(w, mut out)
+    }
+    if c.frame_duration_us is .Some(d) {
+        let us = bits(std.num.min(d, std.i32.MAX.to_i64()).to_i32())
+        out.push(FRAME_DURATION_LIMITS)
+        out.push(2)
+        out.push(us)
+        out.push(us)
+    }
+    if c.focus is .Some(f) {
+        // One scan: auto mode, the tapped window when the camera takes windows, then the trigger,
+        // all in the same request.
+        number(mut out, AF_MODE, 1)
+        if f.window is .Some(w) { window(w, mut out) }
+        number(mut out, AF_TRIGGER, 0)
+    }
+    if hints {
+        if c.exposure_us is .Some(t) { number(mut out, EXPOSURE_TIME, t) }
+        if c.analog_gain is .Some(g) { real(mut out, ANALOGUE_GAIN, g) }
+    }
+}
+
+/// Holds the lens where it is said to have been: a stream that starts again would otherwise start
+/// it from its rest, and the autofocus would search anew.
+pub fn hold_lens(position: f32, mut out: Vec<u32>) {
+    number(mut out, AF_MODE, 0)
+    real(mut out, LENS_POSITION, position)
+}
+
+/// Modes go with values: an exposure time by hand is ExposureTimeMode Manual plus ExposureTime (or
+/// AeEnable off on a libcamera without the modes), and automatic puts the mode back.
+priv fn settings(s: omacam.backend.ExposureSettings, mut out: Vec<u32>) {
+    real(mut out, EXPOSURE_VALUE, s.ev)
+    if s.ae_hold {
+        // AE lock: the camera holds what it has. Mode controls in the same request would win over
+        // it, so none are sent.
+        number(mut out, AE_ENABLE, 0)
+    } else {
+        number(mut out, EXPOSURE_TIME_MODE, if s.shutter is .Some(_) { 1 } else { 0 })
+        if s.shutter is .Some(t) { number(mut out, EXPOSURE_TIME, t) }
+        number(mut out, ANALOGUE_GAIN_MODE, if s.gain is .Some(_) { 1 } else { 0 })
+        if s.gain is .Some(g) { real(mut out, ANALOGUE_GAIN, g) }
+        // The older switch, for a libcamera without the mode controls.
+        number(mut out, AE_ENABLE, if s.shutter is .Some(_) || s.gain is .Some(_) { 0 } else { 1 })
+    }
+    number(mut out, AE_METERING_MODE, if s.spot { 1 } else { 2 })
+    match s.white_balance {
+        .None => {
+            number(mut out, AWB_ENABLE, 1)
+            number(mut out, AWB_MODE, 0)
+        }
+        .Some(.Preset(p)) => {
+            number(mut out, AWB_ENABLE, 1)
+            number(mut out, AWB_MODE, match p { .Daylight => 5, .Cloudy => 6, .Incandescent => 1, .Fluorescent => 3 })
+        }
+        .Some(.Kelvin(k)) => {
+            number(mut out, AWB_ENABLE, 0)
+            number(mut out, COLOUR_TEMPERATURE, k.to_i32())
+        }
+        .Some(.Gains(r, b)) => {
+            number(mut out, AWB_ENABLE, 0)
+            out.push(COLOUR_GAINS)
+            out.push(2)
+            out.push(std.f32.to_bits(r))
+            out.push(std.f32.to_bits(b))
+        }
+    }
+    if s.lens is .Some(p) { hold_lens(p, mut out) } else { number(mut out, AF_PAUSE, if s.af_hold { 0 } else { 2 }) }
+}
+
+priv fn window(w: omacam.backend.Rect, mut out: Vec<u32>) {
+    number(mut out, AF_METERING, 1)
+    out.push(AF_WINDOWS)
+    out.push(4)
+    out.push(bits(w.x))
+    out.push(bits(w.y))
+    out.push(w.width)
+    out.push(w.height)
+}

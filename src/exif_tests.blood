@@ -1,0 +1,54 @@
+/// The tags against the bytes that the original writes for the same photo.
+namespace omacam.exif
+
+priv fn info() -> Info {
+    Info {
+        make: .Some("Google"), model: .Some("Pixel 7 Pro"), software: "omacam 0.1.5", datetime: "2026:10:14 12:34:56", offset: .Some("-04:00"),
+        width: 3072, height: 4072, exposure_us: .Some(33214), iso: .Some(1600), f_number: .Some(1.85), focal_length_35mm: .Some(25), digital_zoom: .Some(2.0),
+        focal_length_mm: .Some(7.05), lens_make: .Some("Google"), lens_model: .Some("Pixel 7 Pro Main camera 7.05mm f/1.85"), subsec: .Some("042"),
+        manual_exposure: true, exposure_bias: .Some(-0.7),
+    }
+}
+
+priv fn gps(latitude: f64, longitude: f64, altitude: Option<f64>, accuracy: Option<f64>) -> Option<Gps> {
+    .Some(Gps { latitude, longitude, altitude, accuracy, date: "2026:10:14", hour: 19, minute: 24, second: 10.5 })
+}
+
+/// Length and checksum (FNV-1a) of the segment.
+@overflow(wrap)
+priv fn sum(i: Info) -> (u64, u64) {
+    let d = segment(i)
+    let h: u64 = 0xcbf29ce484222325
+    for b in d.view_of() { h = (h ^ b.to_u64()) * 0x100000001b3 }
+    (d.len(), h)
+}
+
+test "every tag, a position north and west" {
+    assert sum(info()) == (562, 0xe710104bd956945e)
+    let i = info()
+    i.gps = gps(51.4779, -0.0015, .Some(45.5), .Some(12.0))
+    i.exposure_us = .Some(1_500_000)
+    i.iso = .Some(100_000)
+    assert sum(i) == (820, 0x5861ee65685d9d42)
+}
+
+test "south and east, below the sea, white balance by hand" {
+    let i = info()
+    i.gps = gps(-33.8567844, 151.2152967, .Some(-3.25), .None)
+    i.manual_white_balance = true
+    i.exposure_bias = .Some(1.35)
+    assert sum(i) == (800, 0x008250db98fe3f56)
+}
+
+test "odd values: no exposure, letters outside ASCII" {
+    let i = info()
+    i.gps = gps(0.0, 0.0, .None, .Some(3.0))
+    i.exposure_us = .Some(0)
+    i.digital_zoom = .Some(1.37)
+    i.lens_model = .Some("Café 1")
+    assert sum(i) == (736, 0x3140cc5399e25b2b)
+}
+
+test "missing values are left out" {
+    assert sum(Info { software: "omacam", datetime: "2026:10:14 12:34:56", width: 10, height: 20 }) == (242, 0xe6e321d5eef70d20)
+}

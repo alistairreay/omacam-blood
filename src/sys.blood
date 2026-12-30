@@ -93,6 +93,7 @@ pub shareable extern service Sys {
     fn setpriority(which: i32, who: u32, prio: i32) -> i32 fails { std.os.Errno } = "setpriority"
     priv fn signal_c(n: i32, handler: std.ffi.CSize) -> std.ffi.CSize = "signal"
     fn getuid() -> u32 = "getuid"
+    fn setenv(@ptr name: [u8], @ptr value: [u8], over: i32) -> i32 = "setenv"
     fn getpid() -> i32 = "getpid"
     fn getdents64(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "getdents64"
     fn mallopt(param: i32, value: i32) -> i32 = "mallopt"
@@ -111,8 +112,11 @@ pub shareable extern service Sys {
     fn isatty(fd: i32) -> i32 = "isatty"
     fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
     /// 64-bit offsets on every machine.
-    priv fn pread_c(fd: i32, mut buf: [u8], at: u64) -> std.ffi.CSsize fails { std.os.Errno } = "pread64"
-    priv fn pwrite_c(fd: i32, buf: [u8], at: u64) -> std.ffi.CSsize fails { std.os.Errno } = "pwrite64"
+    /// (A 32-bit machine takes the offset as two words, the first of them in an even place.)
+    priv fn pread_c(fd: i32, mut buf: [u8], at: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "pread64"
+    priv fn pwrite_c(fd: i32, buf: [u8], at: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "pwrite64"
+    priv fn pread_two(fd: i32, mut buf: [u8], skip: u32, low: u32, high: u32) -> std.ffi.CSsize fails { std.os.Errno } = "pread64"
+    priv fn pwrite_two(fd: i32, buf: [u8], skip: u32, low: u32, high: u32) -> std.ffi.CSsize fails { std.os.Errno } = "pwrite64"
     fn sched_affinity(pid: i32, size: std.ffi.CSize, @ptr mut mask: [u64]) -> i32 = "sched_getaffinity"
 }
 
@@ -122,8 +126,14 @@ pub fn Sys.strnlen(p: u64, max: u64) -> u64 needs { Sys } { Sys.strnlen_c(std.ff
 pub fn Sys.ftruncate(fd: i32, len: i64) -> i32 needs { Sys } fails { std.os.Errno } { Sys.ftruncate_c(fd, std.ffi.COff.from_i64(len))? }
 pub fn Sys.sendmsg(fd: i32, msg: u64, flags: i32) -> i64 needs { Sys } fails { std.os.Errno } { Sys.sendmsg_c(fd, std.ffi.CSize.from_u64(msg), flags)?.to_i64() }
 pub fn Sys.recvmsg(fd: i32, msg: u64, flags: i32) -> i64 needs { Sys } fails { std.os.Errno } { Sys.recvmsg_c(fd, std.ffi.CSize.from_u64(msg), flags)?.to_i64() }
-pub fn Sys.pread(fd: i32, mut buf: [u8], at: u64) -> i64 needs { Sys } fails { std.os.Errno } { Sys.pread_c(fd, mut buf, at)?.to_i64() }
-pub fn Sys.pwrite(fd: i32, buf: [u8], at: u64) -> i64 needs { Sys } fails { std.os.Errno } { Sys.pwrite_c(fd, buf, at)?.to_i64() }
+pub fn Sys.pread(fd: i32, mut buf: [u8], at: u64) -> i64 needs { Sys } fails { std.os.Errno } {
+    if narrow() { return Sys.pread_two(fd, mut buf, 0, (at & 0xffff_ffff).to_u32(), (at >> 32).to_u32())?.to_i64() }
+    Sys.pread_c(fd, mut buf, std.ffi.CSize.from_u64(at))?.to_i64()
+}
+pub fn Sys.pwrite(fd: i32, buf: [u8], at: u64) -> i64 needs { Sys } fails { std.os.Errno } {
+    if narrow() { return Sys.pwrite_two(fd, buf, 0, (at & 0xffff_ffff).to_u32(), (at >> 32).to_u32())?.to_i64() }
+    Sys.pwrite_c(fd, buf, std.ffi.CSize.from_u64(at))?.to_i64()
+}
 pub fn Sys.signal(n: i32, handler: u64) -> u64 needs { Sys } { Sys.signal_c(n, std.ffi.CSize.from_u64(handler)).to_u64() }
 pub fn Sys.malloc_trim(pad: u64) -> i32 needs { Sys } { Sys.malloc_trim_c(std.ffi.CSize.from_u64(pad)) }
 
@@ -363,6 +373,15 @@ pub fn is_terminal(fd: i32) -> bool needs { Sys } { Sys.isatty(fd) == 1 }
 
 /// A program's own environment variable, unless it is empty.
 pub fn env(name: str, fallback: str = "") -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? fallback.clone() }
+
+/// For the libraries this program loads, unless it is set already. Only before there are threads.
+pub fn set_env(name: str, value: str) needs { Sys } {
+    let n = std.bytes.Bytes.new()
+    cpath(mut n, name)
+    let v = std.bytes.Bytes.new()
+    cpath(mut v, value)
+    let _ = Sys.setenv(n.view_of(), v.view_of(), 0)
+}
 
 /// The directory a path is in.
 pub fn parent(path: str) -> str {

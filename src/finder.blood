@@ -195,3 +195,30 @@ pub fn histogram(px: [u32], s: omacam.backend.Shown) -> Vec<f32> {
     for c in counts { out.push(c.to_f32() / most.to_f32()) }
     out
 }
+
+/// A part of a slot (its corner and size, in the slot's pixels) as `w` by `h` opaque pixels, each
+/// the mean of four from where it lies.
+pub fn smaller(px: [u32], s: omacam.backend.Shown, part: (f64, f64, f64, f64), mut out: [u32], w: u32, h: u32) {
+    if s.width == 0 || s.height == 0 || w == 0 || h == 0 { return }
+    let kx = part.2 / w.to_f64()
+    let ky = part.3 / h.to_f64()
+    let across: Vec<u32> = []
+    for x in 0..w { for q in [0.25f64, 0.75f64] { across.push(std.num.min(std.f64.max(part.0 + (x.to_f64() + q) * kx, 0.0).to_u32(), s.width - 1)) } }
+    for y in 0..h {
+        let y0 = std.num.min(std.f64.max(part.1 + (y.to_f64() + 0.25) * ky, 0.0).to_u32(), s.height - 1) * s.stride
+        let y1 = std.num.min(std.f64.max(part.1 + (y.to_f64() + 0.75) * ky, 0.0).to_u32(), s.height - 1) * s.stride
+        for x in 0..w {
+            let l = across[(2 * x).to_u64()]
+            let r = across[(2 * x + 1).to_u64()]
+            if (y1 + r).to_u64() >= px.len() { continue }
+            let sum: u32 = 0
+            let green: u32 = 0
+            for at in [y0 + l, y0 + r, y1 + l, y1 + r] {
+                let p = px[at.to_u64()]
+                sum += p & 0xff00ff
+                green += p >> 8 & 255
+            }
+            out[(y * w + x).to_u64()] = 0xff000000 | sum >> 2 & 0xff00ff | (green >> 2) << 8
+        }
+    }
+}

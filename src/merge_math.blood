@@ -1,0 +1,147 @@
+/// Arithmetic on eight floats at a time, for the loops of `omacam.merge`.
+namespace omacam.merge
+
+@inline(always)
+priv fn f8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always)
+priv fn i8s(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
+
+@inline(always)
+priv fn u8s(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+
+/// The lanes' bits as integers.
+@inline(always)
+priv fn bits8(v: simd<f32, 8>) -> simd<i32, 8> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(v, mut b, 0)
+    std.simd.i32x8.load(b, 0)
+}
+
+/// The floats with these bits.
+@inline(always)
+priv fn floats8(v: simd<i32, 8>) -> simd<f32, 8> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.i32x8.store(v, mut b, 0)
+    std.simd.f32x8.load(b, 0)
+}
+
+/// Whole numbers below 2^31 as floats: signed conversion is the cheap one.
+@inline(always)
+priv fn float8(v: simd<u32, 8>) -> simd<f32, 8> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v, mut b, 0)
+    std.simd.i32x8.load(b, 0).to_f32()
+}
+
+@inline(always)
+priv fn sel8(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, a, b) }
+
+@inline(always)
+priv fn min8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a < b, a, b) }
+
+@inline(always)
+priv fn max8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a > b, a, b) }
+
+@inline(always)
+priv fn clamp01(v: simd<f32, 8>) -> simd<f32, 8> { min8(max8(v, f8(0.0)), f8(1.0)) }
+
+/// Added to a float of less than 2^22, this leaves the nearest whole number in the low bits.
+priv const ROUNDER: f32 = 12582912.0
+
+/// The nearest whole numbers of floats in 0..2^22, as integers.
+@inline(always)
+@overflow(wrap)
+priv fn nearest8(v: simd<f32, 8>) -> simd<i32, 8> { bits8(v + f8(ROUNDER)) - i8s(0x4b40_0000) }
+
+/// e^x for x in -80..=0, to two units in the last place (Cephes' expf).
+@inline(always)
+@overflow(wrap)
+priv fn exp8(x: simd<f32, 8>) -> simd<f32, 8> {
+    // x = n ln 2 + r, ln 2 in two parts.
+    let t = x * f8(1.442695041) + f8(ROUNDER)
+    let n = t - f8(ROUNDER)
+    let r = x - n * f8(0.693359375) + n * f8(2.12194440e-4)
+    let p = (((f8(1.9875691500e-4) * r + f8(1.3981999507e-3)) * r + f8(8.3334519073e-3)) * r + f8(4.1665795894e-2)) * r + f8(1.6666665459e-1)
+    let e = ((p * r + f8(0.5)) * r) * r + r + f8(1.0)
+    e * floats8((bits8(t) + i8s(127)) << i8s(23))
+}
+
+/// The angle of (x, y) in 0..2 pi, to three units in the last place (Cephes' atanf).
+@inline(always)
+priv fn angle8(y: simd<f32, 8>, x: simd<f32, 8>) -> simd<f32, 8> {
+    let (ax, ay) = (x.abs(), y.abs())
+    let (lo, hi) = (min8(ax, ay), max8(ax, ay))
+    // Above tan(pi / 8), measure from pi / 4 instead.
+    let far = lo > hi * f8(0.414213562)
+    let q = sel8(far, lo - hi, lo) / sel8(far, lo + hi, hi)
+    let z = q * q
+    let a = (((f8(8.05374449538e-2) * z - f8(1.38776856032e-1)) * z + f8(1.99777106478e-1)) * z - f8(3.33329491539e-1)) * z * q + q
+    let a1 = sel8(far, a + f8(0.785398163), a)
+    let a2 = sel8(ay > ax, f8(1.570796327) - a1, a1)
+    let a3 = sel8(x < f8(0.0), f8(3.141592654) - a2, a2)
+    sel8(y < f8(0.0), f8(6.283185307) - a3, a3)
+}
+
+/// Sine and cosine of angles within pi / 4 of zero (Cephes' sinf and cosf).
+@inline(always)
+priv fn small_sin_cos8(x: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let z = x * x
+    let s = ((f8(-1.9515295891e-4) * z + f8(8.3321608736e-3)) * z - f8(1.6666654611e-1)) * z * x + x
+    let c = ((f8(2.443315711809948e-5) * z - f8(1.388731625493765e-3)) * z + f8(4.166664568298827e-2)) * z * z - f8(0.5) * z + f8(1.0)
+    (s, c)
+}
+
+/// e^x for x <= 0 as (1 + x/256)^256: enough for a filter's weights.
+@inline(always)
+priv fn exp_rough8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let v = max8(f8(1.0) + x * f8(0.00390625), f8(0.0))
+    let v2 = v * v
+    let v4 = v2 * v2
+    let v8 = v4 * v4
+    let v16 = v8 * v8
+    let v32 = v16 * v16
+    let v64 = v32 * v32
+    let v128 = v64 * v64
+    v128 * v128
+}
+
+@inline(always)
+priv fn load8(xs: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(xs, at) }
+
+@inline(always)
+priv fn store8(v: simd<f32, 8>, mut xs: [f32], at: u64) { std.simd.f32x8.store_slice(v, mut xs, at) }
+
+/// The lanes at even places of two vectors side by side.
+@inline(always)
+priv fn evens(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let (x, y) = (a.to_array(), b.to_array())
+    std.simd.f32x8.from_array([x[0], x[2], x[4], x[6], y[0], y[2], y[4], y[6]])
+}
+
+@inline(always)
+priv fn odds(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let (x, y) = (a.to_array(), b.to_array())
+    std.simd.f32x8.from_array([x[1], x[3], x[5], x[7], y[1], y[3], y[5], y[7]])
+}
+
+/// The first and second half of a and b interleaved: a0 b0 a1 b1 ...
+@inline(always)
+priv fn zip_low(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let (x, y) = (a.to_array(), b.to_array())
+    std.simd.f32x8.from_array([x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3]])
+}
+
+@inline(always)
+priv fn zip_high(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let (x, y) = (a.to_array(), b.to_array())
+    std.simd.f32x8.from_array([x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7]])
+}
+
+/// `i` moved into `0..n`.
+@inline(always)
+priv fn inside(i: i64, n: u64) -> u64 { if i < 0 { 0 } else if i.to_u64() >= n { n - 1 } else { i.to_u64() } }
+
+/// `n` rounded up to whole vectors of eight.
+@inline(always)
+priv fn round8(n: u64) -> u64 { (n + 7) / 8 * 8 }

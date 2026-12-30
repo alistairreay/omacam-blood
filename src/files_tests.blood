@@ -1,0 +1,36 @@
+/// Names that are taken, and files that appear whole.
+namespace omacam.files
+
+test "names count up when taken" {
+    provide { omacam.sys.Sys } {
+        let dir = "/tmp/omacam-files-${omacam.sys.Sys.getpid()}/a/b"
+        assert make_dirs(dir) == 0
+        assert make_dirs(dir) == 0
+        let a = next_path(dir, "IMG", "20261014_120000", "jpg")
+        assert a == "$dir/IMG_20261014_120000.jpg"
+        let x = std.bytes.Bytes.new()
+        x.push_str("x")
+        assert write_whole(a, [x.clone(), x.clone()]) == ""
+        let got = std.bytes.Bytes.new()
+        assert omacam.sys.read_path(a, mut got) && got.len() == 2
+        assert !omacam.sys.exists("$a.part")
+        let b = next_path(dir, "IMG", "20261014_120000", "jpg")
+        assert b == "$dir/IMG_20261014_120000_1.jpg"
+        assert write_whole(b, [x.clone()]) == ""
+        assert next_path(dir, "IMG", "20261014_120000", "jpg") == "$dir/IMG_20261014_120000_2.jpg"
+        assert next_path(dir, "VID", "20261014_120000", "mp4") == "$dir/VID_20261014_120000.mp4"
+        assert write_whole("$a/c.jpg", [x.clone()]) != ""
+        let _ = omacam.sys.remove_file(a)
+        let _ = omacam.sys.remove_file(b)
+        // Deepest first; 0x200 removes directories.
+        for d in [dir.clone(), "/tmp/omacam-files-${omacam.sys.Sys.getpid()}/a", "/tmp/omacam-files-${omacam.sys.Sys.getpid()}"] {
+            let _ = omacam.sys.Sys.unlinkat(omacam.sys.AT_FDCWD, "$d\0", 0x200) catch { std.os.Errno { .. } => -1i32 }
+        }
+    }
+}
+
+test "a directory that can't be made says why" {
+    provide { omacam.sys.Sys } {
+        assert problem(make_dirs("/proc/nope")) == "No such file or directory (os error 2)"
+    }
+}

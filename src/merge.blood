@@ -1,0 +1,330 @@
+/// Omacam's burst merge: the Night and HDR modes, and quad-Bayer stills.
+///
+/// The approach is HDR+'s (Hasinoff et al., "Burst photography for high dynamic range and low-light
+/// imaging on mobile cameras", SIGGRAPH Asia 2016): every frame of the burst has the same short
+/// exposure, so the highlights don't clip. The frames are aligned to the sharpest of the first few,
+/// merged with tiles that moved left out, and the cleaner result is tone mapped to bring the shadows
+/// back. One exposure for every frame avoids most of bracketing's alignment and ghosting trouble.
+///
+/// `merge_burst` merges the software ISP's processed 8-bit frames, which keeps libcamera's whole
+/// look; the noise in N frames dithers away the 8-bit steps. `merge_raw_burst` merges the raw frames
+/// instead and finishes the merge with a port of the ISP: the same look, with the shadows the 8-bit
+/// frames lose.
+///
+/// Everything streams: the frames stay as the camera packed them, one frame's pyramid exists at a
+/// time, and the merge goes from bands of tiles to bands of pixels. The most memory in use is the
+/// burst itself and about a frame and a half on top.
+namespace omacam.merge
+
+/// The fewest frames a burst needs.
+pub const MIN_FRAMES: u64 = 2
+/// The reference is the sharpest of this many first frames (the closest to the shutter press; a
+/// later one could have the subject gone).
+priv const REFERENCE_CANDIDATES: u64 = 3
+
+@derive(Copy, Eq)
+pub enum Error {
+    TooFewFrames(u64),
+    /// This frame isn't like the first.
+    Mismatch { frame: u64, size: omacam.backend.Size, first: omacam.backend.Size },
+    TooSmall(omacam.backend.Size),
+    /// A raw frame's sides must fit its pattern.
+    OddSize(omacam.backend.Size),
+    /// A frame's data ends early.
+    Short { size: omacam.backend.Size, stride: u32, need: u64, got: u64 },
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .TooFewFrames(n) => "a burst needs at least $MIN_FRAMES frames, got $n",
+        .Mismatch { frame, size, first } => "frame $frame is ${size.text()}, the first is ${first.text()}",
+        .TooSmall(s) => "frames of ${s.text()} are too small to merge",
+        .OddSize(s) => "a raw frame of ${s.text()} must have even sides",
+        .Short { size, stride, need, got } => "a frame of ${size.text()} with stride $stride needs $need bytes, got $got",
+    }
+}
+
+/// A picture in memory.
+pub struct Picture {
+    pub size: omacam.backend.Size,
+    /// Bytes in a row.
+    pub stride: u32,
+    pub layout: omacam.backend.Layout,
+    pub data: Vec<u8>,
+}
+
+/// How to merge a burst.
+pub struct Params {
+    /// The virtual exposures fused after the merge, in stops (0 is the merged picture itself). A
+    /// single 0, or none, leaves the merge as it is.
+    pub fusion: Vec<f32> = [],
+}
+
+/// Night: the merge, lifted a little in the shadows.
+pub fn Params.night() -> Params { Params { fusion: [0.0, 1.0] } }
+
+/// HDR from frames `under` stops underexposed: brought back to normal exposure, and a stop past it
+/// for the shadows, without clipping the highlights.
+pub fn Params.hdr(under: f32) -> Params { Params { fusion: [0.0, under, under + 1.0] } }
+
+pub struct Merged {
+    /// 32-bit pixels, alpha 255.
+    pub picture: Picture,
+    /// Which frame the others were aligned to: it says when and where the picture was taken.
+    pub reference: u64,
+    pub stats: Stats,
+}
+
+/// Merges a burst of processed frames of one size.
+pub fn merge_burst(move frames: Vec<Picture>, params: Params) -> Merged needs { std.tasks.Tasks } fails { Error } {
+    if frames.len() < MIN_FRAMES { fail .TooFewFrames(frames.len()) }
+    let size = frames[0].size
+    for i in 0..frames.len() {
+        let f = frames[i]
+        if f.size != size { fail .Mismatch { frame: i, size: f.size, first: size } }
+        let row = size.width.to_u64() * f.layout.bytes_per_pixel().to_u64()
+        let need = if size.height == 0 { 0 } else { f.stride.to_u64() * (size.height.to_u64() - 1) + row }
+        if f.stride.to_u64() < row || f.data.len() < need { fail .Short { size, stride: f.stride, need, got: f.data.len() } }
+    }
+    let (w, h) = (size.width.to_u64(), size.height.to_u64())
+    if w < TILE || h < TILE { fail .TooSmall(size) }
+    // All alike: 32-bit pixels, one stride, one order.
+    let (stride, layout) = (frames[0].stride, frames[0].layout)
+    let same = frames[0].layout.bytes_per_pixel() == 4
+    for f in frames { same = same && f.stride == stride && f.layout == layout }
+    let data: Vec<Vec<u8>> = []
+    for f in move frames { data.push(if same { move f.data } else { widen(f) }) }
+    let swap = same && layout == .Xbgr8888
+    run(Burst { raw: false, w, h, stride: if same { stride.to_u64() } else { w * 4 }, swap, frames: data }, .None, size, params)
+}
+
+/// Merges a burst of raw frames, and finishes the merge as the software ISP would have finished
+/// each frame.
+pub fn merge_raw_burst(move frames: Vec<omacam.backend.RawFrame>, finish: Finish, params: Params) -> Merged needs { std.tasks.Tasks } fails { Error } {
+    if frames.len() < MIN_FRAMES { fail .TooFewFrames(frames.len()) }
+    check_raw_burst(frames)?
+    let size = frames[0].size
+    let (w, h) = (size.width.to_u64() / 2, size.height.to_u64() / 2)
+    if w < TILE || h < TILE { fail .TooSmall(size) }
+    let stride = frames[0].stride.to_u64()
+    let same = true
+    for f in frames { same = same && f.stride.to_u64() == stride }
+    let data: Vec<Vec<u8>> = []
+    for f in move frames { data.push(if same { move f.data } else { closer(f) }) }
+    run(Burst { raw: true, w, h, stride: if same { stride } else { w / 2 * 5 }, swap: false, frames: data }, .Some(finish), size, params)
+}
+
+/// Whether raw frames can be merged together: whole, and of one size and pattern.
+pub fn check_raw_burst(frames: Vec<omacam.backend.RawFrame>) fails { Error } {
+    for i in 0..frames.len() {
+        let f = frames[i]
+        if f.size.width % 4 != 0 || f.size.height % 2 != 0 || f.size.height == 0 { fail .OddSize(f.size) }
+        check_packed(f)?
+        if f.size != frames[0].size || f.first_red != frames[0].first_red { fail .Mismatch { frame: i, size: f.size, first: frames[0].size } }
+    }
+}
+
+priv fn check_packed(f: omacam.backend.RawFrame) fails { Error } {
+    let row = f.size.width.to_u64() / 4 * 5
+    let need = f.stride.to_u64() * (f.size.height.to_u64() - 1) + row
+    if f.stride.to_u64() < row || f.data.len() < need { fail .Short { size: f.size, stride: f.stride, need, got: f.data.len() } }
+}
+
+/// The frame as 32-bit pixels, blue first, without padding.
+priv fn widen(f: Picture) -> Vec<u8> needs { std.tasks.Tasks } {
+    let (w, step) = (f.size.width.to_u64(), f.layout.bytes_per_pixel().to_u64())
+    let red_first = f.layout == .Xbgr8888 || f.layout == .Bgr888
+    let out: Vec<u8> = Vec.filled(w * 4 * f.size.height.to_u64(), 0)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), 64 * w * 4) { i, mut part: [u8] =>
+        for y in 0..part.len() / (w * 4) {
+            let from = (i * 64 + y) * f.stride.to_u64()
+            for x in 0..w {
+                let (p, q) = (from + x * step, (y * w + x) * 4)
+                part[q] = f.data[if red_first { p + 2 } else { p }]
+                part[q + 1] = f.data[p + 1]
+                part[q + 2] = f.data[if red_first { p } else { p + 2 }]
+            }
+        }
+    }
+    out
+}
+
+/// A raw frame's data without the padding after each row.
+priv fn closer(f: omacam.backend.RawFrame) -> Vec<u8> {
+    let row = f.size.width.to_u64() / 4 * 5
+    let out: Vec<u8> = Vec.filled(row * f.size.height.to_u64(), 0)
+    for y in 0..f.size.height.to_u64() { out.copy_from_slice(y * row, f.data, y * f.stride.to_u64(), row) }
+    out
+}
+
+/// The left `width` columns of a picture: the processed frame is the raw frame's left part.
+pub fn crop_width(move p: Picture, width: u32) -> Picture {
+    if width >= p.size.width { return p }
+    let (row, from) = (width.to_u64() * 4, p.stride.to_u64())
+    let data = p.data.view_of_mut()
+    for y in 1..p.size.height.to_u64() { data.copy_within(y * row, y * from, row) }
+    p.data.truncate(row * p.size.height.to_u64())
+    p.size.width = width
+    p.stride = row.to_u32()
+    p
+}
+
+/// Rows of the picture a worker finishes at a time.
+priv const FINISH_ROWS: u64 = 128
+
+/// How long each stage took.
+priv struct Clock { priv from: u64, priv laps: Vec<(str, u64)> }
+
+priv fn Clock.lap(mut c: Clock, move name: str) {
+    let now = std.perf.now_ns()
+    c.laps.push((name, (now - c.from) / 1000))
+    c.from = now
+}
+
+priv fn run(move b: Burst, finish: Option<Finish>, size: omacam.backend.Size, params: Params) -> Merged needs { std.tasks.Tasks } {
+    let clock = Clock { from: std.perf.now_ns(), laps: [] }
+    let n = b.frames.len()
+    let g = grid(b.w, b.h)
+
+    // The sharpest of the first frames; the last of equals.
+    let candidates: Vec<u64> = []
+    for i in 0..std.num.min(n, REFERENCE_CANDIDATES) { candidates.push(i) }
+    let sharp = std.tasks.par_map(candidates, |i: u64| -> f32 { sharpness(b, i) })
+    let reference: u64 = 0
+    for i in 1..sharp.len() { if sharp[i] >= sharp[reference] { reference = i } }
+    clock.lap("reference")
+
+    // Where each frame moved: coarse levels a frame at a time, then every frame band by band.
+    let fields: Vec<Option<Field>> = []
+    let first = pyramid(b, reference)
+    for i in 0..n { fields.push(if i == reference { .None } else { align_coarse(b, i, first) }) }
+    first = []
+    let rows: Vec<u64> = []
+    for i in 0..(g.ny + BAND_TILES - 1) / BAND_TILES { rows.push(i * BAND_TILES) }
+    let bands = std.tasks.par_map_dynamic(rows, 1, |from: u64| -> Band { align_band(b, g, reference, fields, from, std.num.min(from + BAND_TILES, g.ny)) })
+    fields = []
+    clock.lap("align")
+
+    let stats = Stats {}
+    let (plans, sigma) = plan(b, g, reference, bands, mut stats)
+    bands = []
+    stats.noise_sigma = sigma
+    let win = window()
+    let m = Merging { b: move b, g, reference, plans, win, across: pieces(g.w, g.nx), down: pieces(g.h, g.ny), sum_x: window_sums(g.w, g.nx, win), sum_y: window_sums(g.h, g.ny, win) }
+    let (w, h) = (size.width.to_u64(), size.height.to_u64())
+    let kept = if finish is .Some(f) {
+        let mosaic = merge_mosaic(move m)
+        clock.lap("merge")
+        let out = finish_mosaic(move mosaic, w, h, f)
+        clock.lap("finish")
+        move out
+    } else {
+        let out = merge_pixels(move m)
+        clock.lap("merge")
+        move out
+    }
+
+    let data = fuse(move kept, params.fusion)
+    clock.lap("fusion")
+    stats.timings = move clock.laps
+    Merged { picture: Picture { size, stride: size.width * 4, layout: .Xrgb8888, data }, reference, stats }
+}
+
+/// The merged samples of a raw burst, whose frames go away here.
+priv fn merge_mosaic(move m: Merging) -> Vec<f32> needs { std.tasks.Tasks } {
+    let mosaic: Vec<f32> = Vec.filled(2 * mosaic_row(m.b.w) * m.b.h, 0.0)
+    std.tasks.par_for_chunks_mut(mut mosaic.view_of_mut(), BAND * 2 * mosaic_row(m.b.w)) { i, mut part: [f32] =>
+        let none: Vec<u32> = []
+        merge_band(m, i, mut none.view_of_mut(), mut part)
+    }
+    mosaic
+}
+
+/// The merged pixels of a burst of processed frames, which go away here.
+priv fn merge_pixels(move m: Merging) -> Kept needs { std.tasks.Tasks } {
+    let kept = empty_kept(m.b.w, m.b.h, BAND)
+    std.tasks.par_for_chunks_mut(mut kept.bands.view_of_mut(), 1) { i, mut part: [Vec<u32>] =>
+        let rows = std.num.min(BAND, m.b.h - i * BAND)
+        let out: Vec<u32> = Vec.filled(rows * kept_row(m.b.w), 0)
+        let none: Vec<f32> = []
+        merge_band(m, i, mut out.view_of_mut(), mut none.view_of_mut())
+        part[0] = move out
+    }
+    kept
+}
+
+priv fn empty_kept(w: u64, h: u64, band: u64) -> Kept {
+    let bands: Vec<Vec<u32>> = []
+    for _ in 0..(h + band - 1) / band { bands.push([]) }
+    Kept { w, h, band, bands }
+}
+
+/// Develops merged samples.
+priv fn finish_mosaic(move mosaic: Vec<f32>, w: u64, h: u64, finish: Finish) -> Kept needs { std.tasks.Tasks } {
+    let kept = empty_kept(w, h, FINISH_ROWS)
+    let all = finishing(.Merged(mosaic), w, h, finish, (0, 0), (w, h))
+    std.tasks.par_for_chunks_mut(mut kept.bands.view_of_mut(), 1) { i, mut part: [Vec<u32>] =>
+        let (from, to) = (i * FINISH_ROWS, std.num.min((i + 1) * FINISH_ROWS, h))
+        let row = kept_row(w)
+        let out: Vec<u32> = Vec.filled((to - from) * row, 0)
+        finish_band(all, from, to, 0, w) { y, rgb, size =>
+            keep_finished(rgb, size, w, mut out.slice_mut((y - from) * row, (y - from + 1) * row))
+        }
+        part[0] = move out
+    }
+    kept
+}
+
+/// Keeps a row of finished colours.
+priv fn keep_finished(rgb: [f32], size: u64, w: u64, mut out: [u32]) {
+    let x: u64 = 0
+    let top = f8(65535.0)
+    while x < w {
+        let to = x / 16 * 24
+        for c in 0u64..3 { std.simd.u32x8.store_slice(two_halves(load8(rgb, c * size + x) * top, load8(rgb, c * size + x + 8) * top), mut out, to + 8 * c) }
+        x += 16
+    }
+}
+
+/// Weighs every tile of every frame by how much more it differs than the noise explains.
+priv fn plan(b: Burst, g: Grid, reference: u64, bands: Vec<Band>, mut stats: Stats) -> (Vec<Plan>, f32) needs { std.tasks.Tasks } {
+    let means: Vec<f32> = []
+    for band in bands { means.append_copy(band.means) }
+    let per_tile = if b.raw { 1024.0f32 } else { 768.0 }
+    let floor = if b.raw { MIN_NOISE_VAR_RAW } else { MIN_NOISE_VAR }
+    let frames: Vec<u64> = []
+    for f in 0..b.frames.len() { frames.push(f) }
+    let results = std.tasks.par_map(frames, |f: u64| -> (Plan, f32, f32) {
+        if f == reference { return (Plan {}, 0.0, 0.0) }
+        let diffs: Vec<f32> = Vec.with_capacity(means.len())
+        let moves: Vec<Move> = Vec.with_capacity(means.len())
+        for band in bands {
+            let n = band.means.len()
+            for i in f * n..(f + 1) * n {
+                diffs.push(band.fits[i].diff.to_f32() / per_tile)
+                moves.push(band.fits[i].at)
+            }
+        }
+        let noise = noise_profile(diffs, means, floor)
+        let p = Plan { tags: Vec.with_capacity(diffs.len()), weights: Vec.with_capacity(diffs.len()) }
+        let total: f32 = 0.0
+        for i in 0..diffs.len() {
+            let w = robust_weight(diffs[i], noise[bin_of(means[i])])
+            p.weights.push(w)
+            p.tags.push(tag(moves[i], w))
+            total += w
+        }
+        (move p, total / (g.nx * g.ny).to_f32(), std.f32.sqrt(noise[NOISE_BINS / 2]))
+    })
+    let sigma: Option<f32> = .None
+    let plans: Vec<Plan> = []
+    for r in move results {
+        let (p, mean, s) = move r
+        if !p.tags.is_empty() {
+            stats.frame_weights.push(mean)
+            if sigma is .None { sigma = .Some(s) }
+        }
+        plans.push(move p)
+    }
+    (plans, sigma ?? 0.0)
+}

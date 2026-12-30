@@ -1,0 +1,213 @@
+/// A captured frame becomes a JPEG file: the part the view shows, turned upright (so the file
+/// needs no orientation tag), mirrored and halved when asked for, and a small picture for the
+/// gallery button. Runs on a thread of its own.
+///
+/// The original makes a new picture for each of these steps. Here every pixel goes once, from
+/// where it lies in the camera's frame to the strip the encoder reads.
+namespace omacam.photo
+
+/// The side of the small picture, in pixels: twice the button's.
+pub const THUMB: u32 = 112
+
+/// How the bytes of a frame are to be read.
+@derive(Copy)
+pub struct Source { pub size: omacam.backend.Size, pub stride: u32, pub layout: omacam.backend.Layout = .Xrgb8888 }
+
+/// Whole pixels of a frame.
+@derive(Copy, Eq)
+pub struct Window { pub x: u32 = 0, pub y: u32 = 0, pub width: u32 = 0, pub height: u32 = 0 }
+
+@derive(Copy)
+pub struct Finish {
+    /// The part of the frame, as the sensor sees it.
+    pub window: Window,
+    /// Clockwise, in degrees, that turn it upright as the phone was held.
+    pub turn: u32 = 0,
+    /// Left and right change places at the end.
+    pub mirror: bool = false,
+    /// Width over height, upright; `.None` keeps the window's shape.
+    pub aspect: Option<f64> = .None,
+    /// Half the width and height, each pixel the mean of four.
+    pub half: bool = false,
+    pub quality: i32 = 92,
+}
+
+/// The small picture: square, blue, green, red and one unused byte.
+pub struct Thumb { pub side: u32 = 0, pub pixels: Vec<u32> = [] }
+
+pub struct Saved { pub path: str, pub width: u32, pub height: u32, pub bytes: u64, pub thumb: Thumb }
+
+priv fn or(v: f64, d: f64) -> f64 { if std.f64.is_finite(v) { v } else { d } }
+priv fn even(v: u32, whole: u32) -> u32 { std.num.clamp(v & ~1u32, std.num.min(2, whole), whole) }
+
+/// The part about the centre that a crop factor leaves, in even pixels.
+pub fn crop_rect(width: u32, height: u32, crop: f64) -> Window {
+    let c = std.f64.max(or(crop, 1.0), 1.0)
+    let w = even(std.f64.to_u32_sat(width.to_f64() / c), width)
+    let h = even(std.f64.to_u32_sat(height.to_f64() / c), height)
+    Window { x: (width - w) / 2 & ~1u32, y: (height - h) / 2 & ~1u32, width: w, height: h }
+}
+
+priv fn edge(v: f64, size: u32, whole: u32) -> u32 { std.num.min(std.f64.to_u32_sat(or(v, 0.0).round()) & ~1u32, (whole - size) & ~1u32) }
+
+/// A window with fractions as whole, even pixels inside a frame.
+pub fn window_rect(width: u32, height: u32, x: f64, y: f64, w: f64, h: f64) -> Window {
+    let cw = even(std.f64.to_u32_sat(or(w, width.to_f64())), width)
+    let ch = even(std.f64.to_u32_sat(or(h, height.to_f64())), height)
+    Window { x: edge(x, cw, width), y: edge(y, ch, height), width: cw, height: ch }
+}
+
+/// What to copy, and the size of what comes out.
+@derive(Copy)
+pub struct Plan { pub job: omacam.turn.Job, pub width: u32, pub height: u32, pub half: bool }
+
+/// Answers `.None` when the window isn't inside the frame.
+pub fn plan(s: Source, f: Finish) -> Option<Plan> {
+    let w = f.window
+    if w.width == 0 || w.height == 0 || w.x.to_u64() + w.width.to_u64() > s.size.width.to_u64() || w.y.to_u64() + w.height.to_u64() > s.size.height.to_u64() { return .None }
+    let turn = f.turn % 360
+    let up = omacam.turn.upright(s.size, turn)
+    // Where the window lies in the upright frame.
+    let right = s.size.width - w.x - w.width
+    let below = s.size.height - w.y - w.height
+    let (x, y) = match turn { 90 => (below, w.x), 180 => (right, below), 270 => (w.y, right), _ => (w.x, w.y) }
+    let (width, height) = if turn % 180 == 90 { (w.height, w.width) } else { (w.width, w.height) }
+    // The largest part in the middle with the shape asked for.
+    if f.aspect is .Some(a) {
+        if std.f64.is_finite(a) && a > 0.0 {
+            let (fw, fh) = (width.to_f64(), height.to_f64())
+            let (cw, ch) = if fw / fh > a { (fh * a, fh) } else { (fw, fw / a) }
+            let pw = std.num.clamp(std.num.max(std.f64.to_u32_sat(cw), 1) & ~1u32, 1, width)
+            let ph = std.num.clamp(std.num.max(std.f64.to_u32_sat(ch), 1) & ~1u32, 1, height)
+            x += (width - pw) / 2
+            y += (height - ph) / 2
+            width = pw
+            height = ph
+        }
+    }
+    if f.mirror { x = up.width - x - width }
+    let job = omacam.turn.Job { size: s.size, stride: s.stride, layout: s.layout, rotation: turn, mirror: f.mirror, part: omacam.turn.Part { x, y, w: width, h: height } }
+    .Some(if f.half { Plan { job, width: std.num.max(width / 2, 1), height: std.num.max(height / 2, 1), half: true } } else { Plan { job, width, height, half: false } })
+}
+
+/// Rows `y` to `y + n` of the finished picture, into as many times its width. The frame's bytes
+/// must be as many as the plan's frame has: see `enough`.
+pub fn rows(p: Plan, data: [u8], y: u64, n: u64, mut out: [u32]) {
+    let width = p.width.to_u64()
+    let job = p.job
+    if !p.half {
+        job.part.y += y.to_u32()
+        job.part.h = n.to_u32()
+        let _ = omacam.turn.copy(job, data, mut out, width)
+        return
+    }
+    // Twice the size, in tiles small enough to stay in the processor's cache.
+    let whole = p.job.part
+    let tile: [u32; 4096] = [0; 4096]
+    let x: u32 = 0
+    while x < p.width {
+        let cols = std.num.min(p.width - x, 32)
+        let row: u64 = 0
+        while row < n {
+            let high = std.num.min((n - row).to_u32(), 32)
+            // The last row and column stand twice where there is only one.
+            let w2 = std.num.min(cols * 2, whole.w - x * 2)
+            let top = (y + row).to_u32() * 2
+            let h2 = std.num.min(high * 2, whole.h - top)
+            job.part = omacam.turn.Part { x: whole.x + x * 2, y: whole.y + top, w: w2, h: h2 }
+            let _ = omacam.turn.copy(job, data, mut tile, 64)
+            for r in 0..high.to_u64() {
+                let a = r * 2 * 64
+                let b = std.num.min(r * 2 + 1, h2.to_u64() - 1) * 64
+                let to = (row + r) * width + x.to_u64()
+                let c: u64 = 0
+                while c * 2 + 1 < w2.to_u64() {
+                    out[to + c] = mean(tile[a + c * 2], tile[a + c * 2 + 1], tile[b + c * 2], tile[b + c * 2 + 1])
+                    c += 1
+                }
+                if c < cols.to_u64() { out[to + c] = mean(tile[a + c * 2], tile[a + c * 2], tile[b + c * 2], tile[b + c * 2]) }
+            }
+            row += high.to_u64()
+        }
+        x += cols
+    }
+}
+
+/// The mean of four pixels, byte by byte, rounded.
+@inline
+priv fn mean(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let low: u32 = 0x00ff00ff
+    let even = (a & low) + (b & low) + (c & low) + (d & low) + 0x00020002
+    let odd = (a >> 8 & low) + (b >> 8 & low) + (c >> 8 & low) + (d >> 8 & low) + 0x00020002
+    even >> 2 & low | (odd >> 2 & low) << 8
+}
+
+/// Whether there are as many bytes as the frame's size says.
+pub fn enough(s: Source, bytes: u64) -> bool {
+    let row = s.size.width.to_u64() * s.layout.bytes_per_pixel().to_u64()
+    s.size.height > 0 && s.stride.to_u64() >= row && bytes >= s.stride.to_u64() * (s.size.height.to_u64() - 1) + row
+}
+
+/// The square in the middle, scaled down to the button.
+pub fn thumbnail(p: Plan, data: [u8]) -> Thumb {
+    let side = std.num.min(p.width, p.height)
+    let n = std.num.min(THUMB, side)
+    let out = Thumb { side: n }
+    let x0 = (p.width - side) / 2
+    let y0 = (p.height - side) / 2
+    for y in 0..n {
+        for x in 0..n { out.pixels.push(pixel(p, data, x0 + scaled(x, side, n), y0 + scaled(y, side, n))) }
+    }
+    out
+}
+
+priv fn scaled(v: u32, side: u32, n: u32) -> u32 { (v.to_u64() * side.to_u64() / n.to_u64()).to_u32() }
+
+/// One pixel of the finished picture.
+priv fn pixel(p: Plan, data: [u8], x: u32, y: u32) -> u32 {
+    let four: [u32; 4] = [0; 4]
+    let job = p.job
+    let whole = p.job.part
+    if !p.half {
+        job.part = omacam.turn.Part { x: whole.x + x, y: whole.y + y, w: 1, h: 1 }
+        let _ = omacam.turn.copy(job, data, mut four, 2)
+        return four[0]
+    }
+    let w = std.num.min(2, whole.w)
+    let h = std.num.min(2, whole.h)
+    job.part = omacam.turn.Part { x: whole.x + x * 2, y: whole.y + y * 2, w, h }
+    let _ = omacam.turn.copy(job, data, mut four, 2)
+    if w == 1 { four[1] = four[0]; four[3] = four[2] }
+    if h == 1 { four[2] = four[0]; four[3] = four[1] }
+    mean(four[0], four[1], four[2], four[3])
+}
+
+/// Makes the file `IMG_stamp.jpg` in `dir`, which is made too when it isn't there. `info` gets
+/// the picture's size.
+pub fn save(lib: Vec<u64>, data: [u8], s: Source, f: Finish, mut info: omacam.exif.Info, dir: str, stamp: str) -> Result<Saved, str> needs { omacam.jpeg.Tj, std.tasks.Tasks, omacam.sys.Sys } {
+    if !enough(s, data.len()) { return .Err("frame data is shorter than its size says") }
+    let .Some(p) = plan(s, f) else { return .Err("crop outside the frame") }
+    let jpeg = omacam.jpeg.encode(lib, p, data, f.quality)
+    if jpeg.error != "" { return .Err(jpeg.error.clone()) }
+    info.width = p.width
+    info.height = p.height
+    let pieces: Vec<std.bytes.Bytes> = []
+    let bytes: u64 = 0
+    let first = true
+    for b in move jpeg.pieces {
+        bytes += b.len()
+        pieces.push(move b)
+        if first {
+            let tags = omacam.exif.segment(info)
+            bytes += tags.len()
+            pieces.push(move tags)
+        }
+        first = false
+    }
+    let err = omacam.files.make_dirs(dir)
+    if err != 0 { return .Err(omacam.files.problem(err)) }
+    let path = omacam.files.next_path(dir, "IMG", stamp, "jpg")
+    let said = omacam.files.write_whole(path, pieces)
+    if said != "" { return .Err(move said) }
+    .Ok(Saved { path: move path, width: p.width, height: p.height, bytes, thumb: thumbnail(p, data) })
+}

@@ -1,0 +1,270 @@
+/// Turns pictures into files, and bursts into pictures, on a thread that starts with the first of
+/// them. Whatever was asked for is finished before the program ends.
+namespace omacam.darkroom
+
+/// What becomes of one picture.
+pub struct Order {
+    pub picture: omacam.controller.Picture,
+    pub dir: str,
+    pub stamp: str,
+    /// Clockwise degrees from the frame to the photo, the way the phone was held included.
+    pub turn: u32 = 0,
+    /// Width over height: of the photo, and as it was for a phone held upright.
+    pub aspect: Option<f64> = .None,
+    pub portrait: Option<f64> = .None,
+    /// Half the width and height.
+    pub medium: bool = false,
+    pub mirror: bool = false,
+    pub quality: u32 = 92,
+    /// The time and place; the rest comes from the picture.
+    pub info: omacam.exif.Info,
+}
+
+pub enum Job {
+    Save(Order),
+    Merge { frames: Vec<omacam.controller.Picture>, hdr: bool },
+}
+
+pub enum Done {
+    Saved(omacam.photo.Saved),
+    NotSaved(str),
+    Merged(omacam.controller.Picture),
+    Line(omacam.log.Level, str),
+}
+
+struct Mail {
+    jobs: Vec<Job> = [],
+    done: Vec<Done> = [],
+    stop: bool = false,
+}
+
+struct Post {
+    mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    asked: i32,
+    ready: i32,
+}
+
+pub linear struct Darkroom {
+    priv mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    priv thread: std.sys.Thread<()>,
+    priv asked: i32,
+    priv ready: i32,
+}
+
+pub fn start() -> Option<Darkroom> needs { omacam.sys.Sys, omacam.dl.Dl, omacam.jpeg.Tj, std.sys.Threads, std.tasks.Tasks } {
+    let mail = std.sync.Shared.new_mutex(Mail {})
+    let asked = omacam.sys.event()
+    let ready = omacam.sys.event()
+    let post = Post { mail: mail.share(), asked, ready }
+    match std.sys.Thread.spawn(move post, std.sys.Thread.Options { name: .Some("photos"), stack_bytes: .Some(524288) }, { move p => work(move p) }) {
+        .Ok(thread) => .Some(Darkroom { mail, thread, asked, ready }),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Post { mail: other, .. } = move arg
+            std.sync.Shared.release_mutex(move other)
+            std.sync.Shared.release_mutex(move mail)
+            let _ = omacam.sys.Sys.close(asked)
+            let _ = omacam.sys.Sys.close(ready)
+            .None
+        }
+    }
+}
+
+/// Readable when `take` has something.
+pub fn Darkroom.fd(d: Darkroom) -> i32 { d.ready }
+
+pub fn Darkroom.add(d: Darkroom, move job: Job) needs { omacam.sys.Sys } {
+    let one: Option<Job> = .Some(move job)
+    std.sync.Shared.with_mutex(d.mail, { mut m => if std.mem.replace(mut one, .None) is .Some(x) { m.jobs.push(x) } })
+    omacam.sys.ring(d.asked)
+}
+
+pub fn Darkroom.take(d: Darkroom) -> Vec<Done> needs { omacam.sys.Sys } {
+    omacam.sys.hush(d.ready)
+    std.sync.Shared.with_mutex(d.mail, { mut m => std.mem.replace(mut m.done, []) })
+}
+
+/// Waits until everything is done; what there still is to say comes back. A burst that was merged
+/// only now is among it, to be saved.
+pub fn Darkroom.end(move d: Darkroom) -> Vec<Done> needs { omacam.sys.Sys } {
+    std.sync.Shared.with_mutex(d.mail, { mut m => m.stop = true })
+    omacam.sys.ring(d.asked)
+    let Darkroom { mail, thread, asked, ready } = move d
+    thread.join()
+    let left = std.sync.Shared.with_mutex(mail, { mut m => std.mem.replace(mut m.done, []) })
+    std.sync.Shared.release_mutex(move mail)
+    let _ = omacam.sys.Sys.close(asked)
+    let _ = omacam.sys.Sys.close(ready)
+    left
+}
+
+// ---- the thread
+
+priv fn Post.tell(p: Post, move done: Done) needs { omacam.sys.Sys } {
+    let one: Option<Done> = .Some(move done)
+    std.sync.Shared.with_mutex(p.mail, { mut m => if std.mem.replace(mut one, .None) is .Some(x) { m.done.push(x) } })
+    omacam.sys.ring(p.ready)
+}
+
+priv fn work(move p: Post) needs { omacam.sys.Sys, omacam.dl.Dl, omacam.jpeg.Tj, std.tasks.Tasks } {
+    let lib: Vec<u64> = []
+    let going = true
+    while going {
+        let _ = omacam.sys.wait_for(p.asked, -1)
+        omacam.sys.hush(p.asked)
+        while true {
+            let (job, stop) = std.sync.Shared.with_mutex(p.mail, { mut m =>
+                let first: Option<Job> = if m.jobs.is_empty() { .None } else { m.jobs.try_remove(0) }
+                (move first, m.stop)
+            })
+            let .Some(j) = move job else { if stop { going = false }; break }
+            match move j {
+                .Save(order) => {
+                    if lib.is_empty() { lib = omacam.jpeg.open() }
+                    p.save(lib, move order)
+                },
+                .Merge { frames, hdr } => p.merge(move frames, hdr),
+            }
+            let _ = omacam.sys.Sys.malloc_trim(0)
+        }
+    }
+    let Post { mail, .. } = move p
+    std.sync.Shared.release_mutex(move mail)
+}
+
+priv fn ms_since(from: i64) -> i64 { (omacam.sys.now_ns() - from) / 1_000_000 }
+priv fn opt_i32(v: Option<i32>) -> str { match v { .Some(x) => "Some($x)", .None => "None" } }
+priv fn opt_f32(v: Option<f32>) -> str { match v { .Some(x) => "Some(${real(x)})", .None => "None" } }
+priv fn real(v: f32) -> str { let t = "$v"; if t.contains(".") || t.contains("e") { t } else { "$t.0" } }
+
+priv fn Post.save(p: Post, lib: Vec<u64>, move o: Order) needs { omacam.sys.Sys, omacam.jpeg.Tj, std.tasks.Tasks } {
+    let started = omacam.sys.now_ns()
+    let Order { picture, dir, stamp, turn, aspect, portrait, medium, mirror, quality, info } = move o
+    let lens = picture.lens.clone()
+    let m = picture.frame.meta
+    let gain = (m.analog_gain ?? 1.0).to_f64() * (m.digital_gain ?? 1.0).to_f64()
+    let (make, model) = omacam.exif.device()
+    let named = if model is .Some(n) { "$n " } else { "" }
+    let long = if lens.focal_length_mm is .Some(f) { " ${std.text.fmt_f64_fixed_ties_even(f, 2)}mm" } else { "" }
+    let wide = if lens.f_number is .Some(n) { " f/$n" } else { "" }
+    info.lens_model = .Some("$named${lens.name} camera$long$wide")
+    info.lens_make = make.clone()
+    info.make = make
+    info.model = model
+    info.software = "omacam ${omacam.app.VERSION}"
+    info.exposure_us = m.exposure_us
+    info.iso = if m.analog_gain is .Some(_) { .Some(omacam.metering.iso(gain, lens.base_iso)) } else { .None }
+    let set = picture.settings
+    info.manual_exposure = set.shutter is .Some(_) || set.gain is .Some(_)
+    info.manual_white_balance = set.white_balance is .Some(_)
+    info.exposure_bias = .Some(set.ev)
+    info.f_number = lens.f_number
+    // The crop narrows the view like a longer lens.
+    info.focal_length_35mm = if lens.focal_length_35mm is .Some(f) { .Some((f.to_f64() * picture.crop).round().to_u32()) } else { .None }
+    info.digital_zoom = .Some(picture.crop)
+    info.focal_length_mm = lens.focal_length_mm
+
+    // What the view shows (the zoom, its centre, the photo's shape, upright as for a phone held
+    // upright); it is turned as the phone was held afterwards.
+    let quad: Option<omacam.backend.RawFrame> = .None
+    if picture.frame.raw is .Some(r) && lens.zoom_still_quad_bayer && lens.zoom_still == .Some(r.size) { quad = std.mem.replace(mut picture.frame.raw, .None) }
+    let source = omacam.photo.Source { size: picture.frame.size, stride: picture.frame.stride, layout: picture.frame.layout }
+    let finish = omacam.photo.Finish { window: omacam.photo.Window {}, turn, mirror, aspect, half: medium, quality: quality.to_i32() }
+    let data: Vec<u8> = []
+    if quad is .Some(raw) {
+        // A zoomed still of a quad-Bayer sensor: the window comes developed from the raw frame.
+        let w = omacam.framing.frame_window(picture.transform, raw.size, portrait)
+        let r = omacam.photo.window_rect(raw.size.width, raw.size.height, w.x, w.y, w.width, w.height)
+        // The preview's digital gain, which the ISP would have added.
+        let develop = omacam.merge.Finish { isp: p.finish_of(raw, m, lens.id), first_red: raw.first_red, gain: std.f32.max(m.digital_gain ?? 1.0, 1.0) }
+        let rect = omacam.backend.Rect { x: r.x.to_i32(), y: r.y.to_i32(), width: r.width, height: r.height }
+        let made: Option<omacam.merge.Picture> = .None
+        try { made = .Some(omacam.merge.develop_quad_bayer(raw, rect, develop)?) } catch { e => { p.tell(.NotSaved(e.text())); return } }
+        p.tell(.Line(.Info, "developed ${r.width}x${r.height} of a ${raw.size.text()} quad-Bayer frame in ${ms_since(started)} ms"))
+        if made is .Some(done) {
+            source = omacam.photo.Source { size: done.size, stride: done.stride, layout: done.layout }
+            finish.window = omacam.photo.Window { width: done.size.width, height: done.size.height }
+        }
+        if move made is .Some(done) { data = move done.data }
+    } else {
+        let w = omacam.framing.frame_window(picture.transform, picture.frame.size, portrait)
+        finish.window = omacam.photo.window_rect(picture.frame.size.width, picture.frame.size.height, w.x, w.y, w.width, w.height)
+        match std.mem.replace(mut picture.frame.pixels, .Nowhere) {
+            .Memory(d) => data = move d,
+            _ => { p.tell(.NotSaved("the still frame wasn't copied to memory")); return },
+        }
+    }
+    match omacam.photo.save(lib, data, source, finish, mut info, dir, stamp) {
+        .Ok(s) => {
+            let gains = if m.color_gains is .Some(g) { "Some([${real(g.0)}, ${real(g.1)}])" } else { "None" }
+            p.tell(.Line(.Info, "photo encoded lens=${lens.name} zoom=${picture.zoom} size=${s.width}x${s.height} bytes=${s.bytes} ms=${ms_since(started)} color_gains=$gains exposure_us=${opt_i32(m.exposure_us)} gain=${opt_f32(m.analog_gain)}"))
+            p.tell(.Saved(s))
+        },
+        .Err(why) => p.tell(.NotSaved(why)),
+    }
+}
+
+/// How the ISP would finish a raw frame, from its metadata and the sensor's tuning file.
+priv fn Post.finish_of(p: Post, raw: omacam.backend.RawFrame, meta: omacam.backend.FrameMeta, id: str) -> omacam.merge.Isp needs { omacam.sys.Sys } {
+    let data = std.bytes.Bytes.new()
+    let found = false
+    if raw.isp.sensor_model is .Some(model) {
+        for name in omacam.merge.tuning_names(model, id) {
+            for dir in omacam.merge.TUNING_DIRS {
+                if !found && omacam.sys.read_path("$dir/$name", mut data) { found = true }
+            }
+        }
+    }
+    if !found { p.tell(.Line(.Warn, "no tuning file: the raw merge has no look model=${raw.isp.sensor_model ?? "none"}")) }
+    omacam.merge.Isp.of(raw.isp, meta, if found { omacam.merge.Tuning.parse(std.text.from_utf8_lossy(data.view_of())) } else { omacam.merge.Tuning {} })
+}
+
+priv fn Post.merge(p: Post, move frames: Vec<omacam.controller.Picture>, hdr: bool) needs { omacam.sys.Sys, std.tasks.Tasks } {
+    let started = omacam.sys.now_ns()
+    let params = if hdr { omacam.merge.Params.hdr(omacam.capture.HDR.under_stops) } else { omacam.merge.Params.night() }
+    if frames.is_empty() { p.tell(.NotSaved("the burst has no frames")); return }
+    // From the raw frames when every picture has one and they are alike.
+    let raw = frames.len() > 0
+    for f in frames { raw = raw && f.frame.raw is .Some(_) }
+    if raw {
+        let first = frames[0].frame.raw
+        for f in frames { if f.frame.raw is .Some(r) && first is .Some(q) { raw = raw && r.size == q.size && r.first_red == q.first_red } }
+    }
+    let made: Option<omacam.merge.Merged> = .None
+    let n = frames.len()
+    if raw {
+        let raws: Vec<omacam.backend.RawFrame> = []
+        for i in 0..n {
+            // The merge takes the place of the processed picture.
+            frames[i].frame.pixels = .Nowhere
+            if std.mem.replace(mut frames[i].frame.raw, .None) is .Some(r) { raws.push(r) }
+        }
+        // The burst stays at its own exposure through the finish, so that the look doesn't wash
+        // out bright colours; the fusion brings it back up.
+        let finish = omacam.merge.Finish { isp: p.finish_of(raws[0], frames[0].frame.meta, frames[0].lens.id), first_red: raws[0].first_red, gain: 1.0 }
+        try { made = .Some(omacam.merge.merge_raw_burst(move raws, finish, params)?) } catch { e => { p.tell(.NotSaved(e.text())); return } }
+    } else {
+        let pictures: Vec<omacam.merge.Picture> = []
+        for i in 0..n {
+            let f = frames[i].frame
+            let (size, stride, layout) = (f.size, f.stride, f.layout)
+            match std.mem.replace(mut frames[i].frame.pixels, .Nowhere) {
+                .Memory(data) => pictures.push(omacam.merge.Picture { size, stride, layout, data }),
+                _ => { p.tell(.NotSaved("a burst frame wasn't copied to memory")); return },
+            }
+        }
+        try { made = .Some(omacam.merge.merge_burst(move pictures, params)?) } catch { e => { p.tell(.NotSaved(e.text())); return } }
+    }
+    let .Some(m) = move made else { return }
+    let laps = ""
+    for (name, us) in m.stats.timings { laps.push(" $name ${us / 1000} ms") }
+    p.tell(.Line(.Info, "merged $n ${if raw { "raw " } else { "" }}frames in ${ms_since(started)} ms, reference ${m.reference}, noise ${m.stats.noise_sigma},$laps"))
+    let .Some(picture) = frames.try_remove(m.reference) else { return }
+    // The processed frame is the raw frame's left part.
+    let whole = omacam.merge.crop_width(move m.picture, picture.frame.size.width)
+    picture.frame.stride = whole.stride
+    picture.frame.layout = whole.layout
+    picture.frame.pixels = .Memory(move whole.data)
+    picture.frame.raw = .None
+    p.tell(.Merged(move picture))
+}

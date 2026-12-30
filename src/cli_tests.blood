@@ -1,0 +1,24 @@
+namespace omacam.cli
+
+fn some_vars() -> Vec<(str, Option<str>)> { [("OMACAM_DEBUG", .Some("true")), ("OMACAM_CAPTURE", .Some("night"))] }
+
+fn wish(args: Vec<str>, vars: Vec<(str, Option<str>)>) -> Wish { match parse(args, vars) { .Ok(w) => w, .Err(e) => Wish { output_dir: e.text } } }
+fn refusal(args: Vec<str>) -> str { match parse(args, []) { .Ok(_) => "", .Err(e) => e.text } }
+
+test "options and their values" {
+    let w = wish(["--fake", "--zoom", "5", "--fake-light=0.05", "--script", "quit", "--display=dmabuf"], [])
+    assert w.fake && w.dmabuf && w.zoom == .Some(5.0) && w.fake_light == 0.05 && w.script == .Some("quit")
+    assert w.capture == "full" && !w.debug && w.remote is .None
+    let v = wish(["--capture", "hdr"], some_vars())
+    assert v.debug && v.capture == "hdr"
+    assert wish([], some_vars()).capture == "night"
+}
+
+test "refusals" {
+    assert refusal(["foo"]) == "error: unexpected argument 'foo' found\n\nUsage: omacam [OPTIONS]\n\nFor more information, try '--help'.\n"
+    assert refusal(["--display", "x"]) == "error: invalid value 'x' for '--display <DISPLAY>'\n  [possible values: memory, dmabuf]\n\nFor more information, try '--help'.\n"
+    assert refusal(["--zoom", "abc"]) == "error: invalid value 'abc' for '--zoom <ZOOM>': invalid float literal\n\nFor more information, try '--help'.\n"
+    assert refusal(["--script"]) == "error: a value is required for '--script <SCRIPT>' but none was supplied\n\nFor more information, try '--help'.\n"
+    assert refusal(["--list", "--list"]) == "error: the argument '--list' cannot be used multiple times\n\nUsage: omacam [OPTIONS]\n\nFor more information, try '--help'.\n"
+    assert refusal(["--front=1"]) == "error: unexpected value '1' for '--front' found; no more were expected\n\nUsage: omacam --front\n\nFor more information, try '--help'.\n"
+}

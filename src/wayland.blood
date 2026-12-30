@@ -130,6 +130,8 @@ struct Layer {
     size: (i32, i32) = none2(),
     source: (i32, i32, i32, i32) = none4(),
     turned: u32 = 0,
+    /// Of a patch.
+    color: u32 = 0,
 }
 
 /// One-colour surfaces, from the bottom up.
@@ -137,23 +139,30 @@ struct Layer {
 pub enum Patch {
     /// A shade off black.
     Mat,
-    /// Darkens the picture for a moment when a photo is taken.
-    Flash,
     /// A line of the grid.
     Line(u32),
-    /// Behind the settings.
-    Shade,
+    /// Darkens the picture for a moment when a photo is taken.
+    Flash,
+    /// Behind the settings: 1 to SHADES in a light theme, as many more in a dark one.
+    Shade(u32),
 }
 
 /// How many lines the finest grid has.
 pub const LINES: u32 = 6
 /// The canvases of the interface, from the bottom up. The shade lies under the last two.
-pub const PANES: u64 = 6
-priv const ABOVE_SHADE: u64 = 4
+pub const PANES: u64 = 9
+priv const ABOVE_SHADE: u64 = 7
+/// How many steps the shade darkens in.
+pub const SHADES: u32 = 8
 
 // The colours of the patches, premultiplied, in one small pool: black, .07 grey, black .65, white
-// .35, black .32.
-priv const COLORS: [u32; 5] = [0xff000000, 0xff121212, 0xa6000000, 0x59595959, 0x52000000]
+// .35, and black .04 to .32.
+priv const COLORS: [u32; 20] = [
+    0xff000000, 0xff121212, 0xa6000000, 0x59595959,
+    // The shade of a light theme, 14 % at most, and of a dark one, 50 %.
+    0x04000000, 0x09000000, 0x0d000000, 0x12000000, 0x16000000, 0x1b000000, 0x1f000000, 0x24000000,
+    0x10000000, 0x20000000, 0x30000000, 0x40000000, 0x50000000, 0x60000000, 0x70000000, 0x80000000,
+]
 
 /// A buffer over a slot of `omacam.pool`.
 @derive(Copy)
@@ -178,15 +187,17 @@ pub struct Window {
     /// Those the window is on.
     priv on_outputs: Vec<u32> = [],
     /// One buffer for each of COLORS.
-    priv colors: [u32; 5] = [0; 5],
+    priv colors: [u32; 20] = [0; 20],
     priv mat: Layer = Layer {},
     priv video: Layer = Layer {},
     priv fade: Layer = Layer {},
-    priv flash: Layer = Layer {},
     priv lines: Vec<Layer> = [],
+    priv flash: Layer = Layer {},
     priv shade: Layer = Layer {},
     priv panes: Vec<Layer> = [],
     priv pane_buffers: Vec<Vec<Buffer>> = [],
+    /// What the compositor was last given for each, tile by tile.
+    priv pane_shown: Vec<Vec<u32>> = [],
     priv fade_buffers: Vec<Buffer> = [],
     /// The pools of the slots, and the buffers in them.
     priv pools: Vec<(u32, u32)> = [],
@@ -371,12 +382,13 @@ pub fn open(display: str, runtime: str, title: str, app_id: str, socket: str = "
     w.mat = w.layer()
     w.video = w.layer()
     w.fade = w.layer()
-    w.flash = w.layer()
     for _ in 0..LINES { w.lines.push(w.layer()) }
+    w.flash = w.layer()
     for n in 0..PANES {
         if n == ABOVE_SHADE { w.shade = w.layer() }
         w.panes.push(w.layer())
         w.pane_buffers.push([])
+        w.pane_shown.push([])
     }
     // The camera's frames come at their own pace, not at that of the controls.
     w.call(w.video.sub, 5, [])
@@ -420,7 +432,7 @@ priv fn Window.make_colors(mut w: Window) -> bool needs { omacam.sys.Sys } {
     let bytes = colors.len().to_u32()
     let ok = (omacam.sys.Sys.write(fd, colors.view_of()) catch { std.os.Errno { .. } => 0i64 }) == bytes.to_i64()
     let pool = w.shared_pool(fd, bytes)
-    for n in 0u32..5u32 { w.colors[n.to_u64()] = w.make(pool, 0, [n * 4, 1, 1, 4, 0]) }
+    for n in 0u32..COLORS.len().to_u32() { w.colors[n.to_u64()] = w.make(pool, 0, [n * 4, 1, 1, 4, 0]) }
     w.call(pool, 1, [])
     let _ = omacam.sys.Sys.close(fd)
     ok
@@ -931,44 +943,56 @@ priv fn Window.hide(mut w: Window, mut l: Layer) {
 
 /// Shows a patch of one colour, in interface pixels; without a size it goes away.
 pub fn Window.patch(mut w: Window, which: Patch, x: i32, y: i32, wide: i32, high: i32) {
-    let l = match which { .Mat => w.mat, .Flash => w.flash, .Line(n) => w.lines[n.to_u64()], .Shade => w.shade }
-    let color: u64 = match which { .Mat => 1, .Flash => 2, .Line(_) => 3, .Shade => 4 }
+    let l = match which { .Mat => w.mat, .Flash => w.flash, .Line(n) => w.lines[n.to_u64()], .Shade(_) => w.shade }
+    let color: u32 = match which { .Mat => 1, .Flash => 2, .Line(_) => 3, .Shade(n) => 3 + std.num.clamp(n, 1, 2 * SHADES) }
     if wide <= 0 || high <= 0 { w.hide(mut l) } else {
         let changed = w.place(mut l, (x, y), (wide, high))
-        if !l.shown || changed {
-            if !l.shown { w.call(l.surface, 1, [w.colors[color], 0, 0]) }
+        if !l.shown || changed || l.color != color {
+            if !l.shown || l.color != color { l.color = color; w.call(l.surface, 1, [w.colors[color.to_u64()], 0, 0]) }
             w.call(l.surface, 2, [0, 0, 0x7fff_ffff, 0x7fff_ffff])
             w.call(l.surface, 6, [])
             w.stale = true
             l.shown = true
         }
     }
-    match which { .Mat => w.mat = l, .Flash => w.flash = l, .Line(n) => w.lines[n.to_u64()] = l, .Shade => w.shade = l }
+    match which { .Mat => w.mat = l, .Flash => w.flash = l, .Line(n) => w.lines[n.to_u64()] = l, .Shade(_) => w.shade = l }
 }
 
 /// Shows what a canvas holds on pane `n`, if it differs from what is there. An empty canvas takes
-/// the pane away. Call `commit` after the last.
-pub fn Window.pane(mut w: Window, n: u64, mut c: omacam.canvas.Canvas) needs { omacam.sys.Sys } {
+/// the pane away. `drop` puts all of it lower, and what then lies below the window is cut off.
+/// Call `commit` after the last.
+pub fn Window.pane(mut w: Window, n: u64, mut c: omacam.canvas.Canvas, drop: i32 = 0) needs { omacam.sys.Sys } {
     let l = w.panes[n]
     let buffers = std.mem.take(mut w.pane_buffers[n])
+    c.shown = std.mem.take(mut w.pane_shown[n])
     if c.w <= 0 || c.h <= 0 {
         w.hide(mut l)
         c.repaint()
         w.drop_buffers(mut buffers)
     } else {
-        if w.paint(mut l, mut buffers, mut c) { w.stale = true }
+        if w.paint(mut l, mut buffers, mut c, drop) { w.stale = true }
     }
+    w.pane_shown[n] = std.mem.take(mut c.shown)
     w.pane_buffers[n] = move buffers
     w.panes[n] = l
 }
 
-priv fn Window.paint(mut w: Window, mut l: Layer, mut buffers: Vec<Buffer>, mut c: omacam.canvas.Canvas) -> bool needs { omacam.sys.Sys } {
+priv fn Window.paint(mut w: Window, mut l: Layer, mut buffers: Vec<Buffer>, mut c: omacam.canvas.Canvas, drop: i32) -> bool needs { omacam.sys.Sys } {
     let .Some(n) = w.pick(mut buffers, c.w, c.h) else { return false }
     let damage = c.render(mut buffers[n].seen, buffers[n].addr)
     let k = c.scale
     let at = ((c.x.to_f64() / k + 0.5).floor().to_i32(), (c.y.to_f64() / k + 0.5).floor().to_i32())
     let size = ((c.w.to_f64() / k + 0.5).floor().to_i32(), (c.h.to_f64() / k + 0.5).floor().to_i32())
-    let moved = w.place(mut l, at, size)
+    // Lower: less of it shows.
+    let high = if drop > 0 { std.num.min(size.1, w.size.1 - at.1 - drop) } else { size.1 }
+    if high <= 0 { w.hide(mut l); return true }
+    let moved = w.place(mut l, (at.0, at.1 + drop), (size.0, high))
+    let source = if high == size.1 { (-256i32, -256i32, -256i32, -256i32) } else { (0i32, 0i32, c.w * 256, std.num.clamp((high.to_f64() * k * 256.0).round().to_i32(), 256, c.h * 256)) }
+    if l.source != source && (l.source != none4() || high != size.1) {
+        l.source = source
+        w.call(l.viewport, 1, [signed(source.0), signed(source.1), signed(source.2), signed(source.3)])
+        moved = true
+    }
     if damage.is_empty() && !moved && l.shown { return false }
     if !damage.is_empty() || !l.shown {
         buffers[n].busy = true

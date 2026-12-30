@@ -1,0 +1,583 @@
+/// The software ISP's finish on the CPU: libcamera's GPU debayer (`dpc_packed.frag`,
+/// `bayer_1x_packed.frag`, `postfilter.frag` in libcamera 0.7.2 with Omamobile's patches 0029-0055)
+/// over a raw Bayer picture, so a merged raw burst comes out with the look of the camera's own
+/// frames.
+///
+/// The ISP reads the 8 high bits of each 10-bit sample and keeps an 8-bit picture between its
+/// passes. Here the samples stay floats throughout, which is what a merge of many frames needs: its
+/// precision is finer than one frame's. Fed one frame's 8 high bits, the original's result matches
+/// the camera's own output to 0.05 levels (Omamobile's docs/CAMERA-QUALITY-PLAN.md, Q5.1).
+///
+/// The demosaic is McGuire's ("Efficient, High-Quality Bayer Demosaic Filtering on GPUs", 2008) as
+/// simplified by Linaro for libcamera (BSD-2-Clause, see NOTICE). The defective pixel correction,
+/// the colour and tone steps and the post-filter port Omamobile's own libcamera patches
+/// (LGPL-2.1-or-later, taken here under the GPL).
+///
+/// The passes run together, row by row: a few rows of each are all there is of the pictures between
+/// them.
+namespace omacam.merge
+
+/// How to finish raw samples.
+@derive(Copy)
+pub struct Finish {
+    pub isp: Isp,
+    /// Where the red sample of the 2x2 pattern sits: column, row.
+    pub first_red: (u8, u8),
+    /// Brightens the samples above black, with a knee that keeps the highlights.
+    pub gain: f32 = 1.0,
+}
+
+/// Where the raw gain's highlight knee starts, and the level it rolls off towards, of the range
+/// above black. The ISP fades samples above 0.8 towards white as clipped (`develop8`), so
+/// brightened ones stay under it.
+priv const KNEE: f32 = 0.5
+priv const KNEE_TOP: f32 = 0.79
+/// A merged sample this close to the sensor's top was clipped.
+priv const CLIPPED: f32 = 1000.0
+
+/// Cells kept before each row, and twice as many after it: the reach of the widest filter, and room
+/// to read and write a row's end eight or sixteen cells at a time.
+priv const EDGE: u64 = 8
+priv const TONE_STEPS: u64 = 4096
+/// A turn of the hue has twelve steps.
+priv const HUE_STEP: f32 = 0.523_598_8
+
+/// The samples to finish, 10 bits each.
+priv enum Samples {
+    /// A merge's, `mosaic_row` to a row.
+    Merged(view Vec<f32>),
+    /// Packed ones of a quad-Bayer frame, from column `x` and row `y` on (multiples of 4).
+    Quad { data: [u8], stride: u64, x: u64, y: u64 },
+}
+
+/// What every row of a finish needs.
+priv struct Finishing {
+    priv samples: Samples,
+    priv w: u64,
+    priv h: u64,
+    priv p: Isp,
+    priv first_red: (u64, u64),
+    priv gain: f32,
+    /// The picture's place in the frame the lens shading covers.
+    priv origin: (u64, u64),
+    priv frame: (u64, u64),
+    /// The contrast curve and the display encoding: two powers a channel would be most of the time,
+    /// and the output is 8 bits. Each step with the way to the next.
+    priv tone: Vec<f32>,
+    /// Hue shift and vibrance at each twelfth of the turn, each with the way to the next.
+    priv hues: [f32; 52],
+    /// Whether the look changes any colour, and how often to halve its largest turn to get it
+    /// within 45 degrees.
+    priv colours: bool,
+    priv halvings: u32,
+}
+
+priv fn finishing(move samples: Samples, w: u64, h: u64, f: Finish, origin: (u64, u64), frame: (u64, u64)) -> Finishing {
+    let hues: [f32; 52] = [0.0; 52]
+    let (most, colours) = (0.0f32, false)
+    for i in 0u64..13 {
+        let (a, b) = (i % 12, (i + 1) % 12)
+        let l = f.isp.look
+        hues[4 * i] = l.hue_shift[a]
+        hues[4 * i + 1] = l.hue_shift[b] - l.hue_shift[a]
+        hues[4 * i + 2] = l.vibrance[a]
+        hues[4 * i + 3] = l.vibrance[b] - l.vibrance[a]
+        most = std.f32.max(most, std.f32.abs(l.hue_shift[a]))
+        colours = colours || l.hue_shift[a] != 0.0 || l.vibrance[a] != 0.0
+    }
+    let halvings = 0u32
+    while most > 0.785 && halvings < 8 {
+        most = most / 2.0
+        halvings += 1
+    }
+    Finishing {
+        samples: move samples, w, h, p: f.isp, first_red: (f.first_red.0.to_u64(), f.first_red.1.to_u64()), gain: f.gain, origin, frame,
+        tone: tone_curve(f.isp), hues, colours, halvings,
+    }
+}
+
+priv fn tone_curve(p: Isp) -> Vec<f32> {
+    let e = p.contrast_exp
+    let points: Vec<f32> = Vec.with_capacity(TONE_STEPS + 2)
+    for i in 0..TONE_STEPS + 1 {
+        let v = i.to_f32() / TONE_STEPS.to_f32()
+        let c = if v < 0.5 { 0.5 * std.f32.pow(v / 0.5, e) } else { 1.0 - 0.5 * std.f32.pow((1.0 - v) / 0.5, e) }
+        points.push(std.f32.pow(c, p.gamma))
+    }
+    let out: Vec<f32> = Vec.with_capacity(2 * TONE_STEPS)
+    for i in 0..TONE_STEPS {
+        out.push(points[i])
+        out.push(points[i + 1] - points[i])
+    }
+    out
+}
+
+/// The last rows of each pass, for one worker.
+priv struct FinishRows {
+    /// Floats to a row, its ends included.
+    priv size: u64,
+    /// Three pairs of rows of samples on the ISP's 0..1 scale.
+    priv samples: Vec<f32>,
+    priv has_samples: [u64; 3],
+    /// Three rows without the defective pixels.
+    priv clean: Vec<f32>,
+    priv has_clean: [u64; 3],
+    /// Nine rows of three planes of display-encoded colours: brightness, and what blue and red have
+    /// over it (or red, green and blue where the chroma filter is off).
+    priv colour: Vec<f32>,
+    priv has_colour: [u64; 9],
+    priv room: Vec<u8>,
+}
+
+priv fn finish_rows(w: u64) -> FinishRows {
+    let size = (w + 7) / 8 * 8 + 3 * EDGE
+    FinishRows {
+        size, samples: Vec.filled(6 * size, 0.0), has_samples: [NO_ROW; 3], clean: Vec.filled(3 * size, 0.0), has_clean: [NO_ROW; 3],
+        colour: Vec.filled(9 * 4 * size, 0.0), has_colour: [NO_ROW; 9], room: Vec.filled(3 * (2 * w + 32), 0),
+    }
+}
+
+/// The place of row `y` of the samples.
+priv fn sample_row(f: Finishing, mut r: FinishRows, y: u64) -> u64 {
+    let pair = y / 2
+    let at = pair % 3 * 2 * r.size + EDGE
+    if r.has_samples[pair % 3] != pair {
+        r.has_samples[pair % 3] = pair
+        match f.samples {
+            .Merged(data) => {
+                let from = 2 * pair * mosaic_row(f.w / 2)
+                let low = from + mosaic_row(f.w / 2)
+                let upper = r.samples.slice_mut(at, at + f.w)
+                upper.copy_from(data[from..from + f.w])
+                let lower = r.samples.slice_mut(at + r.size, at + r.size + f.w)
+                lower.copy_from(data[low..low + f.w])
+            }
+            .Quad { data, stride, x, y } => {
+                let tile = y + pair / 2 * 4
+                let bytes = 2 * f.w + 32
+                for i in 0u64..3 {
+                    let from = (tile + pair % 2 + i) * stride + x / 4 * 5
+                    unpack_groups(data, from, f.w / 4, mut r.room.slice_mut(i * bytes, (i + 1) * bytes))
+                }
+                remosaic(r.room[0..bytes], r.room[bytes..2 * bytes], r.room[2 * bytes..], pair % 2 == 1, f.w, mut r.samples.view_of_mut(), at, at + r.size)
+            }
+        }
+        lift_pair(f, mut r.samples.view_of_mut(), at, at + r.size)
+        for i in 0u64..2 {
+            // Off the edge, the sample on the other side: two pixels the other way.
+            let row = at + i * r.size
+            let s = r.samples.view_of_mut()
+            s[row - 2] = s[row + 2]
+            s[row - 1] = s[row + 3]
+            s[row + f.w] = s[row + f.w - 4]
+            s[row + f.w + 1] = s[row + f.w - 3]
+        }
+    }
+    at + y % 2 * r.size
+}
+
+/// Two rows of samples from 10 bits to the ISP's scale, brightened by the gain above black with a
+/// knee that keeps the highlights: each quad's brightest channel after white balance (the first to
+/// clip) rolls off smoothly below the ISP's clipped range, and the quad's four samples scale
+/// together, so its colour stays. Quads the sensor clipped go to the top, where the ISP turns them
+/// white as it does in a single frame.
+@inline(never)
+@overflow(wrap)
+priv fn lift_pair(f: Finishing, mut s: [f32], top: u64, bottom: u64) {
+    let black = f.p.black * SCALE
+    let range = SCALE - black
+    let (b8, r8, zero, scale) = (f8(black), f8(range), f8(0.0), f8(SCALE))
+    let x: u64 = 0
+    if f.gain == 1.0 {
+        while x < f.w {
+            for row in [top, bottom] {
+                let v = max8(load8(s, row + x) - b8, zero) / r8
+                store8((b8 + v * r8) / scale, mut s, row + x)
+            }
+            x += 8
+        }
+        return
+    }
+    // The white balance of each place in a quad, over the highest.
+    let wb: [f32; 4] = [0.0; 4]
+    let most: f32 = 1.0
+    for i in 0u64..4 {
+        wb[i] = match ((i % 2 + f.first_red.0) % 2, (i / 2 + f.first_red.1) % 2) { (0, 0) => f.p.awb[0], (1, 1) => f.p.awb[2], _ => f.p.awb[1] }
+        most = std.f32.max(most, wb[i])
+    }
+    let one = f8(1.0)
+    let gain = f8(f.gain)
+    let room = KNEE_TOP - KNEE
+    // Past the row's end there may be another half quad vector: `finish_rows` leaves room.
+    let rows: [u64; 2] = [top, bottom]
+    while x < f.w {
+        let (peak, clipped) = (zero, one != one)
+        let v: [simd<f32, 8>; 4] = [zero; 4]
+        for k in 0u64..2 {
+            let (a, b) = (load8(s, rows[k] + x), if x + 8 < f.w { load8(s, rows[k] + x + 8) } else { zero })
+            for i in 0u64..2 {
+                let q = if i == 0 { evens(a, b) } else { odds(a, b) }
+                let t = max8(q - b8, zero) / r8
+                peak = max8(peak, t * f8(wb[2 * k + i]) / f8(most))
+                clipped = clipped | (q >= f8(CLIPPED))
+                v[2 * k + i] = t
+            }
+        }
+        let lit = sel8(peak > zero, peak, one)
+        let bright = peak * gain
+        let rolled = f8(KNEE) + f8(room) * (one - exp8(max8((zero - (bright - f8(KNEE))) / f8(room), f8(-80.0))))
+        let up = sel8(clipped, min8(gain, one / lit), sel8(bright <= f8(KNEE), bright, rolled) / lit)
+        let by = sel8(peak > zero, up, one)
+        for k in 0u64..2 {
+            let a = (b8 + v[2 * k] * by * r8) / scale
+            let b = (b8 + v[2 * k + 1] * by * r8) / scale
+            store8(zip_low(a, b), mut s, rows[k] + x)
+            if x + 8 < f.w { store8(zip_high(a, b), mut s, rows[k] + x + 8) }
+        }
+        x += 16
+    }
+}
+
+/// The place of row `y` without its defective pixels: a sample far above (or below) all eight of
+/// its colour two pixels away takes their highest (or lowest).
+@overflow(wrap)
+priv fn clean_row(f: Finishing, mut r: FinishRows, y: u64) -> u64 {
+    let at = y % 3 * r.size + EDGE
+    if r.has_clean[y % 3] == y { return at }
+    r.has_clean[y % 3] = y
+    let up = sample_row(f, mut r, if y < 2 { y + 2 } else { y - 2 })
+    let down = sample_row(f, mut r, if y + 2 >= f.h { y - 2 } else { y + 2 })
+    let row = sample_row(f, mut r, y)
+    correct(r.samples, up, row, down, f.w, mut r.clean.view_of_mut(), at)
+    let d = r.clean.view_of_mut()
+    d[at - 1] = d[at]
+    d[at + f.w] = d[at + f.w - 1]
+    at
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn correct(s: [f32], up: u64, row: u64, down: u64, w: u64, mut out: [f32], at: u64) {
+    let low = f8(0.08)
+    let x: u64 = 0
+    while x < w {
+        let c = load8(s, row + x)
+        let (a0, a1, a2) = (load8(s, up + x - 2), load8(s, up + x), load8(s, up + x + 2))
+        let (b0, b2) = (load8(s, row + x - 2), load8(s, row + x + 2))
+        let (c0, c1, c2) = (load8(s, down + x - 2), load8(s, down + x), load8(s, down + x + 2))
+        let hi = max8(max8(max8(a0, a1), max8(a2, b0)), max8(max8(b2, c0), max8(c1, c2)))
+        let lo = min8(min8(min8(a0, a1), min8(a2, b0)), min8(min8(b2, c0), min8(c1, c2)))
+        let hot = (c - hi) > max8(hi, low)
+        let dead = (lo - c) > max8(f8(0.5) * lo, low)
+        store8(sel8(hot, hi, sel8(dead, lo, c)), mut out, at + x)
+        x += 8
+    }
+}
+
+/// The place of row `y`'s colours.
+priv fn colour_row(f: Finishing, mut r: FinishRows, y: u64) -> u64 {
+    let at = y % 9 * 4 * r.size + EDGE
+    if r.has_colour[y % 9] == y { return at }
+    r.has_colour[y % 9] = y
+    let up = clean_row(f, mut r, if y == 0 { 0 } else { y - 1 })
+    let down = clean_row(f, mut r, if y + 1 == f.h { y } else { y + 1 })
+    let row = clean_row(f, mut r, y)
+    let size = r.size
+    develop_row(f, r.clean, up, row, down, y, mut r.colour.view_of_mut(), at, size)
+    let c = r.colour.view_of_mut()
+    for p in 0u64..4 {
+        let first = at + p * size
+        for i in 1u64..5 {
+            c[first - i] = c[first]
+            c[first + f.w - 1 + i] = c[first + f.w - 1]
+        }
+    }
+    at
+}
+
+/// 0, 1, ... 7.
+@inline(always)
+priv fn ramp8() -> simd<f32, 8> { std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]) }
+
+/// Demosaics row `y` (bilinear, McGuire/Linaro) and develops it.
+@inline(never)
+@overflow(wrap)
+priv fn develop_row(f: Finishing, d: [f32], up: u64, row: u64, down: u64, y: u64, mut out: [f32], at: u64, size: u64) {
+    let half = f8(0.5)
+    let evens_only = std.simd.f32x8.from_array([1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0])
+    let even_col = if f.first_red.0 % 2 == 0 { evens_only > half } else { evens_only < half }
+    let even_row = (y + f.first_red.1) % 2 == 0
+    let by_chroma = f.p.detail.chroma_denoise > 0.0
+    let x: u64 = 0
+    while x < f.w {
+        let c = load8(d, row + x)
+        let px = (load8(d, up + x) + load8(d, down + x)) * half
+        let py = (load8(d, row + x - 1) + load8(d, row + x + 1)) * half
+        let pz = (px + py) * half
+        let pw = ((load8(d, up + x - 1) + load8(d, down + x + 1)) * half + (load8(d, up + x + 1) + load8(d, down + x - 1)) * half) * half
+        let (r, g, b) = if even_row { (sel8(even_col, c, py), sel8(even_col, pz, c), sel8(even_col, pw, px)) } else { (sel8(even_col, px, pw), sel8(even_col, c, pz), sel8(even_col, py, c)) }
+        let (r2, g2, b2) = develop8(f, r, g, b, x, y)
+        let luma = f8(LUMA_R) * r2 + f8(LUMA_G) * g2 + f8(LUMA_B) * b2
+        store8(luma, mut out, at + x)
+        if by_chroma {
+            store8(b2 - luma, mut out, at + size + x)
+            store8(r2 - luma, mut out, at + 2 * size + x)
+        } else {
+            store8(r2, mut out, at + size + x)
+            store8(g2, mut out, at + 2 * size + x)
+            store8(b2, mut out, at + 3 * size + x)
+        }
+        x += 8
+    }
+}
+
+/// Lens shading gains of eight pixels from (x, y).
+@inline(always)
+@overflow(wrap)
+priv fn shading8(s: Shading, f: Finishing, x: u64, y: u64) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let (fw, fh) = (std.num.max(f.frame.0, 1).to_f32(), std.num.max(f.frame.1, 1).to_f32())
+    let one = f8(1.0)
+    let px = f8((f.origin.0 + x).to_f32()) + ramp8() + f8(0.5) - f8(fw / 2.0)
+    let py = (f.origin.1 + y).to_f32() + 0.5 - fh / 2.0
+    let r2 = (px * px + f8(py * py)) / f8((fw * fw + fh * fh) / 4.0)
+    let r = one + r2 * (f8(s.k1[0]) + r2 * f8(s.k2[0]))
+    let g = one + r2 * (f8(s.k1[1]) + r2 * f8(s.k2[1]))
+    let b = one + r2 * (f8(s.k1[2]) + r2 * f8(s.k2[2]))
+    let u = px / f8(fw)
+    let v = py / fh
+    let (u2, v2) = (u * u, v * v)
+    let red = one + shading_colour(s.color_r, u, v, u2, v2)
+    let blue = one + shading_colour(s.color_b, u, v, u2, v2)
+    (r * red, g, b * blue)
+}
+
+@inline(always)
+priv fn shading_colour(c: [f32; 8], u: simd<f32, 8>, v: f32, u2: simd<f32, 8>, v2: f32) -> simd<f32, 8> {
+    f8(c[0]) * u + f8(c[1] * v) + f8(c[2]) * u2 + f8(c[3] * v2) + f8(c[4]) * (u * f8(v)) + f8(c[5]) * (u2 * f8(v2)) + f8(c[6]) * (u2 * u2) + f8(c[7] * (v2 * v2))
+}
+
+/// Eight demosaiced pixels to display-encoded colours in 0..1: black level, white balance, the
+/// clipped-highlight fade, colour matrix, look, roll-off, tone lift, gamut, contrast and gamma.
+@inline(always)
+@overflow(wrap)
+priv fn develop8(f: Finishing, r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>, x: u64, y: u64) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let p = f.p
+    let (zero, one) = (f8(0.0), f8(1.0))
+    let (black, k) = (f8(p.black), f8(1.0 / (1.0 - p.black)))
+    let (s0, s1, s2) = ((r - black) * k, (g - black) * k, (b - black) * k)
+    if p.shading is .Some(s) {
+        let (m0, m1, m2) = shading8(s, f, x, y)
+        s0 = s0 * m0
+        s1 = s1 * m1
+        s2 = s2 * m2
+    }
+    let (c0, c1, c2) = (s0 * f8(p.awb[0]), s1 * f8(p.awb[1]), s2 * f8(p.awb[2]))
+    // Where the sensor clipped, fade towards the brightest channel (white).
+    let smax = max8(max8(s0, s1), s2)
+    let h = clamp01((smax - f8(0.8)) / f8(0.2))
+    let h2 = h * h * (f8(3.0) - f8(2.0) * h)
+    let fade = h2 * h2
+    let cmax = max8(max8(c0, c1), c2)
+    c0 = c0 + (cmax - c0) * fade
+    c1 = c1 + (cmax - c1) * fade
+    c2 = c2 + (cmax - c2) * fade
+    let m = p.ccm
+    let r1 = f8(m[0]) * c0 + f8(m[1]) * c1 + f8(m[2]) * c2
+    let g1 = f8(m[3]) * c0 + f8(m[4]) * c1 + f8(m[5]) * c2
+    let b1 = f8(m[6]) * c0 + f8(m[7]) * c1 + f8(m[8]) * c2
+    if f.colours {
+        let (r2, g2, b2) = look8(f, r1, g1, b1)
+        r1 = r2
+        g1 = g2
+        b1 = b2
+    }
+    // The highlights roll off above 0.6.
+    let peak = max8(max8(r1, g1), b1)
+    let high = peak > f8(0.6)
+    if high.any() {
+        let t = clamp01((peak - f8(0.6)) / f8(1.4))
+        let rolled = f8(0.6) + f8(0.4) * (one - exp8(f8(-3.0) * t)) / f8(1.0 - 0.049787068)
+        let by = sel8(high, rolled / peak, one)
+        r1 = r1 * by
+        g1 = g1 * by
+        b1 = b1 * by
+    }
+    let lift = p.look.tone_lift
+    if lift > 0.0 {
+        let l = f8(0.2126) * r1 + f8(0.7152) * g1 + f8(0.0722) * b1
+        let lc = min8(l, f8(4.0))
+        let by = sel8(l >= f8(0.00001), lc * f8(1.0 + lift) / (lc + f8(lift)) / l, one)
+        r1 = r1 * by
+        g1 = g1 * by
+        b1 = b1 * by
+    }
+    // Into gamut along constant luma.
+    let luma = clamp01(f8(LUMA_R) * r1 + f8(LUMA_G) * g1 + f8(LUMA_B) * b1)
+    let over = max8(max8(r1, g1), b1) - luma
+    let under = luma - min8(min8(r1, g1), b1)
+    let tiny = f8(0.00001)
+    let fit = min8(min8(sel8(over > tiny, (one - luma) / over, one), sel8(under > tiny, luma / under, one)), one)
+    (tone8(f.tone, clamp01(luma + (r1 - luma) * fit)), tone8(f.tone, clamp01(luma + (g1 - luma) * fit)), tone8(f.tone, clamp01(luma + (b1 - luma) * fit)))
+}
+
+/// The tone curve at values in 0..1, interpolated.
+@inline(always)
+@overflow(wrap)
+priv fn tone8(tone: [f32], v: simd<f32, 8>) -> simd<f32, 8> {
+    let x = v * f8(TONE_STEPS.to_f32())
+    let i = std.simd.i32x8.min(x.to_i32(), i8s(TONE_STEPS.to_i32() - 1))
+    let t = x - i.to_f32()
+    let at = i.to_array()
+    let (a, d) = ([0.0f32; 8], [0.0f32; 8])
+    for k in 0u64..8 {
+        let j = 2 * (at[k].to_u64() % TONE_STEPS)
+        a[k] = tone[j]
+        d[k] = tone[j + 1]
+    }
+    std.simd.f32x8.from_array(a) + std.simd.f32x8.from_array(d) * t
+}
+
+/// Hue shift and vibrance by hue, on linear colours.
+@inline(always)
+@overflow(wrap)
+priv fn look8(f: Finishing, r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let (zero, one, dark) = (f8(0.0), f8(1.0), f8(0.0001))
+    let y = f8(0.2126) * r + f8(0.7152) * g + f8(0.0722) * b
+    let lit = y >= dark
+    let ys = sel8(lit, y, one)
+    let (cx, cy) = ((b - y) / ys, (r - y) / ys)
+    let sat = std.simd.f32x8.sqrt(cx * cx + cy * cy)
+    let valid = lit & (sat >= dark)
+    if !valid.any() { return (r, g, b) }
+    let place = angle8(cy, cx) * f8(1.0 / HUE_STEP)
+    let i = std.simd.i32x8.min(place.to_i32(), i8s(12))
+    let part = place - i.to_f32()
+    let at = i.to_array()
+    let (a0, a1, a2, a3) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8], [0.0f32; 8])
+    for k in 0u64..8 {
+        let j = 4 * std.num.min(at[k].to_u64(), 12)
+        a0[k] = f.hues[j]
+        a1[k] = f.hues[j + 1]
+        a2[k] = f.hues[j + 2]
+        a3[k] = f.hues[j + 3]
+    }
+    let shift = std.simd.f32x8.from_array(a0) + std.simd.f32x8.from_array(a1) * part
+    let vibrance = std.simd.f32x8.from_array(a2) + std.simd.f32x8.from_array(a3) * part
+    let t = clamp01((sat - f8(0.10)) / f8(0.20))
+    let weight = t * t * (f8(3.0) - f8(2.0) * t)
+    let (s, c) = small_sin_cos8(weight * shift * f8(1.0 / (1u32 << f.halvings).to_f32()))
+    for _ in 0..f.halvings {
+        let twice = f8(2.0) * s * c
+        c = one - f8(2.0) * s * s
+        s = twice
+    }
+    let more = one + weight * vibrance * max8(one - sat / f8(f.p.look.vibrance_limit), zero)
+    let red = y * (one + more * (cy * c + cx * s))
+    let blue = y * (one + more * (cx * c - cy * s))
+    let green = (y - f8(0.2126) * red - f8(0.0722) * blue) / f8(0.7152)
+    (sel8(valid, red, r), sel8(valid, green, g), sel8(valid, blue, b))
+}
+
+/// The chroma filter's sixteen taps: eight at radius 2, eight at radius 4, as the shader's
+/// nearest-texel sampling rounds them. Those of the first eight weigh 1, the others 0.6.
+priv const TAPS_X: [i64; 16] = [2, 1, 0, -1, -2, -1, 0, 1, 4, 3, 0, -3, -4, -3, 0, 3]
+priv const TAPS_Y: [i64; 16] = [0, 1, 2, 1, 0, -1, -2, -1, 0, 3, 4, 3, 0, -3, -4, -3]
+
+/// The post-filter over row `y`, columns from `x0`: luma noise reduction and sharpening, then
+/// chroma noise reduction. Red, green and blue in 0..1 into three rows of `out`.
+priv fn post_row(f: Finishing, mut r: FinishRows, y: u64, x0: u64, n: u64, mut out: [f32], size: u64) {
+    let rows: [u64; 9] = [0; 9]
+    for i in 0u64..9 { rows[i] = colour_row(f, mut r, inside((y + i).to_i64() - 4, f.h)) }
+    if f.p.detail.chroma_denoise > 0.0 {
+        filter(f.p.detail, r.colour, r.size, rows, x0, n, mut out, size)
+    } else {
+        filter_luma(f.p.detail, r.colour, r.size, rows, x0, n, mut out, size)
+    }
+}
+
+/// The brightness of eight pixels, less its noise and sharper, from the rows above and below.
+@inline(always)
+@overflow(wrap)
+priv fn luma8(d: Detail, l: [f32], up: u64, row: u64, down: u64) -> simd<f32, 8> {
+    let c = load8(l, row)
+    let four = f8(4.0)
+    let around: [simd<f32, 8>; 8] = [load8(l, up - 1), load8(l, up), load8(l, up + 1), load8(l, row - 1), load8(l, row + 1), load8(l, down - 1), load8(l, down), load8(l, down + 1)]
+    let blur = four * c
+    let (sum, weights) = (blur, four)
+    let by = f8(if d.denoise > 0.0 { 1.0 / d.denoise } else { 0.0 })
+    for i in 0u64..8 {
+        let v = around[i]
+        // The four next to it weigh twice as much as those at the corners.
+        let wt = f8(if i == 1 || i == 3 || i == 4 || i == 6 { 2.0 } else { 1.0 })
+        blur = blur + wt * v
+        if d.denoise > 0.0 {
+            let e = (v - c) * by
+            let w = wt * exp_rough8(f8(0.0) - e * e)
+            sum = sum + w * v
+            weights = weights + w
+        }
+    }
+    let smooth = if d.denoise > 0.0 { sum / weights } else { c }
+    let detail = c - blur / f8(16.0)
+    let kept = max8(detail.abs() - f8(0.5 * d.denoise), f8(0.0))
+    clamp01(smooth + f8(d.sharpen) * sel8(detail < f8(0.0), f8(0.0) - kept, kept))
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn filter(d: Detail, c: [f32], size: u64, rows: [u64; 9], x0: u64, n: u64, mut out: [f32], to: u64) {
+    let by_y = f8(1.0 / (0.04 + 2.0 * d.denoise))
+    let by_c = f8(1.0 / d.chroma_denoise)
+    let x: u64 = 0
+    while x < n {
+        let at = rows[4] + x0 + x
+        let yo = luma8(d, c, rows[3] + x0 + x, at, rows[5] + x0 + x)
+        let yc = load8(c, at)
+        let (cb, cr) = (load8(c, at + size), load8(c, at + 2 * size))
+        let (sb, sr, sum) = (cb, cr, f8(1.0))
+        for k in 0u64..16 {
+            let q = (rows[(TAPS_Y[k] + 4).to_u64()] + x0 + x + (TAPS_X[k] + 4).to_u64()) - 4
+            let (nb, nr) = (load8(c, q + size), load8(c, q + 2 * size))
+            let dy = (load8(c, q) - yc) * by_y
+            let (db, dr) = ((nb - cb) * by_c, (nr - cr) * by_c)
+            let w = exp_rough8(f8(0.0) - dy * dy - db * db - dr * dr)
+            let wt = if k < 8 { w } else { f8(0.6) * w }
+            sb = sb + wt * nb
+            sr = sr + wt * nr
+            sum = sum + wt
+        }
+        let b = yo + sb / sum
+        let r = yo + sr / sum
+        let g = (yo - f8(0.299) * r - f8(0.114) * b) / f8(0.587)
+        store8(clamp01(r), mut out, x)
+        store8(clamp01(g), mut out, to + x)
+        store8(clamp01(b), mut out, 2 * to + x)
+        x += 8
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn filter_luma(d: Detail, c: [f32], size: u64, rows: [u64; 9], x0: u64, n: u64, mut out: [f32], to: u64) {
+    let x: u64 = 0
+    while x < n {
+        let at = rows[4] + x0 + x
+        let yo = luma8(d, c, rows[3] + x0 + x, at, rows[5] + x0 + x)
+        let yc = load8(c, at)
+        for k in 0u64..3 { store8(clamp01(load8(c, at + (k + 1) * size) + yo - yc), mut out, k * to + x) }
+        x += 8
+    }
+}
+
+/// Finishes rows `from..to`, and gives each to `take` as three rows of floats in 0..1, `size`
+/// apart: columns `x0..x0 + n`.
+@inline(always)
+priv fn finish_band(f: Finishing, from: u64, to: u64, x0: u64, n: u64, take: (u64, [f32], u64) -> ()) {
+    let r = finish_rows(f.w)
+    let size = (n + 15) / 16 * 16
+    let out: Vec<f32> = Vec.filled(3 * size, 0.0)
+    for y in from..to {
+        post_row(f, mut r, y, x0, n, mut out.view_of_mut(), size)
+        take(y, out, size)
+    }
+}

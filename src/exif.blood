@@ -1,0 +1,281 @@
+/// The tags a phone's photo carries, as a segment that goes into the JPEG after its first two
+/// bytes. The pixels are already turned upright, so Orientation is always 1. No serial numbers
+/// or other identifiers, and a position only when location tags are on.
+namespace omacam.exif
+
+/// What goes into a photo's EXIF.
+pub struct Info {
+    pub make: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub software: str = "",
+    /// Local time as "YYYY:MM:DD HH:MM:SS".
+    pub datetime: str = "",
+    /// How far it is from UTC, as "+HH:MM".
+    pub offset: Option<str> = .None,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub exposure_us: Option<i32> = .None,
+    /// Total gain times 100, roughly.
+    pub iso: Option<u32> = .None,
+    pub f_number: Option<f64> = .None,
+    pub focal_length_35mm: Option<u32> = .None,
+    /// The crop applied, 1 for none.
+    pub digital_zoom: Option<f64> = .None,
+    /// The real focal length.
+    pub focal_length_mm: Option<f64> = .None,
+    pub lens_make: Option<str> = .None,
+    /// Which camera: "Pixel 7 Pro Main camera 7.05mm f/1.85".
+    pub lens_model: Option<str> = .None,
+    /// Milliseconds of the second, three digits.
+    pub subsec: Option<str> = .None,
+    pub gps: Option<Gps> = .None,
+    /// Shutter or ISO set by hand.
+    pub manual_exposure: bool = false,
+    pub manual_white_balance: bool = false,
+    /// Exposure compensation, EV.
+    pub exposure_bias: Option<f32> = .None,
+}
+
+/// A position.
+pub struct Gps {
+    pub latitude: f64 = 0.0,
+    pub longitude: f64 = 0.0,
+    /// Metres above the sea.
+    pub altitude: Option<f64> = .None,
+    /// How far off it may be, metres.
+    pub accuracy: Option<f64> = .None,
+    /// UTC day of the fix, "YYYY:MM:DD", and its time of day.
+    pub date: str = "",
+    pub hour: u32 = 0,
+    pub minute: u32 = 0,
+    pub second: f64 = 0.0,
+}
+
+priv const BYTE: u16 = 1
+priv const ASCII: u16 = 2
+priv const SHORT: u16 = 3
+priv const LONG: u16 = 4
+priv const RATIONAL: u16 = 5
+priv const UNDEFINED: u16 = 7
+priv const SRATIONAL: u16 = 10
+
+/// One entry of a directory of tags; its bytes are little-endian.
+struct Entry { tag: u16, kind: u16, count: u32, data: std.bytes.Bytes }
+
+priv fn put16(mut b: std.bytes.Bytes, v: u32) { for i in 0u32..2 { b.push_byte((v >> (i * 8) & 0xff).to_u8()) } }
+priv fn put32(mut b: std.bytes.Bytes, v: u32) { for i in 0u32..4 { b.push_byte((v >> (i * 8) & 0xff).to_u8()) } }
+
+priv fn ascii(tag: u16, s: str) -> Entry {
+    let d = std.bytes.Bytes.new()
+    let from: [u8] = s
+    for c in from { if c != 0 && c < 0x80 { d.push_byte(c) } }
+    d.push_byte(0)
+    Entry { tag, kind: ASCII, count: d.len().to_u32(), data: move d }
+}
+
+priv fn short(tag: u16, v: u32) -> Entry {
+    let d = std.bytes.Bytes.new()
+    put16(mut d, std.num.min(v, 0xffff))
+    Entry { tag, kind: SHORT, count: 1, data: move d }
+}
+
+priv fn long(tag: u16, v: u32) -> Entry {
+    let d = std.bytes.Bytes.new()
+    put32(mut d, v)
+    Entry { tag, kind: LONG, count: 1, data: move d }
+}
+
+/// Pairs of numerator and denominator.
+priv fn rationals(tag: u16, kind: u16, values: [u32]) -> Entry {
+    let d = std.bytes.Bytes.new()
+    for v in values { put32(mut d, v) }
+    Entry { tag, kind, count: (values.len() / 2).to_u32(), data: move d }
+}
+
+/// A value as a fraction of `den`.
+priv fn ratio(tag: u16, v: f64, den: u32) -> Entry { rationals(tag, RATIONAL, [whole(v * den.to_f64()), den]) }
+
+/// Rounded, held to what 32 bits take; 0 for what isn't a number.
+priv fn whole(v: f64) -> u32 { std.f64.to_u32_sat(v.round()) }
+
+priv fn bytes(tag: u16, kind: u16, values: [u8]) -> Entry {
+    let d = std.bytes.Bytes.new()
+    d.push_bytes(values)
+    Entry { tag, kind, count: values.len().to_u32(), data: move d }
+}
+
+/// Degrees, minutes and seconds, to a thousandth.
+priv fn dms(tag: u16, v: f64) -> Entry {
+    let a = v.abs()
+    let d = a.floor()
+    let m = ((a - d) * 60.0).floor()
+    let s = ((a - d) * 60.0 - m) * 60.0
+    rationals(tag, RATIONAL, [std.f64.to_u32_sat(d), 1, std.f64.to_u32_sat(m), 1, whole(s * 1000.0), 1000])
+}
+
+priv fn gps_entries(g: Gps) -> Vec<Entry> {
+    let e: Vec<Entry> = []
+    e.push(bytes(0x0000, BYTE, [2, 3, 0, 0]))
+    e.push(ascii(0x0001, if g.latitude >= 0.0 { "N" } else { "S" }))
+    e.push(dms(0x0002, g.latitude))
+    e.push(ascii(0x0003, if g.longitude >= 0.0 { "E" } else { "W" }))
+    e.push(dms(0x0004, g.longitude))
+    if g.altitude is .Some(a) {
+        e.push(bytes(0x0005, BYTE, [if a < 0.0 { 1 } else { 0 }]))
+        e.push(ratio(0x0006, a.abs(), 100))
+    }
+    e.push(rationals(0x0007, RATIONAL, [g.hour, 1, g.minute, 1, whole(g.second * 1000.0), 1000]))
+    e.push(ascii(0x0012, "WGS-84"))
+    e.push(ascii(0x001d, g.date))
+    if g.accuracy is .Some(a) { e.push(ratio(0x001f, a, 100)) }
+    e
+}
+
+/// Writes a directory at the end of `out`, the entries by their tags; values over four bytes
+/// follow the table.
+priv fn write_directory(mut out: std.bytes.Bytes, entries: Vec<Entry>) {
+    let base = out.len()
+    let table = 2 + entries.len() * 12 + 4
+    let extra = std.bytes.Bytes.new()
+    // By insertion: there are thirty of them.
+    let order: Vec<u64> = []
+    for i in 0..entries.len() {
+        order.push(i)
+        let at = i
+        while at > 0 && entries[order[at - 1]].tag > entries[i].tag {
+            order[at] = order[at - 1]
+            at -= 1
+        }
+        order[at] = i
+    }
+    put16(mut out, entries.len().to_u32())
+    for i in order {
+        put16(mut out, entries[i].tag.to_u32())
+        put16(mut out, entries[i].kind.to_u32())
+        put32(mut out, entries[i].count)
+        let n = entries[i].data.len()
+        if n <= 4 {
+            out.push_bytes(entries[i].data.view_of())
+            for _ in n..4 { out.push_byte(0) }
+        } else {
+            put32(mut out, (base + table + extra.len()).to_u32())
+            extra.push_bytes(entries[i].data.view_of())
+            if n % 2 == 1 { extra.push_byte(0) }
+        }
+    }
+    put32(mut out, 0) // no further directory
+    out.push_bytes(extra.view_of())
+}
+
+/// The bytes a directory takes.
+priv fn directory_len(entries: Vec<Entry>) -> u64 {
+    let n = 2 + entries.len() * 12 + 4
+    for i in 0..entries.len() {
+        let d = entries[i].data.len()
+        if d > 4 { n += (d + 1) & ~1u64 }
+    }
+    n
+}
+
+/// The header and the directories.
+pub fn tiff(info: Info) -> std.bytes.Bytes {
+    let first: Vec<Entry> = []
+    first.push(short(0x0112, 1))
+    first.push(ascii(0x0131, info.software))
+    first.push(ascii(0x0132, info.datetime))
+    if info.make is .Some(m) { first.push(ascii(0x010f, m)) }
+    if info.model is .Some(m) { first.push(ascii(0x0110, m)) }
+    let exif: Vec<Entry> = []
+    exif.push(bytes(0x9000, UNDEFINED, "0232"))
+    exif.push(ascii(0x9003, info.datetime))
+    exif.push(ascii(0x9004, info.datetime))
+    exif.push(short(0xa001, 1)) // sRGB
+    exif.push(long(0xa002, info.width))
+    exif.push(long(0xa003, info.height))
+    if info.offset is .Some(o) {
+        exif.push(ascii(0x9010, o))
+        exif.push(ascii(0x9011, o))
+    }
+    if info.exposure_us is .Some(t) {
+        // As cameras write it: 1/N for the short ones.
+        if t > 0 && t < 500_000 {
+            exif.push(rationals(0x829a, RATIONAL, [1, whole(1_000_000.0 / t.to_f64())]))
+        } else if t > 0 {
+            exif.push(rationals(0x829a, RATIONAL, [t.to_u32(), 1_000_000]))
+        }
+    }
+    if info.f_number is .Some(f) { exif.push(ratio(0x829d, f, 100)) }
+    if info.iso is .Some(iso) { exif.push(short(0x8827, iso)) }
+    if info.digital_zoom is .Some(z) { exif.push(ratio(0xa404, z, 100)) }
+    if info.focal_length_35mm is .Some(f) { exif.push(short(0xa405, f)) }
+    if info.focal_length_mm is .Some(f) { exif.push(ratio(0x920a, f, 100)) }
+    exif.push(short(0xa402, if info.manual_exposure { 1 } else { 0 }))
+    exif.push(short(0xa403, if info.manual_white_balance { 1 } else { 0 }))
+    if info.exposure_bias is .Some(ev) {
+        // Signed: hundredths of an EV. The original multiplies in 32 bits.
+        let n = std.f32.to_i32_sat((ev * 100.0).round())
+        exif.push(rationals(0x9204, SRATIONAL, [(n.to_i64() & 0xffff_ffff).to_u32(), 100]))
+    }
+    if info.lens_make is .Some(m) { exif.push(ascii(0xa433, m)) }
+    if info.lens_model is .Some(m) { exif.push(ascii(0xa434, m)) }
+    if info.subsec is .Some(s) {
+        exif.push(ascii(0x9290, s))
+        exif.push(ascii(0x9291, s))
+        exif.push(ascii(0x9292, s))
+    }
+    let gps: Vec<Entry> = match info.gps { .Some(g) => gps_entries(g), .None => [] }
+    // The first directory points at the other two, which follow it.
+    let exif_at = 8 + directory_len(first) + 12 * (if gps.is_empty() { 1 } else { 2 })
+    first.push(long(0x8769, exif_at.to_u32()))
+    if !gps.is_empty() { first.push(long(0x8825, (exif_at + directory_len(exif)).to_u32())) }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes("II*\0")
+    put32(mut out, 8)
+    write_directory(mut out, first)
+    write_directory(mut out, exif)
+    if !gps.is_empty() { write_directory(mut out, gps) }
+    out
+}
+
+/// The segment that goes between the first two bytes of a JPEG and the rest; empty when it
+/// would be too long for one.
+pub fn segment(info: Info) -> std.bytes.Bytes {
+    let t = tiff(info)
+    let n = t.len() + 8
+    let out = std.bytes.Bytes.new()
+    if n > 0xffff { return out }
+    out.push_byte(0xff)
+    out.push_byte(0xe1)
+    out.push_byte((n >> 8).to_u8())
+    out.push_byte((n & 0xff).to_u8())
+    out.push_bytes("Exif\0\0")
+    out.push_bytes(t.view_of())
+    out
+}
+
+/// Maker and model of this device, from the device tree ("Google Pixel 7 Pro" becomes "Google"
+/// and "Pixel 7 Pro") or from the PC's firmware.
+pub fn device() -> (Option<str>, Option<str>) needs { omacam.sys.Sys } {
+    let model = fact("/sys/firmware/devicetree/base/model")
+    if model != "" {
+        let d: [u8] = model
+        let at = std.bytes.find_byte(d, 0, d.len(), ' ')
+        if at >= d.len() { return (.None, .Some(model)) }
+        return (.Some(std.text.from_utf8_lossy(d[0..at])), .Some(std.text.from_utf8_lossy(d[at + 1..d.len()])))
+    }
+    (known(move fact("/sys/class/dmi/id/sys_vendor")), known(move fact("/sys/class/dmi/id/product_name")))
+}
+
+priv fn known(move s: str) -> Option<str> { if s == "" { .None } else { .Some(s) } }
+
+/// What a small file says, without the blanks and zeros around it.
+priv fn fact(path: str) -> str needs { omacam.sys.Sys } {
+    let b = std.bytes.Bytes.new()
+    if !omacam.sys.read_path(path, mut b) { return "" }
+    let d = b.view_of()
+    let from: u64 = 0
+    let to = d.len()
+    while from < to && d[from] <= ' ' { from += 1 }
+    while to > from && d[to - 1] <= ' ' { to -= 1 }
+    std.text.from_utf8_lossy(d[from..to])
+}

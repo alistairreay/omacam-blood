@@ -1,0 +1,394 @@
+/// Adding up the frames, piece by piece of the picture.
+///
+/// The tiles' windows sum to one, so where every tile over a piece moves alike and weighs fully (a
+/// still scene and a steady hand: most of a picture) a frame's samples just add up as whole
+/// numbers. Only the other pieces need the windows and floats. Both give the weighted average of
+/// the original's window * weight * sample over every tile.
+namespace omacam.merge
+
+/// How one frame's tiles are merged: `tags` are the offsets, packed, each with a mark for a tile
+/// that doesn't weigh fully.
+priv struct Plan { priv tags: Vec<u32> = [], priv weights: Vec<f32> = [] }
+
+priv const PARTIAL: u32 = 0x8000_0000
+
+priv fn tag(at: Move, weight: f32) -> u32 {
+    (((at.y + 0x4000).to_u32() << 15) | (at.x + 0x4000).to_u32()) | (if weight == 1.0 { 0u32 } else { PARTIAL })
+}
+
+@inline(always)
+priv fn tag_move(t: u32) -> Move { Move { x: (t & 0x7fff).to_i32() - 0x4000, y: ((t >> 15) & 0x7fff).to_i32() - 0x4000 } }
+
+/// A stretch of cells along one side of the picture that the same tiles cover: `n` of them from
+/// `tile`. At most half a tile long.
+@derive(Copy)
+priv struct Piece { priv from: u64, priv to: u64, priv tile: u64, priv n: u64 }
+
+/// The pieces of a side with `count` tiles. They are half a tile long but near the end, where the
+/// last tile is moved in.
+priv fn pieces(side: u64, count: u64) -> Vec<Piece> {
+    let cuts: Vec<u64> = []
+    for i in 0..count { for k in 0u64..3 { cuts.push(tile_at(i, side) + k * STEP) } }
+    cuts.sort()
+    let out: Vec<Piece> = []
+    for c in 1..cuts.len() {
+        let (from, to) = (cuts[c - 1], cuts[c])
+        if from == to { continue }
+        let piece = Piece { from, to, tile: 0, n: 0 }
+        for i in 0..count {
+            let at = tile_at(i, side)
+            if at <= from && to <= at + TILE {
+                if piece.n == 0 { piece.tile = i }
+                piece.n += 1
+            }
+        }
+        out.push(piece)
+    }
+    out
+}
+
+/// The windows' sum at each cell along a side.
+priv fn window_sums(side: u64, count: u64, win: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(side + 16, 0.0)
+    for i in 0..count {
+        let at = tile_at(i, side)
+        for k in 0..TILE { out[at + k] += win[k] }
+    }
+    out
+}
+
+/// Cells across that are added up at a time, so that their sums stay in the cache.
+priv const BLOCK: u64 = 512
+/// Room for a row of a block's sums.
+priv const BLOCK_ROW: u64 = BLOCK + 16
+
+/// Sums of a block, half a tile high: whole numbers, two to a word and two words to a cell, and
+/// floats for the pieces that need them.
+priv struct Sums {
+    priv whole: Vec<u32>,
+    priv part: Vec<f32>,
+    priv norm: Vec<f32>,
+    /// Frames added up whole over each piece, and whether it has floats.
+    priv count: [u32; 40],
+    priv mixed: [bool; 40],
+    priv room: Vec<u8>,
+}
+
+priv fn empty_sums() -> Sums {
+    Sums {
+        whole: Vec.filled(2 * STEP * BLOCK_ROW, 0), part: Vec.filled(4 * STEP * BLOCK_ROW, 0.0), norm: Vec.filled(STEP * BLOCK_ROW, 0.0),
+        count: [0; 40], mixed: [false; 40], room: Vec.filled(line_room(BLOCK_ROW), 0),
+    }
+}
+
+/// Everything the workers read.
+priv struct Merging {
+    priv b: Burst,
+    priv g: Grid,
+    priv reference: u64,
+    priv plans: Vec<Plan>,
+    priv win: [f32; 48],
+    priv across: Vec<Piece>,
+    priv down: Vec<Piece>,
+    priv sum_x: Vec<f32>,
+    priv sum_y: Vec<f32>,
+}
+
+/// The offset frame `f` moves by over a whole piece where it weighs fully, or `.None`.
+@inline(always)
+priv fn steady(plan: Plan, g: Grid, px: Piece, py: Piece) -> Option<u32> {
+    let i = py.tile * g.nx + px.tile
+    let t = plan.tags[i]
+    if t >= PARTIAL { return .None }
+    for r in 0..py.n { for c in 0..px.n { if plan.tags[i + r * g.nx + c] != t { return .None } } }
+    .Some(t)
+}
+
+/// Adds `n` cells of one line to a row of whole sums.
+@inline(always)
+@overflow(wrap)
+priv fn add_line(raw: bool, src: [u8], n: u64, mut to: [u32], a: u64, c: u64) {
+    assert src.len() >= n * 4 && to.len() >= a + n && to.len() >= c + n
+    let x: u64 = 0
+    if raw {
+        while x + 8 <= n {
+            std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(to, a + x) + std.simd.u32x8.load(src, x * 4), mut to, a + x)
+            x += 8
+        }
+        while x < n {
+            to[a + x] = to[a + x] + std.bytes.load_u32_le(src, x * 4)
+            x += 1
+        }
+        return
+    }
+    while x + 8 <= n {
+        let p = std.simd.u32x8.load(src, x * 4)
+        std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(to, a + x) + (p & u8s(PAIR)), mut to, a + x)
+        std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(to, c + x) + ((p >> u8s(8)) & u8s(LOW)), mut to, c + x)
+        x += 8
+    }
+    while x < n {
+        let p = std.bytes.load_u32_le(src, x * 4)
+        to[a + x] = to[a + x] + (p & PAIR)
+        to[c + x] = to[c + x] + ((p >> 8) & LOW)
+        x += 1
+    }
+}
+
+/// Adds a frame's cells from `x0` to `x1` whole, moved by `o`, to the rows of `py`.
+@inline(never)
+priv fn add_whole(b: Burst, f: u64, o: Move, x0: u64, x1: u64, left: u64, py: Piece, mut s: Sums) {
+    let n = x1 - x0
+    for j in 0..py.to - py.from {
+        let (x, y) = (x0.to_i64() + o.x.to_i64(), (py.from + j).to_i64() + o.y.to_i64())
+        let a = j * 2 * BLOCK_ROW + x0 - left
+        if b.raw {
+            add_line(true, line(b, f, x, y, n, false, mut s.room.view_of_mut()), n, mut s.whole.view_of_mut(), a, a)
+            add_line(true, line(b, f, x, y, n, true, mut s.room.view_of_mut()), n, mut s.whole.view_of_mut(), a + BLOCK_ROW, a)
+        } else {
+            add_line(false, line(b, f, x, y, n, false, mut s.room.view_of_mut()), n, mut s.whole.view_of_mut(), a, a + BLOCK_ROW)
+        }
+    }
+}
+
+/// Adds sixteen numbers times their weights to sixteen sums.
+@inline(always)
+@overflow(wrap)
+priv fn add_sixteen(v0: simd<u32, 8>, v1: simd<u32, 8>, w0: simd<f32, 8>, w1: simd<f32, 8>, mut to: [f32], at: u64) {
+    let t = to[at..at + 16]
+    let (a, b) = (load8(t, 0) + float8(v0) * w0, load8(t, 8) + float8(v1) * w1)
+    store8(a, mut to, at)
+    store8(b, mut to, at + 8)
+}
+
+/// Adds one piece of a frame whose tiles move or weigh differently: each with its window.
+@inline(never)
+@overflow(wrap)
+priv fn add_mixed(m: Merging, f: u64, px: Piece, py: Piece, left: u64, mut s: Sums) {
+    let plan = m.plans[f]
+    let n = px.to - px.from
+    // Which of the sixteen cells are the piece's.
+    let own: [f32; 32] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    // The windows across, for each column of tiles.
+    let across: [simd<f32, 8>; 6] = [f8(0.0); 6]
+    for c in 0..px.n {
+        let at = px.from - tile_at(px.tile + c, m.g.w)
+        across[2 * c] = load8(m.win, at) * load8(own, 16 - n)
+        across[2 * c + 1] = load8(m.win, at + 8) * load8(own, 24 - n)
+    }
+    let first = py.tile * m.g.nx + px.tile
+    let tiles = py.n * px.n
+    let done: [bool; 9] = [false; 9]
+    for k in 0..tiles {
+        let i = first + k / px.n * m.g.nx + k % px.n
+        if done[k] || plan.weights[i] < LEAST_WEIGHT { continue }
+        // The tiles that move alike take their samples together.
+        let t = plan.tags[i] & (PARTIAL - 1)
+        let share: [f32; 9] = [0.0; 9]
+        for q in k..tiles {
+            let i2 = first + q / px.n * m.g.nx + q % px.n
+            if (plan.tags[i2] & (PARTIAL - 1)) == t && !done[q] {
+                done[q] = true
+                if plan.weights[i2] >= LEAST_WEIGHT { share[q] = plan.weights[i2] }
+            }
+        }
+        let o = tag_move(t)
+        let sx = px.from.to_i64() + o.x.to_i64()
+        for j in 0..py.to - py.from {
+            let (w0, w1) = (f8(0.0), f8(0.0))
+            for c in 0..px.n {
+                let v: f32 = 0.0
+                for r in 0..py.n { v += share[r * px.n + c] * m.win[py.from + j - tile_at(py.tile + r, m.g.h)] }
+                w0 = w0 + f8(v) * across[2 * c]
+                w1 = w1 + f8(v) * across[2 * c + 1]
+            }
+            let x = px.from - left
+            let sums = s.norm.slice_mut(j * BLOCK_ROW + x, j * BLOCK_ROW + x + 16)
+            store8(load8(sums, 0) + w0, mut sums, 0)
+            store8(load8(sums, 8) + w1, mut sums, 8)
+            let to = j * 4 * BLOCK_ROW + x
+            let sy = (py.from + j).to_i64() + o.y.to_i64()
+            if m.b.raw {
+                for part in 0u64..2 {
+                    let src = line(m.b, f, sx, sy, 16, part == 1, mut s.room.view_of_mut())[0..64]
+                    let (p0, p1) = (std.simd.u32x8.load(src, 0), std.simd.u32x8.load(src, 32))
+                    add_sixteen(p0 & u8s(0xffff), p1 & u8s(0xffff), w0, w1, mut s.part.view_of_mut(), to + 2 * part * BLOCK_ROW)
+                    add_sixteen(p0 >> u8s(16), p1 >> u8s(16), w0, w1, mut s.part.view_of_mut(), to + (2 * part + 1) * BLOCK_ROW)
+                }
+            } else {
+                let src = line(m.b, f, sx, sy, 16, false, mut s.room.view_of_mut())[0..64]
+                let (p0, p1) = (std.simd.u32x8.load(src, 0), std.simd.u32x8.load(src, 32))
+                let low = u8s(LOW)
+                add_sixteen(p0 & low, p1 & low, w0, w1, mut s.part.view_of_mut(), to)
+                add_sixteen((p0 >> u8s(16)) & low, (p1 >> u8s(16)) & low, w0, w1, mut s.part.view_of_mut(), to + BLOCK_ROW)
+                add_sixteen((p0 >> u8s(8)) & low, (p1 >> u8s(8)) & low, w0, w1, mut s.part.view_of_mut(), to + 2 * BLOCK_ROW)
+            }
+        }
+    }
+}
+
+/// Adds up every frame over the pieces `cells` of row piece `py`, which start at cell `left`.
+priv fn add_block(m: Merging, cells: [Piece], py: Piece, left: u64, mut s: Sums) {
+    std.slice.fill(mut s.whole.view_of_mut(), 0)
+    s.count = [0; 40]
+    s.mixed = [false; 40]
+    let wide = m.b.w.to_i64()
+    for f in 0..m.b.frames.len() {
+        let i: u64 = 0
+        while i < cells.len() {
+            let whole: Option<u32> = if f >= WHOLE_FRAMES { .None } else if f == m.reference { .Some(tag(Move {}, 1.0)) } else { steady(m.plans[f], m.g, cells[i], py) }
+            let .Some(t) = whole else {
+                if !s.mixed[i] {
+                    s.mixed[i] = true
+                    for j in 0..STEP {
+                        let x = cells[i].from - left
+                        let n = cells[i].to - cells[i].from
+                        std.slice.fill(mut s.norm.slice_mut(j * BLOCK_ROW + x, j * BLOCK_ROW + x + n), 0.0)
+                        for c in 0u64..4 { std.slice.fill(mut s.part.slice_mut((j * 4 + c) * BLOCK_ROW + x, (j * 4 + c) * BLOCK_ROW + x + n), 0.0) }
+                    }
+                }
+                add_mixed(m, f, cells[i], py, left, mut s)
+                i += 1
+                continue
+            }
+            // As many pieces as move alike, inside the frame.
+            let o = tag_move(t)
+            let end = i + 1
+            s.count[i] += 1
+            if cells[i].from.to_i64() + o.x.to_i64() >= 0 {
+                while end < cells.len() && cells[end].to.to_i64() + o.x.to_i64() <= wide {
+                    if f != m.reference {
+                        let .Some(t2) = steady(m.plans[f], m.g, cells[end], py) else { break }
+                        if t2 != t { break }
+                    }
+                    s.count[end] += 1
+                    end += 1
+                }
+            }
+            add_whole(m.b, f, o, cells[i].from, cells[end - 1].to, left, py, mut s)
+            i = end
+        }
+    }
+}
+
+/// The averages over row `j` of a block, one plane after another: blue, red and green, or a quad's
+/// samples in their order. `scale` multiplies them.
+@inline(never)
+@overflow(wrap)
+priv fn average_row(m: Merging, cells: [Piece], py: Piece, j: u64, left: u64, scale: f32, s: Sums, mut out: [f32]) {
+    let a = j * 2 * BLOCK_ROW
+    let planes = if m.b.raw { 4u64 } else { 3 }
+    for i in 0..cells.len() {
+        let c = cells[i]
+        let count = s.count[i].to_f32()
+        let x = c.from - left
+        while x < c.to - left {
+            let v0 = std.simd.u32x8.load_slice(s.whole, a + x)
+            let v1 = std.simd.u32x8.load_slice(s.whole, a + BLOCK_ROW + x)
+            let q0 = float8(v0 & u8s(0xffff))
+            let q1 = float8(v0 >> u8s(16))
+            let q2 = float8(v1 & u8s(0xffff))
+            let q3 = float8(v1 >> u8s(16))
+            if s.mixed[i] {
+                let u = load8(m.sum_x, left + x) * f8(m.sum_y[py.from + j])
+                let k = f8(scale) / (u * f8(count) + load8(s.norm, j * BLOCK_ROW + x))
+                let p = j * 4 * BLOCK_ROW + x
+                store8((q0 * u + load8(s.part, p)) * k, mut out, x)
+                store8((q1 * u + load8(s.part, p + BLOCK_ROW)) * k, mut out, BLOCK_ROW + x)
+                store8((q2 * u + load8(s.part, p + 2 * BLOCK_ROW)) * k, mut out, 2 * BLOCK_ROW + x)
+                if planes == 4 { store8((q3 * u + load8(s.part, p + 3 * BLOCK_ROW)) * k, mut out, 3 * BLOCK_ROW + x) }
+            } else {
+                let k = f8(scale / count)
+                store8(q0 * k, mut out, x)
+                store8(q1 * k, mut out, BLOCK_ROW + x)
+                store8(q2 * k, mut out, 2 * BLOCK_ROW + x)
+                if planes == 4 { store8(q3 * k, mut out, 3 * BLOCK_ROW + x) }
+            }
+            x += 8
+        }
+    }
+}
+
+/// Cell rows in a band of the merge's result.
+priv const BAND: u64 = 64
+/// The merge's pixels are kept in 16 bits a channel: 255 is 65535.
+priv const KEEP: f32 = 257.0
+
+/// Words for a row of pixels kept in 16 bits a channel: sixteen pixels are eight words of red, then
+/// green, then blue, each with a pixel and the one eight further on.
+@inline
+priv fn kept_row(w: u64) -> u64 { (w + 15) / 16 * 24 }
+
+/// Floats for a row of merged raw samples.
+@inline
+priv fn mosaic_row(w: u64) -> u64 { (2 * w + 15) / 16 * 16 }
+
+/// Merges the cell rows of band `i`: pixels into `kept`, raw samples into `mosaic`, two rows to a
+/// quad row and on their own 10-bit scale.
+priv fn merge_band(m: Merging, i: u64, mut kept: [u32], mut mosaic: [f32]) {
+    let (top, bottom) = (i * BAND, std.num.min((i + 1) * BAND, m.b.h))
+    let w = m.b.w
+    let s = empty_sums()
+    let planes: Vec<f32> = Vec.filled(4 * BLOCK_ROW, 0.0)
+    for py in m.down {
+        if py.to <= top || py.from >= bottom { continue }
+        let c0: u64 = 0
+        while c0 < m.across.len() {
+            let left = m.across[c0].from
+            let c1 = c0 + 1
+            while c1 < m.across.len() && m.across[c1].from < left + BLOCK { c1 += 1 }
+            let cells = m.across[c0..c1]
+            add_block(m, cells, py, left, mut s)
+            let n = cells[cells.len() - 1].to - left
+            for j in 0..py.to - py.from {
+                let y = py.from + j - top
+                average_row(m, cells, py, j, left, if m.b.raw { 1.0 } else { KEEP }, s, mut planes.view_of_mut())
+                if m.b.raw {
+                    let to = y * 2 * mosaic_row(w) + 2 * left
+                    weave(planes, n, mut mosaic[to..to + (n + 7) / 8 * 16])
+                    let low = to + mosaic_row(w)
+                    weave(planes[2 * BLOCK_ROW..], n, mut mosaic[low..low + (n + 7) / 8 * 16])
+                } else {
+                    let to = y * kept_row(w) + left / 16 * 24
+                    keep_pixels(planes[BLOCK_ROW..2 * BLOCK_ROW], planes[2 * BLOCK_ROW..3 * BLOCK_ROW], planes[0..BLOCK_ROW], n, mut kept[to..to + (n + 15) / 16 * 24])
+                }
+            }
+            c0 = c1
+        }
+    }
+}
+
+/// Two planes of `n` samples side by side: one of each in turn.
+@inline(always)
+priv fn weave(planes: [f32], n: u64, mut out: [f32]) {
+    let x: u64 = 0
+    while x < n {
+        let (a, b) = (load8(planes, x), load8(planes, BLOCK_ROW + x))
+        store8(zip_low(a, b), mut out, 2 * x)
+        store8(zip_high(a, b), mut out, 2 * x + 8)
+        x += 8
+    }
+}
+
+/// Keeps `n` pixels, given in 0..65535.
+@inline(always)
+@overflow(wrap)
+priv fn keep_pixels(r: [f32], g: [f32], b: [f32], n: u64, mut out: [u32]) {
+    let x: u64 = 0
+    while x < n {
+        let to = x / 16 * 24
+        std.simd.u32x8.store_slice(two_halves(load8(r, x), load8(r, x + 8)), mut out, to)
+        std.simd.u32x8.store_slice(two_halves(load8(g, x), load8(g, x + 8)), mut out, to + 8)
+        std.simd.u32x8.store_slice(two_halves(load8(b, x), load8(b, x + 8)), mut out, to + 16)
+        x += 16
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn two_halves(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<u32, 8> {
+    let v = nearest8(a) + (nearest8(b) << i8s(16))
+    let t: [u8; 32] = [0; 32]
+    std.simd.i32x8.store(v, mut t, 0)
+    std.simd.u32x8.load(t, 0)
+}

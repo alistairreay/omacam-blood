@@ -1,0 +1,151 @@
+/// JPEG through TurboJPEG, which is opened with the first photo.
+///
+/// The picture is compressed in strips of 64 rows, several at a time, and the strips are put
+/// together with the restart markers of the JPEG standard: every pixel comes out as if it had
+/// been compressed in one piece, but only a strip of it needs to be in memory for each thread.
+namespace omacam.jpeg
+
+pub shareable extern service Tj {
+    @indirect priv fn init_c(fp: u64, kind: i32) -> std.ffi.CSize
+    @indirect priv fn set_c(fp: u64, handle: std.ffi.CSize, param: i32, value: i32) -> i32
+    @indirect priv fn size_c(fp: u64, width: i32, height: i32, subsamp: i32) -> std.ffi.CSize
+    @indirect priv fn compress_c(fp: u64, handle: std.ffi.CSize, @ptr src: [u32], width: i32, pitch: i32, height: i32, format: i32, @ptr out: [u64], mut size: std.ffi.CSize) -> i32
+    @indirect priv fn error_c(fp: u64, handle: std.ffi.CSize) -> std.ffi.CSize
+    @indirect priv fn destroy_c(fp: u64, handle: std.ffi.CSize)
+}
+
+priv const NAMES: [str; 6] = ["tj3Init", "tj3Set", "tj3JPEGBufSize", "tj3Compress8", "tj3GetErrorStr", "tj3Destroy"]
+priv const INIT: u64 = 0
+priv const SET: u64 = 1
+priv const SIZE: u64 = 2
+priv const COMPRESS: u64 = 3
+priv const ERROR: u64 = 4
+priv const DESTROY: u64 = 5
+
+/// Rows in a strip: whole blocks of colour (16 rows each).
+pub const ROWS: u64 = 64
+/// More than the header of a baseline JPEG takes.
+priv const HEAD: u64 = 2048
+/// Strips a thread takes at a time.
+priv const GROUP: u64 = 8
+
+/// A finished picture in pieces that follow one another in the file. What a camera has to say
+/// goes between the first two.
+pub struct Picture { pub pieces: Vec<std.bytes.Bytes> = [], pub error: str = "" }
+
+/// Opens the library; empty when it isn't there. The original's library is version 3 too.
+pub fn open() -> Vec<u64> needs { omacam.dl.Dl } {
+    let found: Vec<u64> = []
+    let lib = omacam.dl.open(["libturbojpeg.so.0", "libturbojpeg.so"])
+    if !omacam.dl.find_all(lib, NAMES, mut found) { found.clear() }
+    found
+}
+
+/// Compresses the photo that `p` makes of a frame, with colours at half the size.
+pub fn encode(lib: Vec<u64>, p: omacam.photo.Plan, data: [u8], quality: i32) -> Picture needs { Tj, std.tasks.Tasks, omacam.sys.Sys } {
+    if lib.is_empty() { return Picture { error: "JPEG encoding failed: libturbojpeg is missing" } }
+    let groups = (p.height.to_u64() + ROWS * GROUP - 1) / (ROWS * GROUP)
+    let numbers: Vec<u64> = []
+    for i in 0..groups { numbers.push(i) }
+    let done = std.tasks.par_map_dynamic(numbers, 1, { g => group(lib, p, data, quality, g) })
+    let out = Picture {}
+    for p in move done {
+        if p.error != "" { out.error = p.error }
+        for b in move p.pieces { out.pieces.push(move b) }
+    }
+    out
+}
+
+/// Strips `g * GROUP` and on, as far as the group goes. The first group starts with the header,
+/// in two pieces.
+priv fn group(lib: Vec<u64>, p: omacam.photo.Plan, data: [u8], quality: i32, g: u64) -> Picture needs { Tj, omacam.sys.Sys } {
+    let width = p.width.to_u64()
+    let height = p.height.to_u64()
+    let out = Picture {}
+    let h = Tj.init_c(lib[INIT], 0)
+    if h.to_u64() == 0 {
+        out.error = "JPEG encoding failed: no memory"
+        return out
+    }
+    // Into memory of ours; the quality; colours at half the size.
+    let _ = Tj.set_c(lib[SET], h, 2, 1)
+    let _ = Tj.set_c(lib[SET], h, 3, std.num.clamp(quality, 1, 100))
+    let _ = Tj.set_c(lib[SET], h, 4, 2)
+    let most = Tj.size_c(lib[SIZE], width.to_i32(), std.num.min(height, ROWS).to_i32(), 2).to_u64()
+    let pixels: Vec<u32> = Vec.filled(width * ROWS, 0)
+    let room = omacam.sys.map_pages(most)
+    let scan = std.bytes.Bytes.new()
+    let head: Vec<u8> = Vec.filled(HEAD, 0)
+    let first = g * GROUP
+    let strips = (height + ROWS - 1) / ROWS
+    for s in first..std.num.min(first + GROUP, strips) {
+        if out.error != "" || room == 0 { break }
+        let y = s * ROWS
+        let n = std.num.min(height - y, ROWS)
+        omacam.photo.rows(p, data, y, n, mut pixels.view_of_mut())
+        let size = std.ffi.CSize.from_u64(most)
+        if Tj.compress_c(lib[COMPRESS], h, pixels, width.to_i32(), (width * 4).to_i32(), n.to_i32(), 3, omacam.sys.native([room]), mut size) != 0 {
+            out.error = "JPEG encoding failed: ${omacam.sys.c_string(Tj.error_c(lib[ERROR], h).to_u64())}"
+            break
+        }
+        // The header first, to see where the scan starts; without the end mark.
+        let end = size.to_u64()
+        let n0 = std.num.min(end, HEAD)
+        let _ = omacam.sys.Sys.copy_from(mut head.view_of_mut(), room, n0)
+        let at = scan_start(head[0..n0])
+        if at == 0 || end < at + 2 {
+            out.error = "JPEG encoding failed: what libturbojpeg wrote isn't a JPEG"
+            break
+        }
+        if s == 0 {
+            // It names the whole height, and how many blocks lie between the markers.
+            let soi = std.bytes.Bytes.new()
+            soi.push_bytes(head[0..2])
+            out.pieces.push(move soi)
+            out.pieces.push(header(head[2..at], height, (width + 15) / 16 * (ROWS / 16)))
+        }
+        let from = scan.len()
+        let more = end - 2 - at
+        scan.resize(from + more, 0)
+        if more > 0 { let _ = omacam.sys.Sys.copy_from(mut scan.slice_mut(from, from + more), room + at, more) }
+        // A restart marker follows, or the end.
+        scan.push_byte(0xff)
+        scan.push_byte(if s + 1 == strips { 0xd9 } else { 0xd0 + (s % 8).to_u8() })
+    }
+    if room == 0 { out.error = "JPEG encoding failed: no memory" }
+    if room != 0 { let _ = omacam.sys.Sys.munmap(room, most) }
+    Tj.destroy_c(lib[DESTROY], h)
+    out.pieces.push(move scan)
+    out
+}
+
+/// Where the pixels start in a JPEG; 0 when it isn't one.
+priv fn scan_start(d: [u8]) -> u64 {
+    let at: u64 = 2
+    while at + 4 <= d.len() && d[at] == 0xff {
+        let next = at + 2 + (d[at + 2].to_u64() << 8 | d[at + 3].to_u64())
+        if d[at + 1] == 0xda { return next }
+        at = next
+    }
+    0
+}
+
+/// The header for a picture of `height` rows with a restart marker after every `interval` blocks.
+priv fn header(d: [u8], height: u64, interval: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at + 4 <= d.len() {
+        let next = at + 2 + (d[at + 2].to_u64() << 8 | d[at + 3].to_u64())
+        if d[at + 1] == 0xda && interval != 0 {
+            out.push_bytes([0xff, 0xdd, 0, 4, (interval >> 8).to_u8(), (interval & 0xff).to_u8()])
+        }
+        let from = out.len()
+        out.push_bytes(d[at..next])
+        if d[at + 1] == 0xc0 {
+            out.set(from + 5, (height >> 8).to_u8())
+            out.set(from + 6, (height & 0xff).to_u8())
+        }
+        at = next
+    }
+    out
+}

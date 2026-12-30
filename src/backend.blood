@@ -261,6 +261,9 @@ pub struct Shown {
     pub width: u32 = 0,
     pub height: u32 = 0,
     pub stride: u32 = 0,
+    /// How it was turned: the `View` that was in force.
+    pub rotation: u32 = 0,
+    pub mirror: bool = false,
 }
 
 /// How the window wants a camera's frames in a slot. The camera's thread reads it at every frame.

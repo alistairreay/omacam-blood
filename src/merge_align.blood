@@ -1,0 +1,505 @@
+/// Aligning each burst frame to the reference: tile block matching, coarse to fine over a pyramid of
+/// brightness (Hasinoff et al. 2016, section 4).
+///
+/// The coarse levels find large motion cheaply on small pictures; each finer level starts from the
+/// coarser one's answer and searches a little around it. The last step refines the offsets of the
+/// merge tiles themselves at full resolution, so the merge gets one whole-cell offset per tile.
+///
+/// The answers are the ones a plain sum of 32-bit floats gives, term by term, though most sums are
+/// made eight terms at a time: those rank two offsets the same way unless their costs are within a
+/// few millionths, and then the plain sums decide.
+namespace omacam.merge
+
+/// Side of the alignment tiles on the levels above full resolution.
+priv const LEVEL_TILE: u64 = 16
+/// Search radius on the coarsest level, in that level's cells.
+priv const COARSE_RADIUS: i32 = 8
+/// Search radius on the other levels.
+priv const LEVEL_RADIUS: i32 = 2
+/// Search radius of the last, full-resolution step.
+priv const FINE_RADIUS: i32 = 1
+/// The pyramid stops before a level would be shorter than this.
+priv const COARSEST_MIN: u64 = 32
+priv const MAX_LEVELS: u64 = 6
+/// Cells kept around a level's picture, copies of its edge.
+priv const PLANE_PAD: u64 = 24
+/// Rows of merge tiles a task aligns at a time.
+priv const BAND_TILES: u64 = 8
+/// How far from a band's usual motion its tiles find the frame's rows ready.
+priv const BAND_REACH: i32 = 96
+/// How much two quick sums must differ, as a part of the smaller, to rank as the plain ones do.
+priv const SURE: f32 = 2.5e-4
+
+/// A move in whole cells: across, down.
+@derive(Copy, Eq)
+priv struct Move { priv x: i32 = 0, priv y: i32 = 0 }
+
+@inline(always)
+priv fn Move.length(m: Move) -> i32 { std.i32.abs(m.x) + std.i32.abs(m.y) }
+
+/// One level of a pyramid, its edge cells repeated `PLANE_PAD` deep all around.
+priv struct Plane { priv w: u64, priv h: u64, priv stride: u64, priv data: Vec<f32> }
+
+priv fn Plane.new(w: u64, h: u64) -> Plane {
+    let stride = w + 2 * PLANE_PAD
+    Plane { w, h, stride, data: Vec.filled(stride * (h + 2 * PLANE_PAD), 0.0) }
+}
+
+@inline(always)
+priv fn Plane.at(p: Plane, x: u64, y: u64) -> f32 { p.data[(y + PLANE_PAD) * p.stride + PLANE_PAD + x] }
+
+/// Repeats the edges of rows that are filled in.
+priv fn Plane.close(mut p: Plane) {
+    let (w, h, stride) = (p.w, p.h, p.stride)
+    let d = p.data.view_of_mut()
+    for y in PLANE_PAD..PLANE_PAD + h {
+        let row = y * stride
+        for x in 0..PLANE_PAD {
+            d[row + x] = d[row + PLANE_PAD]
+            d[row + PLANE_PAD + w + x] = d[row + PLANE_PAD + w - 1]
+        }
+    }
+    for y in 0..PLANE_PAD {
+        d.copy_within(y * stride, PLANE_PAD * stride, stride)
+        d.copy_within((PLANE_PAD + h + y) * stride, (PLANE_PAD + h - 1) * stride, stride)
+    }
+}
+
+/// Means of 2x2 cells of rows `a` and `b` into `n` places of `out` (an odd last column is dropped).
+@overflow(wrap)
+priv fn half_row(a: [f32], b: [f32], n: u64, mut out: [f32]) {
+    let x = n / 8 * 8
+    halve(a[0..2 * x], b[0..2 * x], mut out[0..x])
+    while x < n {
+        out[x] = 0.25 * (a[2 * x] + a[2 * x + 1] + b[2 * x] + b[2 * x + 1])
+        x += 1
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn halve(a: [f32], b: [f32], mut out: [f32]) {
+    assert a.len() == b.len()
+    let (x, at) = (0u64, 0u64)
+    while at + 16 <= a.len() {
+        let (a0, a1) = (load8(a, at), load8(a, at + 8))
+        let (b0, b1) = (load8(b, at), load8(b, at + 8))
+        store8(f8(0.25) * (evens(a0, a1) + odds(a0, a1) + evens(b0, b1) + odds(b0, b1)), mut out, x)
+        x += 8
+        at += 16
+    }
+}
+
+/// The levels above full resolution, finest first. The picture is blurred before it is halved.
+priv fn pyramid(b: Burst, f: u64) -> Vec<Plane> needs { std.tasks.Tasks } {
+    let levels: Vec<Plane> = []
+    let (w, h) = (b.w, b.h)
+    while levels.len() + 1 < MAX_LEVELS && std.num.min(w, h) / 2 >= COARSEST_MIN {
+        w = w / 2
+        h = h / 2
+        let next = Plane.new(w, h)
+        let stride = next.stride
+        let body = next.data.slice_mut(PLANE_PAD * stride, (PLANE_PAD + h) * stride)
+        if levels.is_empty() {
+            std.tasks.par_for_chunks_mut(mut body, 32 * stride) { i, mut part: [f32] =>
+                let r = rolling(b.w)
+                let col: Vec<f32> = Vec.filled(b.w + 16, 0.0)
+                let two: Vec<f32> = Vec.filled(2 * b.w, 0.0)
+                for y in 0..part.len() / stride {
+                    let from = 2 * (i * 32 + y)
+                    blur_row(b, f, from, mut r, mut col.view_of_mut(), mut two.view_of_mut(), 0)
+                    blur_row(b, f, from + 1, mut r, mut col.view_of_mut(), mut two.view_of_mut(), b.w)
+                    half_row(two[0..b.w], two[b.w..2 * b.w], stride - 2 * PLANE_PAD, mut part[y * stride + PLANE_PAD..(y + 1) * stride])
+                }
+            }
+        } else {
+            let last = levels[levels.len() - 1]
+            for y in 0..h {
+                let a = (2 * y + PLANE_PAD) * last.stride + PLANE_PAD
+                let c = a + last.stride
+                half_row(last.data[a..a + last.w], last.data[c..c + last.w], w, mut body[y * stride + PLANE_PAD..(y + 1) * stride])
+            }
+        }
+        next.close()
+        levels.push(move next)
+    }
+    levels
+}
+
+/// Sharpness of a frame: the mean squared gradient on a half-size copy (which ignores the noise of
+/// single cells). Summed in order, as the original does: over a whole picture the order tells.
+priv fn sharpness(b: Burst, f: u64) -> f32 {
+    let (w, h) = (b.w / 2, b.h / 2)
+    let r = rolling(b.w)
+    let size = b.w + 8
+    let two: Vec<f32> = Vec.filled(2 * (w + 8), 0.0)
+    let terms: Vec<f32> = Vec.filled(w + 8, 0.0)
+    let s: f32 = 0.0
+    for y in 0..h {
+        let (up, down) = (want_row(mut r, b, f, 2 * y), want_row(mut r, b, f, 2 * y + 1))
+        let at = y % 2 * (w + 8)
+        half_row(r.rows[up..up + size], r.rows[down..down + size], w, mut two.slice_mut(at, at + w + 8))
+        if y == 0 { continue }
+        gradients(two[w + 8 - at..2 * w + 8 - at], two[at..at + w], mut terms.view_of_mut())
+        for x in 0..w - 1 { s += terms[x] }
+    }
+    s / (w * h).to_f32()
+}
+
+/// Squared gradients of row `a`, whose next row is `b`.
+@inline(never)
+@overflow(wrap)
+priv fn gradients(a: [f32], b: [f32], mut out: [f32]) {
+    let n = a.len() - 1
+    let x = n / 8 * 8
+    square_steps(a[0..x], a[1..x + 1], b[0..x], mut out[0..x])
+    while x < n {
+        let (gx, gy) = (a[x + 1] - a[x], b[x] - a[x])
+        out[x] = gx * gx + gy * gy
+        x += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn square_steps(a: [f32], right: [f32], below: [f32], mut out: [f32]) {
+    assert right.len() == a.len() && below.len() == a.len() && out.len() == a.len()
+    let x: u64 = 0
+    while x + 8 <= a.len() {
+        let c = load8(a, x)
+        let (gx, gy) = (load8(right, x) - c, load8(below, x) - c)
+        store8(gx * gx + gy * gy, mut out, x)
+        x += 8
+    }
+}
+
+/// Part of a picture, some of it maybe past the edge where the edge's cells repeat.
+priv struct Window {
+    priv px: [f32],
+    priv stride: u64,
+    /// The picture's place of the first cell of `px`, and the end.
+    priv left: i32,
+    priv top: i32,
+    priv right: i32,
+    priv bottom: i32,
+}
+
+priv fn Plane.window(p: Plane) -> Window {
+    let pad = PLANE_PAD.to_i32()
+    Window { px: p.data.view_of(), stride: p.stride, left: 0 - pad, top: 0 - pad, right: p.w.to_i32() + pad, bottom: p.h.to_i32() + pad }
+}
+
+@inline(always)
+priv fn Window.covers(v: Window, x: i32, y: i32, w: u64, h: u64) -> bool {
+    x >= v.left && y >= v.top && x + w.to_i32() <= v.right && y + h.to_i32() <= v.bottom
+}
+
+@inline(always)
+priv fn Window.index(v: Window, x: i32, y: i32) -> u64 { (y - v.top).to_u64() * v.stride + (x - v.left).to_u64() }
+
+/// The sum of squared differences of two `n` x `m` tiles, or some sum above `limit` once it's past
+/// that.
+@inline(always)
+priv fn quick_cost(a: [f32], ai: u64, sa: u64, b: [f32], bi: u64, sb: u64, n: u64, m: u64, limit: f32) -> f32 {
+    if n == TILE { return cost_of_32(a, ai, sa, b, bi, sb, m, limit) }
+    if n == LEVEL_TILE { return cost_of_16(a, ai, sa, b, bi, sb, m, limit) }
+    let sum: f32 = 0.0
+    for y in 0..m {
+        let (r, q) = (a[ai + y * sa..ai + y * sa + n], b[bi + y * sb..bi + y * sb + n])
+        for x in 0..n { sum += (r[x] - q[x]) * (r[x] - q[x]) }
+    }
+    sum
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn cost_of_32(a: [f32], ai: u64, sa: u64, b: [f32], bi: u64, sb: u64, m: u64, limit: f32) -> f32 {
+    let (s0, s1) = (f8(0.0), f8(0.0))
+    let (i, j) = (ai, bi)
+    for y in 0..m {
+        let (r, q) = (a[i..i + 32], b[j..j + 32])
+        let d0 = load8(r, 0) - load8(q, 0)
+        let d1 = load8(r, 8) - load8(q, 8)
+        let d2 = load8(r, 16) - load8(q, 16)
+        let d3 = load8(r, 24) - load8(q, 24)
+        s0 = s0 + (d0 * d0 + d2 * d2)
+        s1 = s1 + (d1 * d1 + d3 * d3)
+        i += sa
+        j += sb
+        if y % 8 == 7 {
+            let sum = (s0 + s1).reduce_add()
+            if sum > limit { return sum }
+        }
+    }
+    (s0 + s1).reduce_add()
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn cost_of_16(a: [f32], ai: u64, sa: u64, b: [f32], bi: u64, sb: u64, m: u64, limit: f32) -> f32 {
+    let (s0, s1) = (f8(0.0), f8(0.0))
+    let (i, j) = (ai, bi)
+    for y in 0..m {
+        let (r, q) = (a[i..i + 16], b[j..j + 16])
+        let d0 = load8(r, 0) - load8(q, 0)
+        let d1 = load8(r, 8) - load8(q, 8)
+        s0 = s0 + d0 * d0
+        s1 = s1 + d1 * d1
+        i += sa
+        j += sb
+        if y % 8 == 7 {
+            let sum = (s0 + s1).reduce_add()
+            if sum > limit { return sum }
+        }
+    }
+    (s0 + s1).reduce_add()
+}
+
+/// The same sum term by term: by rows where the moved tile lies `whole` in its picture, else in one
+/// go. This is the order the original adds in, so the ties fall the same way.
+@inline(never)
+priv fn plain_cost(a: [f32], ai: u64, sa: u64, b: [f32], bi: u64, sb: u64, n: u64, m: u64, whole: bool) -> f32 {
+    let cost: f32 = 0.0
+    for y in 0..m {
+        let (r, q) = (a[ai + y * sa..ai + y * sa + n], b[bi + y * sb..bi + y * sb + n])
+        let row: f32 = if whole { 0.0 } else { cost }
+        for x in 0..n {
+            let d = r[x] - q[x]
+            row += d * d
+        }
+        cost = if whole { cost + row } else { row }
+    }
+    cost
+}
+
+/// Offsets on one level's own tiles (not overlapping), row by row.
+priv struct Field { priv nx: u64, priv ny: u64, priv moves: Vec<Move> }
+
+/// Places to start a search.
+priv struct Guesses { priv n: u64 = 0, priv at: [Move; 5] = [Move {}; 5] }
+
+/// The guesses for a point of `f`'s level: twice the offset of the tile it falls in and of that
+/// tile's four neighbours.
+priv fn guesses_at(f: Field, x: u64, y: u64) -> Guesses {
+    let tx = std.num.min(x / LEVEL_TILE, f.nx - 1)
+    let ty = std.num.min(y / LEVEL_TILE, f.ny - 1)
+    let out = Guesses {}
+    let i = ty * f.nx + tx
+    out.add(f.moves[i])
+    if tx > 0 { out.add(f.moves[i - 1]) }
+    if tx + 1 < f.nx { out.add(f.moves[i + 1]) }
+    if ty > 0 { out.add(f.moves[i - f.nx]) }
+    if ty + 1 < f.ny { out.add(f.moves[i + f.nx]) }
+    out
+}
+
+@inline
+priv fn Guesses.add(mut g: Guesses, m: Move) {
+    let two = Move { x: 2 * m.x, y: 2 * m.y }
+    for i in 0..g.n { if g.at[i] == two { return } }
+    g.at[g.n] = two
+    g.n += 1
+}
+
+/// The frame a tile is searched in: `win` is what lies ready of it, and cells further out come from
+/// `level`, or from the frame itself where there is none.
+priv struct Moved {
+    priv win: Window,
+    priv level: Option<view Plane>,
+    priv burst: view Burst,
+    priv f: u64,
+    /// Size of the picture.
+    priv w: i32,
+    priv h: i32,
+}
+
+/// Cells across the piece put together for a tile that went where no window reaches: a tile and a
+/// cell around it, with room to spare.
+priv const PATCH: u64 = 48
+
+/// Such a piece. Its rows are made as they are asked for: most places a tile is tried at so far
+/// away are given up after a few rows.
+priv struct Patch {
+    priv px: Vec<f32>,
+    priv left: i32 = 0,
+    priv top: i32 = 0,
+    priv w: u64 = 0,
+    priv h: u64 = 0,
+    priv rows: u64 = 0,
+    /// Three rows of brightness.
+    priv lumas: Vec<f32>,
+    priv has: [u64; 3] = [NO_ROW; 3],
+    priv room: Vec<u8>,
+    priv room2: Vec<u8>,
+}
+
+priv fn empty_patch() -> Patch {
+    Patch { px: Vec.filled(PATCH * PATCH, 0.0), lumas: Vec.filled(3 * PATCH, 0.0), room: Vec.filled(line_room(PATCH), 0), room2: Vec.filled(line_room(PATCH), 0) }
+}
+
+/// Starts the piece for a `w` x `h` tile at (x, y), unless it has the tile already.
+@inline
+priv fn Patch.begin(mut p: Patch, x: i32, y: i32, w: u64, h: u64) {
+    if p.h > 0 && x >= p.left && y >= p.top && x + w.to_i32() <= p.left + p.w.to_i32() && y + h.to_i32() <= p.top + p.h.to_i32() { return }
+    p.left = x - 1
+    p.top = y - 1
+    p.w = w + 2
+    p.h = h + 2
+    p.rows = 0
+    p.has = [NO_ROW; 3]
+}
+
+/// Makes the rows up to `most`.
+@inline(never)
+priv fn Patch.make(mut p: Patch, m: Moved, most: u64) {
+    while p.rows < most {
+        let j = p.rows
+        p.rows = j + 1
+        let to = j * PATCH
+        if m.level is .Some(plane) {
+            let y = inside(p.top.to_i64() + j.to_i64(), plane.h)
+            for i in 0..p.w { p.px[to + i] = plane.at(inside(p.left.to_i64() + i.to_i64(), plane.w), y) }
+            continue
+        }
+        let b = m.burst
+        let y = inside(p.top.to_i64() + j.to_i64(), b.h)
+        // The cells of the picture among them, and their neighbours.
+        let x0 = inside(p.left.to_i64(), b.w)
+        let x1 = inside(p.left.to_i64() + p.w.to_i64() - 1, b.w)
+        let n = x1 - x0 + 3
+        let at: [u64; 3] = [0; 3]
+        for k in 0u64..3 {
+            let row = inside((y + k).to_i64() - 1, b.h)
+            at[k] = row % 3 * PATCH
+            if p.has[row % 3] != row {
+                p.has[row % 3] = row
+                luma_cells(b, m.f, x0.to_i64() - 1, row.to_i64(), n, mut p.lumas.slice_mut(at[k], at[k] + PATCH), mut p.room.view_of_mut(), mut p.room2.view_of_mut())
+            }
+        }
+        let sums: [f32; 48] = [0.0; 48]
+        for i in 0..n { sums[i] = p.lumas[at[0] + i] + p.lumas[at[1] + i] + p.lumas[at[2] + i] }
+        for i in 0..p.w {
+            let x = inside(p.left.to_i64() + i.to_i64(), b.w) - x0
+            p.px[to + i] = (sums[x] + sums[x + 1] + sums[x + 2]) / 9.0
+        }
+    }
+}
+
+/// One tile being matched, and the best offset so far.
+priv struct Match {
+    priv x: i32,
+    priv y: i32,
+    priv w: u64,
+    priv h: u64,
+    priv best: Move = Move {},
+    priv cost: f32 = std.f32.INFINITY,
+    /// The plain sum for `best`, once it was needed.
+    priv plain: f32 = -1.0,
+}
+
+/// The plain sum for offset `o`.
+@inline(never)
+priv fn Match.plain_at(t: Match, a: Window, m: Moved, mut patch: Patch, o: Move) -> f32 {
+    let (x, y) = (t.x + o.x, t.y + o.y)
+    let whole = x >= 0 && y >= 0 && x + t.w.to_i32() <= m.w && y + t.h.to_i32() <= m.h
+    if m.win.covers(x, y, t.w, t.h) {
+        return plain_cost(a.px, a.index(t.x, t.y), a.stride, m.win.px, m.win.index(x, y), m.win.stride, t.w, t.h, whole)
+    }
+    patch.begin(x, y, t.w, t.h)
+    let top = (y - patch.top).to_u64()
+    patch.make(m, top + t.h)
+    plain_cost(a.px, a.index(t.x, t.y), a.stride, patch.px, top * PATCH + (x - patch.left).to_u64(), PATCH, t.w, t.h, whole)
+}
+
+/// The quick sum for offset `o`, which no window has: eight rows at a time.
+@inline(never)
+priv fn Match.far_cost(t: Match, a: Window, m: Moved, mut patch: Patch, o: Move, limit: f32) -> f32 {
+    let (x, y) = (t.x + o.x, t.y + o.y)
+    patch.begin(x, y, t.w, t.h)
+    let (top, left) = ((y - patch.top).to_u64(), (x - patch.left).to_u64())
+    let (sum, j) = (0.0f32, 0u64)
+    while j < t.h && sum <= limit {
+        let n = std.num.min(8, t.h - j)
+        patch.make(m, top + j + n)
+        sum += quick_cost(a.px, a.index(t.x, t.y) + j * a.stride, a.stride, patch.px, (top + j) * PATCH + left, PATCH, t.w, n, limit)
+        j += n
+    }
+    sum
+}
+
+/// Takes offset `o` if it costs less than the best, or, when `shorter_wins`, as much while moving
+/// less (flat tiles match anywhere).
+@inline(always)
+priv fn Match.offer(mut t: Match, a: Window, m: Moved, mut patch: Patch, o: Move, shorter_wins: bool) {
+    let (x, y) = (t.x + o.x, t.y + o.y)
+    let limit = t.cost * (1.0 + SURE)
+    let quick = if m.win.covers(x, y, t.w, t.h) {
+        quick_cost(a.px, a.index(t.x, t.y), a.stride, m.win.px, m.win.index(x, y), m.win.stride, t.w, t.h, limit)
+    } else {
+        t.far_cost(a, m, mut patch, o, limit)
+    }
+    if quick > limit { return }
+    if quick < t.cost * (1.0 - SURE) {
+        t.best = o
+        t.cost = quick
+        t.plain = -1.0
+        return
+    }
+    // Equal tiles have no differences to add up in any order.
+    let equal = quick == 0.0 && t.cost == 0.0
+    if t.plain < 0.0 { t.plain = if equal { 0.0 } else { t.plain_at(a, m, mut patch, t.best) } }
+    let plain = if equal { 0.0 } else { t.plain_at(a, m, mut patch, o) }
+    if plain < t.plain || (shorter_wins && plain == t.plain && o.length() < t.best.length()) {
+        t.best = o
+        t.cost = quick
+        t.plain = plain
+    }
+}
+
+/// The offset of the lowest cost among the guesses and the square of `radius` around the best of
+/// them, for the `w` x `h` tile of `a` at (x, y).
+@inline(always)
+priv fn search(a: Window, m: Moved, mut patch: Patch, x: u64, y: u64, w: u64, h: u64, g: Guesses, radius: i32) -> Move {
+    let t = Match { x: x.to_i32(), y: y.to_i32(), w, h }
+    for i in 0..g.n { t.offer(a, m, mut patch, g.at[i], false) }
+    let start = t.best
+    for dy in 0 - radius..radius + 1 {
+        for dx in 0 - radius..radius + 1 {
+            if dx == 0 && dy == 0 { continue }
+            t.offer(a, m, mut patch, Move { x: start.x + dx, y: start.y + dy }, true)
+        }
+    }
+    t.best
+}
+
+/// Each tile's offset on one level, starting from the next coarser one's.
+priv fn align_level(b: Burst, f: u64, a: Plane, c: Plane, coarser: Option<Field>, radius: i32) -> Field needs { std.tasks.Tasks } {
+    let nx = (a.w + LEVEL_TILE - 1) / LEVEL_TILE
+    let ny = (a.h + LEVEL_TILE - 1) / LEVEL_TILE
+    let moves: Vec<Move> = Vec.filled(nx * ny, Move {})
+    std.tasks.par_for_chunks_mut(mut moves.view_of_mut(), 8 * nx) { i, mut part: [Move] =>
+        let win = a.window()
+        let moved = Moved { win: c.window(), level: .Some(c), burst: b, f, w: c.w.to_i32(), h: c.h.to_i32() }
+        let patch = empty_patch()
+        for k in 0..part.len() {
+            let (x, y) = (k % nx * LEVEL_TILE, (i * 8 + k / nx) * LEVEL_TILE)
+            let guesses = if coarser is .Some(field) { guesses_at(field, (x + LEVEL_TILE / 2) / 2, (y + LEVEL_TILE / 2) / 2) } else { Guesses { n: 1 } }
+            part[k] = search(win, moved, mut patch, x, y, std.num.min(LEVEL_TILE, a.w - x), std.num.min(LEVEL_TILE, a.h - y), guesses, radius)
+        }
+    }
+    Field { nx, ny, moves }
+}
+
+/// Offsets on the level above full resolution; `.None` for a picture too small for a pyramid.
+priv fn align_coarse(b: Burst, f: u64, reference: Vec<Plane>) -> Option<Field> needs { std.tasks.Tasks } {
+    if reference.is_empty() { return .None }
+    let frame = pyramid(b, f)
+    let field: Option<Field> = .None
+    let level = reference.len()
+    while level > 0 {
+        let radius = if level == reference.len() { COARSE_RADIUS } else { LEVEL_RADIUS }
+        level -= 1
+        field = .Some(align_level(b, f, reference[level], frame[level], field, radius))
+    }
+    field
+}

@@ -1,0 +1,778 @@
+/// Records what the window shows to a video file, with GStreamer: the phone's hardware H.264
+/// encoder where there is one, else x264 or openh264 (MP4), else VP8 (WebM), and the microphone's
+/// sound as Opus.
+///
+/// Everything happens on a thread of its own, which also opens GStreamer when the first
+/// recording starts; the window gives it pictures of the pool and never waits for it. The thread
+/// cuts, scales and turns a picture and changes its colours in one pass (`omacam.convert`), right
+/// into the buffer the encoder reads:
+///
+///   window -> [2 pictures] -> this thread -> appsrc -> [3 frames] -> encoder -> muxer -> file
+///
+/// Full queues drop their oldest frame: the preview always goes first. The file keeps the
+/// sensor's orientation, as hardware encoders want it, with a tag that says how to turn it.
+namespace omacam.record
+
+/// In order of preference.
+@derive(Copy, Eq)
+pub enum Codec { V4l2H264, X264, OpenH264, Vp8 }
+
+priv const CODECS: [Codec; 4] = [.V4l2H264, .X264, .OpenH264, .Vp8]
+
+@derive(Copy, Eq)
+pub enum Sound {
+    None,
+    /// PipeWire's default source: the phone's microphone.
+    Microphone,
+    /// A tone, for tests.
+    Tone,
+}
+
+pub struct Options {
+    /// Where the file goes. The directory is made when it isn't there.
+    pub dir: str,
+    /// The local time as it stands in the file's name.
+    pub stamp: str,
+    /// The file's size, as the sensor lies.
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32 = 30,
+    /// Clockwise, from an upright picture to the file's: undoes the lens's rotation.
+    pub turn: u32 = 0,
+    /// Clockwise, from the file's picture to an upright one, for how the phone is held now.
+    pub rotation: u32 = 0,
+    /// ISO 8601 with the UTC offset: the file's creation time.
+    pub created: Option<str> = .None,
+    pub place: Option<omacam.mp4.Place> = .None,
+    pub sound: Sound = .Microphone,
+    /// For tests; `.None` takes the best there is.
+    pub codec: Option<Codec> = .None,
+}
+
+/// One picture for the file.
+@derive(Copy)
+pub struct Shot {
+    /// A slot of the pool, with the part of the upright picture that it has.
+    pub slot: u32,
+    pub shown: omacam.backend.Shown,
+    /// What to record, in pixels of the whole upright picture. See `crop_for`.
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    /// The picture is a mirror's; the file isn't.
+    pub mirror: bool = false,
+}
+
+pub struct Clip {
+    pub path: str,
+    /// Frames in the file, and frames given to the recorder.
+    pub frames: u64 = 0,
+    pub submitted: u64 = 0,
+    pub ms: u64 = 0,
+}
+
+pub enum Event {
+    /// Frames that come from now on are in the file.
+    Started,
+    /// For the log; true for a warning.
+    Line(bool, str),
+    /// It didn't start; the reason, as the window shows it.
+    Failed(str),
+    /// It ran, but there is no whole file.
+    Broken(str),
+    Saved(Clip),
+}
+
+struct Mail {
+    shots: Vec<(Shot, i64)> = [],
+    events: Vec<Event> = [],
+    stop: bool = false,
+}
+
+/// The picture that waits longest.
+priv fn Mail.next(mut m: Mail) -> Option<(Shot, i64)> {
+    if m.shots.is_empty() { return .None }
+    let first = m.shots[0]
+    let _ = m.shots.remove(0) ?? first
+    .Some(first)
+}
+
+struct Post {
+    mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    pool: std.sync.Shared<std.sync.Mutex<omacam.pool.Pool>>,
+    asked: i32,
+    ready: i32,
+    options: Options,
+}
+
+pub linear struct Recorder {
+    priv mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    priv pool: std.sync.Shared<std.sync.Mutex<omacam.pool.Pool>>,
+    priv thread: std.sys.Thread<()>,
+    priv asked: i32,
+    priv ready: i32,
+}
+
+/// Pictures that wait for the thread; more would only take the camera's slots.
+priv const WAITING: u64 = 2
+
+/// Starts the thread; `Event.Started` or `Event.Failed` follows. `.None` when there is no thread
+/// to be had.
+pub fn start(move options: Options, pool: std.sync.Shared<std.sync.Mutex<omacam.pool.Pool>>) -> Option<Recorder> needs { omacam.sys.Sys, omacam.dl.Dl, Own, std.sys.Threads } {
+    let mail = std.sync.Shared.new_mutex(Mail {})
+    let asked = omacam.sys.event()
+    let ready = omacam.sys.event()
+    let post = Post { mail: mail.share(), pool: pool.share(), asked, ready, options }
+    let settings = std.sys.Thread.Options { name: .Some("recorder"), stack_bytes: .Some(262144) }
+    match std.sys.Thread.spawn(move post, settings, { move p => work(move p) }) {
+        .Ok(thread) => .Some(Recorder { mail, pool: pool.share(), thread, asked, ready }),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Post { mail: other, pool: slots, .. } = move arg
+            std.sync.Shared.release_mutex(move other)
+            std.sync.Shared.release_mutex(move slots)
+            std.sync.Shared.release_mutex(move mail)
+            let _ = omacam.sys.Sys.close(asked)
+            let _ = omacam.sys.Sys.close(ready)
+            .None
+        }
+    }
+}
+
+/// Readable when `take` has something.
+pub fn Recorder.fd(r: Recorder) -> i32 { r.ready }
+
+/// Gives a picture to the file, with the time of this call. The recorder holds the slot until it
+/// has read it. Pictures from before `Event.Started` or after `stop` are left out.
+pub fn Recorder.submit(r: Recorder, shot: Shot) needs { omacam.sys.Sys } {
+    omacam.pool.keep(r.pool, shot.slot)
+    let now = omacam.sys.now_ns()
+    let left: u32 = std.sync.Shared.with_mutex(r.mail, { mut m =>
+        let out: u32 = 0
+        if m.stop {
+            out = shot.slot
+        } else {
+            if m.shots.len() >= WAITING {
+                let (old, _) = m.shots.remove(0) ?? (shot, now)
+                out = old.slot
+            }
+            m.shots.push((shot, now))
+        }
+        out
+    })
+    if left != 0 { omacam.pool.drop(r.pool, left) }
+    omacam.sys.ring(r.asked)
+}
+
+/// Moves what happened to the end of `out`.
+pub fn Recorder.take(r: Recorder, mut out: Vec<Event>) needs { omacam.sys.Sys } {
+    omacam.sys.hush(r.ready)
+    let events = std.sync.Shared.with_mutex(r.mail, { mut m => std.mem.replace(mut m.events, []) })
+    for e in move events { out.push(move e) }
+}
+
+/// Ends the file. `Event.Saved` or `Event.Broken` follows.
+pub fn Recorder.stop(r: Recorder) needs { omacam.sys.Sys } {
+    std.sync.Shared.with_mutex(r.mail, { mut m => m.stop = true })
+    omacam.sys.ring(r.asked)
+}
+
+/// Waits for the file, when it isn't finished yet, and lets go of everything. What `take` would
+/// still have had comes back.
+pub fn Recorder.end(move r: Recorder) -> Vec<Event> needs { omacam.sys.Sys } {
+    r.stop()
+    let Recorder { mail, pool, thread, asked, ready } = move r
+    thread.join()
+    let left = std.sync.Shared.with_mutex(mail, { mut m => std.mem.replace(mut m.events, []) })
+    std.sync.Shared.release_mutex(move mail)
+    std.sync.Shared.release_mutex(move pool)
+    let _ = omacam.sys.Sys.close(asked)
+    let _ = omacam.sys.Sys.close(ready)
+    left
+}
+
+/// Whether GStreamer is on this machine; it isn't opened for that.
+pub fn present() -> bool needs { omacam.sys.Sys } {
+    for d in ["/usr/lib", "/usr/lib64", "/usr/local/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib/arm-linux-gnueabihf"] {
+        if omacam.sys.exists("$d/libgstapp-1.0.so.0") { return true }
+    }
+    false
+}
+
+priv fn two(v: u64) -> str { if v < 10 { "0$v" } else { "$v" } }
+
+/// "0:07", "12:34", "1:02:03".
+pub fn format_elapsed(seconds: u64) -> str {
+    if seconds >= 3600 { "${seconds / 3600}:${two(seconds / 60 % 60)}:${two(seconds % 60)}" } else { "${seconds / 60}:${two(seconds % 60)}" }
+}
+
+/// About 0.19 bits per pixel per frame (12 Mb/s at 1080p30, 5.3 Mb/s at 720p30).
+pub fn bitrate_kbps(width: u32, height: u32, fps: u32) -> u32 {
+    std.f64.to_u32_sat(std.f64.max((width.to_f64() * height.to_f64() * fps.to_f64() * 0.19 / 1000.0).round(), 500.0))
+}
+
+/// How the lens's picture is looked at: `1 / scale` of it about `(cx, cy)` (0 to 1), moved by
+/// `(dx, dy)`, shares of the picture.
+@derive(Copy)
+pub struct Look { pub scale: f64 = 1.0, pub cx: f64 = 0.5, pub cy: f64 = 0.5, pub dx: f64 = 0.0, pub dy: f64 = 0.0 }
+
+/// The part of a frame of `width` by `height` pixels (x, y, w, h) that has the shape `aspect`
+/// (width over height, as the frame lies here) and shows `look`, inside the frame. A frame that
+/// covers only part of the lens's picture (`cover_x`, `cover_y`) gives what it has.
+pub fn crop_for(width: u32, height: u32, cover_x: f64, cover_y: f64, aspect: f64, look: Look) -> (f64, f64, f64, f64) {
+    let iw = width.to_f64()
+    let ih = height.to_f64()
+    let pw = iw / cover(cover_x)
+    let ph = ih / cover(cover_y)
+    let (w, h) = if pw / ph > aspect { (ph * aspect, ph) } else { (pw, pw / aspect) }
+    let s = if std.f64.is_finite(look.scale) { std.f64.max(look.scale, 1.0) } else { 1.0 }
+    w = std.f64.clamp(w / s, std.f64.min(2.0, iw), iw)
+    h = std.f64.clamp(h / s, std.f64.min(2.0, ih), ih)
+    let mx = iw / 2.0 + (half(look.cx) + half(look.dx) - 0.5) * pw
+    let my = ih / 2.0 + (half(look.cy) + half(look.dy) - 0.5) * ph
+    (std.f64.clamp(mx - w / 2.0, 0.0, iw - w), std.f64.clamp(my - h / 2.0, 0.0, ih - h), w, h)
+}
+
+priv fn cover(c: f64) -> f64 { if std.f64.is_finite(c) && c > 0.0 { std.f64.min(c, 1.0) } else { 1.0 } }
+priv fn half(v: f64) -> f64 { if std.f64.is_finite(v) { v } else { 0.5 } }
+
+pub fn Codec.extension(c: Codec) -> str { if c == .Vp8 { "webm" } else { "mp4" } }
+priv fn Codec.name(c: Codec) -> str { match c { .V4l2H264 => "V4l2H264", .X264 => "X264", .OpenH264 => "OpenH264", .Vp8 => "Vp8" } }
+priv fn Codec.muxer(c: Codec) -> str { if c == .Vp8 { "webmmux" } else { "mp4mux" } }
+
+priv fn Codec.needed(c: Codec) -> Vec<str> {
+    match c {
+        .V4l2H264 => ["capssetter", "v4l2h264enc", "h264parse", "mp4mux", "taginject"],
+        .X264 => ["x264enc", "mp4mux", "taginject"],
+        .OpenH264 => ["openh264enc", "h264parse", "mp4mux", "taginject"],
+        .Vp8 => ["vp8enc", "webmmux", "taginject"],
+    }
+}
+
+priv fn Codec.chain(c: Codec, kbps: u32, fps: u32) -> str {
+    let keyint = fps * 2
+    match c {
+        // The bitrate needs frame-level rate control; without it every frame gets the same
+        // quality. The frames carry no rate (they are stamped as they come), so the encoder is
+        // told the chosen one: it spreads the bitrate over that many frames a second.
+        .V4l2H264 => "capssetter caps=\"video/x-raw,framerate=$fps/1\" ! v4l2h264enc extra-controls=\"controls,video_bitrate=${kbps * 1000},frame_level_rate_control_enable=1,video_gop_size=$keyint\" ! h264parse ! video/x-h264,stream-format=avc,alignment=au",
+        .X264 => "x264enc speed-preset=ultrafast tune=zerolatency bitrate=$kbps key-int-max=$keyint threads=0 ! video/x-h264,profile=baseline,stream-format=avc,alignment=au",
+        .OpenH264 => "openh264enc bitrate=${kbps * 1000} gop-size=$keyint complexity=low ! h264parse",
+        .Vp8 => "vp8enc deadline=1 cpu-used=8 threads=4 target-bitrate=${kbps * 1000} keyframe-max-dist=$keyint",
+    }
+}
+
+priv fn orientation_tag(rotation: u32) -> str { match rotation % 360 { 90 => "rotate-90", 180 => "rotate-180", 270 => "rotate-270", _ => "rotate-0" } }
+
+/// What taginject writes: orientation and creation time. (mp4mux writes no place from tags;
+/// `omacam.mp4` does that afterwards.)
+priv fn tags(o: Options) -> str {
+    let out = "image-orientation=${orientation_tag(o.rotation)}"
+    if o.created is .Some(d) {
+        let safe = std.bytes.Bytes.new()
+        for b in std.bytes.of_str(d) { if b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '-' || b == ':' || b == '+' || b == '.' { safe.push_byte(b) } }
+        out = "$out,datetime=(datetime)${std.text.from_utf8_lossy(safe.view_of())}"
+    }
+    out
+}
+
+/// The pipeline, as `gst-launch-1.0` would take it. The queues before the muxer are generous: it
+/// interleaves by time, and a short sound queue that filled while it waited for pictures blocked
+/// the microphone and lost sound.
+priv fn describe(o: Options, codec: Codec, sound: Sound, path: str) -> str {
+    let big = "max-size-buffers=0 max-size-bytes=0 max-size-time=5000000000"
+    let chain = codec.chain(bitrate_kbps(o.width, o.height, o.fps), o.fps)
+    let kind = if codec == .V4l2H264 { "NV12" } else { "I420" }
+    let audio = match sound {
+        .None => "",
+        .Microphone => " pipewiresrc ! queue $big ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! opusenc bitrate=128000 ! queue name=aq $big ! mux.",
+        .Tone => " audiotestsrc is-live=true wave=sine ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! opusenc bitrate=64000 ! queue name=aq $big ! mux.",
+    }
+    "appsrc name=src is-live=true format=time do-timestamp=false block=false caps=\"video/x-raw,format=$kind,width=${o.width},height=${o.height},framerate=0/1,pixel-aspect-ratio=1/1\" ! queue max-size-buffers=3 max-size-bytes=0 max-size-time=0 leaky=downstream ! $chain ! taginject tags=\"${tags(o)}\" ! queue name=vq $big ! ${codec.muxer()} name=mux ! filesink async=false location=\"${std.text.replace(path, "\"", "")}\"$audio"
+}
+
+/// Functions of this program that C calls, or that take memory that isn't Blood's.
+pub shareable extern service Own {
+    priv fn convert_c(src: std.ffi.CSize, src_len: std.ffi.CSize, dst: std.ffi.CSize, dst_len: std.ffi.CSize, words: [u32]) -> u32 = "omacam_convert"
+    /// Asked for only so that the linker keeps the function that is called by its name above.
+    @c_symbol("omacam_convert") priv fn convert_at() -> std.ffi.CFn<u64>
+    @c_symbol("omacam_picture") priv fn picture_at() -> std.ffi.CFn<u64>
+    @c_symbol("omacam_sound") priv fn sound_at() -> std.ffi.CFn<u64>
+}
+
+@c_fn("omacam_convert")
+pub fn convert_words(src: [u8], mut dst: [u8], w: [u32]) -> u32 {
+    let job = omacam.convert.Job {
+        width: w[0], height: w[1], stride: w[2], mirror: w[3] != 0, turn: w[4], out_width: w[5], out_height: w[6], nv12: w[7] != 0,
+        x: real(w[8], w[9]), y: real(w[10], w[11]), w: real(w[12], w[13]), h: real(w[14], w[15]),
+    }
+    if omacam.convert.convert(job, src, mut dst) { 1 } else { 0 }
+}
+
+priv fn real(low: u32, high: u32) -> f64 { std.f64.from_bits(low.to_u64() | high.to_u64() << 32) }
+
+/// What GStreamer's threads read and write while a file is made; it lies in memory of our own.
+@derive(Copy)
+@repr(C)
+pub struct Gate {
+    /// The pipeline's time of the first and of the last frame: sound outside is left out.
+    first: u64,
+    end: u64,
+    /// Frames that reached the muxer, and their first and last time.
+    frames: u64,
+    low: u64,
+    high: u64,
+    open: u32,
+    closed: u32,
+}
+
+/// The time of the buffer that a pad probe is called for; `NONE` when it has none.
+@inline
+priv fn time_of(info: std.ffi.CSize) -> u64 needs { omacam.sys.Sys } {
+    let b: [u8; 8] = [0; 8]
+    // GstPadProbeInfo: type, id, data. GstBuffer: a mini object, the pool, pts.
+    let _ = omacam.sys.Sys.copy_from(mut b, info.to_u64() + (if omacam.sys.narrow() { 8 } else { 16 }), omacam.sys.WORD)
+    let buffer = omacam.sys.native_at(b, 0)
+    if buffer == 0 { return NONE }
+    let _ = omacam.sys.Sys.copy_from(mut b, buffer + pts_at(), 8)
+    std.bytes.load_u64_le(b, 0)
+}
+priv const NONE: u64 = ~0u64
+priv fn pts_at() -> u64 { if omacam.sys.narrow() { 40 } else { 72 } }
+
+/// Every encoded buffer with a time is a frame of the file.
+@c_fn("omacam_picture")
+pub fn picture_seen(pad: std.ffi.CSize, info: std.ffi.CSize, mut gate: Gate) -> i32 needs { omacam.sys.Sys } {
+    let t = time_of(info)
+    if t != NONE {
+        gate.low = if gate.frames == 0 { t } else { std.num.min(gate.low, t) }
+        gate.high = if gate.frames == 0 { t } else { std.num.max(gate.high, t) }
+        gate.frames += 1
+    }
+    1
+}
+
+/// Sound from before the first frame or after the last one is dropped, so both tracks cover the
+/// same time.
+@c_fn("omacam_sound")
+pub fn sound_seen(pad: std.ffi.CSize, info: std.ffi.CSize, mut gate: Gate) -> i32 needs { omacam.sys.Sys } {
+    let t = time_of(info)
+    if t != NONE && gate.open != 0 && t >= gate.first && (gate.closed == 0 || t <= gate.end) { 1 } else { 0 }
+}
+
+/// GStreamer's functions, in the order of `NAMES`.
+priv const INIT: u64 = 0
+priv const FIND: u64 = 1
+priv const LAUNCH: u64 = 2
+priv const BY_NAME: u64 = 3
+priv const PAD: u64 = 4
+priv const PROBE: u64 = 5
+priv const SET_STATE: u64 = 6
+priv const GET_STATE: u64 = 7
+priv const GET_BUS: u64 = 8
+priv const POP: u64 = 9
+priv const WAIT_POP: u64 = 10
+priv const PARSE_ERROR: u64 = 11
+priv const FREE_MINI: u64 = 12
+priv const UNREF: u64 = 13
+priv const CLOCK: u64 = 14
+priv const TIME: u64 = 15
+priv const BASE: u64 = 16
+priv const OFFSET: u64 = 17
+priv const SEND: u64 = 18
+priv const EOS: u64 = 19
+priv const PUSH: u64 = 20
+priv const SRC_END: u64 = 21
+priv const POOL_NEW: u64 = 22
+priv const POOL_CONFIG: u64 = 23
+priv const POOL_PARAMS: u64 = 24
+priv const POOL_SET: u64 = 25
+priv const POOL_ACTIVE: u64 = 26
+priv const POOL_GET: u64 = 27
+priv const MAP: u64 = 28
+priv const UNMAP: u64 = 29
+priv const FREE_ERROR: u64 = 30
+priv const FREE: u64 = 31
+priv const NAMES: [str; 32] = [
+    "gst_init_check", "gst_element_factory_find", "gst_parse_launch", "gst_bin_get_by_name", "gst_element_get_static_pad", "gst_pad_add_probe",
+    "gst_element_set_state", "gst_element_get_state", "gst_element_get_bus", "gst_bus_pop_filtered", "gst_bus_timed_pop_filtered",
+    "gst_message_parse_error", "gst_mini_object_unref", "gst_object_unref", "gst_element_get_clock", "gst_clock_get_time",
+    "gst_element_get_base_time", "gst_pad_set_offset", "gst_element_send_event", "gst_event_new_eos", "gst_app_src_push_buffer",
+    "gst_app_src_end_of_stream", "gst_buffer_pool_new", "gst_buffer_pool_get_config", "gst_buffer_pool_config_set_params",
+    "gst_buffer_pool_set_config", "gst_buffer_pool_set_active", "gst_buffer_pool_acquire_buffer", "gst_buffer_map", "gst_buffer_unmap",
+    "g_error_free", "g_free",
+]
+
+priv const MESSAGE_EOS: u64 = 1
+priv const MESSAGE_ERROR: u64 = 2
+priv const STATE_NULL: u64 = 1
+priv const STATE_PLAYING: u64 = 4
+priv const SECOND: u64 = 1_000_000_000
+
+/// Memory with an address for C: the gate, answers through pointers, and texts.
+priv const PAGE: u64 = 131072
+priv const ANSWER: u64 = 256
+priv const MAPPING: u64 = 512
+priv const TEXT: u64 = 4096
+
+struct Rig {
+    f: Vec<u64>,
+    page: u64,
+    pipeline: u64 = 0,
+    src: u64 = 0,
+    bus: u64 = 0,
+    clock: u64 = 0,
+    video_out: u64 = 0,
+    audio_out: u64 = 0,
+    /// Buffers for the encoder, used again and again.
+    buffers: u64 = 0,
+    /// The pipeline's time at a moment of the machine's own clock.
+    running: i64 = 0,
+    moment: i64 = 0,
+    first: i64 = -1,
+    last: i64 = -1,
+    submitted: u64 = 0,
+    nv12: bool = false,
+}
+
+/// A 32-bit C function's result in a whole word.
+priv fn int(v: u64) -> i32 { ((v & 0xffff_ffff).to_i64() - (if v & 0x8000_0000 != 0 { 0x1_0000_0000 } else { 0 })).to_i32() }
+
+priv fn Rig.call(r: Rig, f: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0, g: u64 = 0) -> u64 needs { omacam.dl.Dl } { omacam.dl.call(r.f[f], a, b, c, d, e, g) }
+
+/// The address of a text, until the next one.
+priv fn Rig.text(r: Rig, s: str) -> u64 needs { omacam.sys.Sys } {
+    let b = std.bytes.of_str(s)
+    if b.len() > PAGE - TEXT - 1 { b.truncate(PAGE - TEXT - 1) }
+    b.push(0)
+    let _ = omacam.sys.Sys.copy_to(r.page + TEXT, b, b.len())
+    r.page + TEXT
+}
+
+priv fn size(v: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(v) }
+
+/// The word at an address.
+priv fn word(at: u64) -> u64 needs { omacam.sys.Sys } {
+    let b: [u8; 8] = [0; 8]
+    let _ = omacam.sys.Sys.copy_from(mut b, at, omacam.sys.WORD)
+    omacam.sys.native_at(b, 0)
+}
+
+priv fn put(at: u64, v: u64) needs { omacam.sys.Sys } {
+    let b: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut b, 0, v)
+    let _ = omacam.sys.Sys.copy_to(at, b, 8)
+}
+
+priv fn Rig.gate(r: Rig, i: u64) -> u64 needs { omacam.sys.Sys } {
+    let b: [u8; 8] = [0; 8]
+    let _ = omacam.sys.Sys.copy_from(mut b, r.page + i * 8, 8)
+    std.bytes.load_u64_le(b, 0)
+}
+
+/// What a GError says; frees it.
+priv fn Rig.said(r: Rig, error: u64) -> str needs { omacam.sys.Sys, omacam.dl.Dl } {
+    if error == 0 { return "unknown error" }
+    // domain, code, message
+    let out = omacam.sys.c_string(word(error + 8))
+    let _ = r.call(FREE_ERROR, error)
+    out
+}
+
+priv fn Rig.have(r: Rig, codec: Codec) -> bool needs { omacam.sys.Sys, omacam.dl.Dl } {
+    for n in codec.needed() {
+        let e = r.call(FIND, r.text(n))
+        if e == 0 { return false }
+        let _ = r.call(UNREF, e)
+    }
+    true
+}
+
+/// The message of an error on the bus: its text, and what helps to debug it.
+priv fn Rig.error_in(r: Rig, message: u64) -> (str, str) needs { omacam.sys.Sys, omacam.dl.Dl } {
+    put(r.page + ANSWER, 0)
+    put(r.page + ANSWER + 8, 0)
+    let _ = r.call(PARSE_ERROR, message, r.page + ANSWER, r.page + ANSWER + 8)
+    let debug = word(r.page + ANSWER + 8)
+    let more = if debug == 0 { "None" } else { "Some(\"${escaped(omacam.sys.c_string(debug))}\")" }
+    if debug != 0 { let _ = r.call(FREE, debug) }
+    (r.said(word(r.page + ANSWER)), more)
+}
+
+priv fn escaped(s: str) -> str { std.text.replace(std.text.replace(std.text.replace(s, "\\", "\\\\"), "\"", "\\\""), "\n", "\\n") }
+
+priv const REFUSED: str = "GStreamer state change failed: Element failed to change its state"
+
+/// Builds and starts the pipeline. Answers what went wrong, or "".
+priv fn Rig.open(mut r: Rig, o: Options, codec: Codec, sound: Sound, path: str) -> str needs { omacam.sys.Sys, omacam.dl.Dl, Own } {
+    for i in 0..8u64 { put(r.page + i * 8, 0) }
+    put(r.page + ANSWER, 0)
+    r.pipeline = r.call(LAUNCH, r.text(describe(o, codec, sound, path)), r.page + ANSWER)
+    let error = word(r.page + ANSWER)
+    if error != 0 || r.pipeline == 0 {
+        let said = r.said(error)
+        r.close()
+        return "GStreamer: $said"
+    }
+    r.src = r.call(BY_NAME, r.pipeline, r.text("src"))
+    r.bus = r.call(GET_BUS, r.pipeline)
+    let vq = r.call(BY_NAME, r.pipeline, r.text("vq"))
+    r.video_out = r.call(PAD, vq, r.text("src"))
+    let _ = r.call(UNREF, vq)
+    let _ = r.call(PROBE, r.video_out, 16, Own.picture_at().raw(), r.page) // buffers
+    let aq = if sound == .None { 0u64 } else { r.call(BY_NAME, r.pipeline, r.text("aq")) }
+    if aq != 0 {
+        r.audio_out = r.call(PAD, aq, r.text("src"))
+        let sink = r.call(PAD, aq, r.text("sink"))
+        let _ = r.call(PROBE, sink, 16, Own.sound_at().raw(), r.page)
+        let _ = r.call(UNREF, sink)
+        let _ = r.call(UNREF, aq)
+    }
+    if int(r.call(SET_STATE, r.pipeline, STATE_PLAYING)) == 0 {
+        r.close()
+        return REFUSED
+    }
+    // A source that can't open (no microphone) fails at once; wait a moment for that, not for
+    // the whole start (frames from before the pipeline runs are left out).
+    let _ = if omacam.sys.narrow() { r.call(GET_STATE, r.pipeline, 0, 0, 0, SECOND / 2, 0) } else { r.call(GET_STATE, r.pipeline, 0, 0, SECOND / 2) }
+    let message = r.call(POP, r.bus, MESSAGE_ERROR)
+    if message != 0 {
+        let (said, more) = r.error_in(message)
+        let _ = r.call(FREE_MINI, message)
+        r.close()
+        return "recording failed: $said ($more)"
+    }
+    r.nv12 = codec == .V4l2H264
+    r.buffers = r.call(POOL_NEW)
+    let config = r.call(POOL_CONFIG, r.buffers)
+    let _ = r.call(POOL_PARAMS, config, 0, omacam.convert.frame_bytes(o.width, o.height), 0, 0)
+    let _ = r.call(POOL_SET, r.buffers, config)
+    let _ = r.call(POOL_ACTIVE, r.buffers, 1)
+    r.moment = omacam.sys.now_ns()
+    ""
+}
+
+/// Lets go of the pipeline; what was opened of it.
+priv fn Rig.close(mut r: Rig) -> bool needs { omacam.dl.Dl } {
+    let ok = r.pipeline == 0 || int(r.call(SET_STATE, r.pipeline, STATE_NULL)) != 0
+    if r.buffers != 0 { let _ = r.call(POOL_ACTIVE, r.buffers, 0) }
+    for o in [r.clock, r.video_out, r.audio_out, r.src, r.bus, r.buffers, r.pipeline] { if o != 0 { let _ = r.call(UNREF, o) } }
+    r = Rig { f: r.f.clone(), page: r.page }
+    ok
+}
+
+/// The pipeline's running time now, or -1 when it doesn't run yet. On a 32-bit machine only the
+/// lower half of a 64-bit answer arrives here; the machine's own clock, which goes as fast, says
+/// the rest.
+priv fn Rig.time(mut r: Rig) -> i64 needs { omacam.dl.Dl } {
+    if r.clock == 0 { r.clock = r.call(CLOCK, r.pipeline) }
+    if r.clock == 0 { return -1 }
+    let base = r.call(BASE, r.pipeline)
+    let now = r.call(TIME, r.clock)
+    let moment = omacam.sys.now_ns()
+    let expected = r.running + moment - r.moment
+    let low = (now & 0xffff_ffff) + 0x1_0000_0000 - (base & 0xffff_ffff)
+    let off = (low + 0x1_0000_0000 - (expected.to_u64() & 0xffff_ffff)) & 0xffff_ffff
+    r.running = expected + off.to_i64() - (if off >= 0x8000_0000 { 0x1_0000_0000 } else { 0 })
+    r.moment = moment
+    r.running
+}
+
+/// Encodes a picture taken at `at` on the machine's clock. Answers what went wrong, or "".
+priv fn Rig.push(mut r: Rig, o: Options, shot: Shot, at: i64, slot: omacam.pool.Slot) -> str needs { omacam.sys.Sys, omacam.dl.Dl, Own } {
+    let now = r.time()
+    let pts = now - (r.moment - at)
+    // Not running yet, or never two frames at one time.
+    if now < 0 || pts < 0 || pts <= r.last { return "" }
+    if r.first < 0 {
+        r.first = pts
+        // The first frame is the file's zero. The gate opens last.
+        let back = std.u64.wrapping_neg(pts.to_u64())
+        for pad in [r.video_out, r.audio_out] {
+            if pad == 0 { continue }
+            let _ = if omacam.sys.narrow() { r.call(OFFSET, pad, 0, back & 0xffff_ffff, back >> 32) } else { r.call(OFFSET, pad, back) }
+        }
+        put(r.page, pts.to_u64())
+        put(r.page + 40, 1)
+    }
+    r.last = pts
+    r.submitted += 1
+    put(r.page + ANSWER, 0)
+    if int(r.call(POOL_GET, r.buffers, r.page + ANSWER, 0)) != 0 { return "recording failed: no memory for a frame" }
+    let buffer = word(r.page + ANSWER)
+    // GstMapInfo: the memory, flags, data, size.
+    if int(r.call(MAP, buffer, r.page + MAPPING, 2)) == 0 {
+        let _ = r.call(FREE_MINI, buffer)
+        return "recording failed: no memory for a frame"
+    }
+    let data = word(r.page + MAPPING + 2 * omacam.sys.WORD)
+    let s = shot.shown
+    let words: [u32; 16] = [s.width, s.height, s.stride, if shot.mirror { 1 } else { 0 }, o.turn, o.width, o.height, if r.nv12 { 1 } else { 0 }, 0, 0, 0, 0, 0, 0, 0, 0]
+    let parts: [f64; 4] = [shot.x - s.x.to_f64(), shot.y - s.y.to_f64(), shot.w, shot.h]
+    for i in 0..4u64 {
+        let bits = std.f64.to_bits(parts[i])
+        words[8 + i * 2] = (bits & 0xffff_ffff).to_u32()
+        words[9 + i * 2] = (bits >> 32).to_u32()
+    }
+    let ok = Own.convert_at().raw() != 0 && Own.convert_c(size(slot.at), size(slot.bytes), size(data), size(omacam.convert.frame_bytes(o.width, o.height)), words) != 0
+    let _ = r.call(UNMAP, buffer, r.page + MAPPING)
+    if !ok {
+        let _ = r.call(FREE_MINI, buffer)
+        return "recording failed: frame shorter than its size"
+    }
+    // The last frame needs a duration of its own or readers can skip it.
+    put(buffer + pts_at(), pts.to_u64())
+    put(buffer + pts_at() + 8, pts.to_u64())
+    put(buffer + pts_at() + 16, SECOND / std.num.max(o.fps, 1).to_u64())
+    let flow = int(r.call(PUSH, r.src, buffer))
+    match flow { 0 => "", -1 => "recording failed: push: NotLinked", -2 => "recording failed: push: Flushing", -3 => "recording failed: push: Eos", _ => "recording failed: push: Error" }
+}
+
+/// Ends the file and lets go of the pipeline. Answers what went wrong, or "".
+priv fn Rig.finish(mut r: Rig, path: str, mut clip: Clip) -> str needs { omacam.sys.Sys, omacam.dl.Dl } {
+    put(r.page + 8, std.num.max(r.last, 0).to_u64())
+    put(r.page + 40, (if r.first >= 0 { 1 } else { 0 }) | 1 << 32)
+    let _ = r.call(SRC_END, r.src)
+    // The microphone needs its own end of stream.
+    let _ = r.call(SEND, r.pipeline, r.call(EOS))
+    let limit = 10 * SECOND
+    let both = MESSAGE_EOS | MESSAGE_ERROR
+    let message = if omacam.sys.narrow() { r.call(WAIT_POP, r.bus, 0, limit & 0xffff_ffff, limit >> 32, both) } else { r.call(WAIT_POP, r.bus, limit, both) }
+    let out = ""
+    if message == 0 {
+        out = "recording failed: the file wasn't finished in 10 s"
+    } else {
+        // GstMessage: a mini object, the type.
+        if word(message + (if omacam.sys.narrow() { 36 } else { 64 })) & MESSAGE_ERROR != 0 { out = "recording failed: ${r.error_in(message).0}" }
+        let _ = r.call(FREE_MINI, message)
+    }
+    clip.submitted = r.submitted
+    let stopped = r.close()
+    clip.frames = r.gate(2)
+    clip.ms = if clip.frames == 0 { 0 } else { (r.gate(4) - r.gate(3)) / 1_000_000 }
+    if !stopped { return REFUSED }
+    // The end also comes when the queues dropped every frame. Such a file has nothing worth
+    // keeping (at most a moment of sound).
+    if out == "" && clip.frames == 0 {
+        let _ = omacam.sys.remove_file(path)
+        return "recording failed: no video frames reached the muxer"
+    }
+    out
+}
+
+/// Frames a second, of the ones in the file.
+priv fn Clip.fps(c: Clip) -> f64 { if c.ms == 0 { 0.0 } else { (c.frames - 1).to_f64() * 1000.0 / c.ms.to_f64() } }
+
+priv fn Post.tell(p: Post, move e: Event) needs { omacam.sys.Sys } {
+    let one: Option<Event> = .Some(move e)
+    std.sync.Shared.with_mutex(p.mail, { mut m => if std.mem.replace(mut one, .None) is .Some(x) { m.events.push(x) } })
+    omacam.sys.ring(p.ready)
+}
+
+priv const NO_ENCODER: str = "no video encoder: install gst-plugins-ugly (x264enc), gst-plugins-bad (openh264enc) or gst-plugins-good (vp8enc)"
+
+/// The thread.
+priv fn work(move p: Post) needs { omacam.sys.Sys, omacam.dl.Dl, Own } {
+    let page = omacam.sys.map_pages(PAGE)
+    let rig = Rig { f: [], page }
+    if page == 0 { p.tell(.Failed("Recording didn't start: out of memory")) } else {
+        match p.begin(mut rig) {
+            .Err(e) => p.tell(.Failed(e.clone())),
+            .Ok(path) => {
+                p.tell(.Started)
+                p.run(mut rig)
+                p.finish(mut rig, path)
+            }
+        }
+        let _ = omacam.sys.Sys.munmap(page, PAGE)
+    }
+    // What came too late.
+    let left = std.sync.Shared.with_mutex(p.mail, { mut m => m.stop = true; std.mem.replace(mut m.shots, []) })
+    for (s, _) in left { omacam.pool.drop(p.pool, s.slot) }
+    let Post { mail, pool, .. } = move p
+    std.sync.Shared.release_mutex(move mail)
+    std.sync.Shared.release_mutex(move pool)
+}
+
+/// Opens GStreamer and starts a file; its path, or why there is none.
+priv fn Post.begin(p: Post, mut rig: Rig) -> Result<str, str> needs { omacam.sys.Sys, omacam.dl.Dl, Own } {
+    let o = p.options
+    let lib = omacam.dl.open(["libgstapp-1.0.so.0"])
+    if lib == 0 { return .Err("GStreamer didn't start") }
+    if !omacam.dl.find_all(lib, NAMES, mut rig.f) { return .Err("GStreamer didn't start") }
+    put(rig.page + ANSWER, 0)
+    if int(rig.call(INIT, 0, 0, rig.page + ANSWER)) == 0 { return .Err("GStreamer didn't start") }
+    let best: Option<Codec> = o.codec
+    if best is .None { for c in CODECS { if best is .None && rig.have(c) { best = .Some(c) } } }
+    let .Some(codec) = best else { return .Err("No video encoder: install gst-plugins-ugly (x264)") }
+    let err = omacam.files.make_dirs(o.dir)
+    if err != 0 { return .Err("Can't make ${o.dir}: ${omacam.files.problem(err)}") }
+    let path = omacam.files.next_path(o.dir, "VID", o.stamp, codec.extension())
+    let said = p.try_sound(mut rig, codec, path)
+    // The hardware encoder can be busy or out of memory: then the best other one that writes
+    // the same kind of file.
+    if said != "" && codec == .V4l2H264 {
+        for c in CODECS {
+            if c == .V4l2H264 || c.extension() != codec.extension() || !rig.have(c) { continue }
+            p.tell(.Line(true, "hardware encoder failed error=$said codec=${c.name()}"))
+            said = p.try_sound(mut rig, c, path)
+            break
+        }
+    }
+    if said == "" { .Ok(path) } else { .Err("Recording didn't start: $said") }
+}
+
+/// Without sound when the microphone can't be opened.
+priv fn Post.try_sound(p: Post, mut rig: Rig, codec: Codec, path: str) -> str needs { omacam.sys.Sys, omacam.dl.Dl, Own } {
+    let o = p.options
+    if !rig.have(codec) { return NO_ENCODER }
+    let sound = o.sound
+    let said = rig.open(o, codec, sound, path)
+    if said != "" && sound == .Microphone {
+        p.tell(.Line(true, "recording without sound error=$said"))
+        sound = .None
+        said = rig.open(o, codec, sound, path)
+    }
+    if said == "" {
+        let heard = match sound { .None => "None", .Microphone => "PipeWire", .Tone => "Test" }
+        p.tell(.Line(false, "recording path=$path codec=${codec.name()} size=${o.width}x${o.height} kbps=${bitrate_kbps(o.width, o.height, o.fps)} audio=$heard rotation=${o.rotation} location=${o.place is .Some(_)}"))
+    }
+    said
+}
+
+/// Encodes what comes until it is time to stop.
+priv fn Post.run(p: Post, mut rig: Rig) needs { omacam.sys.Sys, omacam.dl.Dl, Own } {
+    let _ = rig.time()
+    while true {
+        let next: Option<(Shot, i64)> = std.sync.Shared.with_mutex(p.mail, { mut m => m.next() })
+        if next is .Some((shot, at)) {
+            if omacam.pool.find(p.pool, shot.slot) is .Some(slot) {
+                let said = rig.push(p.options, shot, at, slot)
+                if said != "" { p.tell(.Line(true, "frame not recorded error=$said")) }
+            }
+            omacam.pool.drop(p.pool, shot.slot)
+            continue
+        }
+        if std.sync.Shared.with_mutex(p.mail, { mut m => m.stop && m.shots.is_empty() }) { return }
+        let _ = omacam.sys.wait_for(p.asked, -1)
+        omacam.sys.hush(p.asked)
+    }
+}
+
+priv fn Post.finish(p: Post, mut rig: Rig, path: str) needs { omacam.sys.Sys, omacam.dl.Dl } {
+    let clip = Clip { path: path.clone() }
+    let said = rig.finish(path, mut clip)
+    if said != "" {
+        p.tell(.Broken(said.clone()))
+        return
+    }
+    if p.options.place is .Some(place) {
+        if path.ends_with(".mp4") {
+            let why = omacam.mp4.add_place(path, place)
+            if why != "" { p.tell(.Line(true, "no location in the file error=$why")) }
+        }
+    }
+    p.tell(.Line(false, "recording saved path=$path frames=${clip.frames} submitted=${clip.submitted} ms=${clip.ms} fps=\"${std.text.fmt_f64_fixed_ties_even(clip.fps(), 1)}\""))
+    p.tell(.Saved(move clip))
+}

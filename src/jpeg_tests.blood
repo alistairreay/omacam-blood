@@ -1,0 +1,28 @@
+/// A small picture in strips is one whole JPEG.
+namespace omacam.jpeg
+
+test "strips join to one file" {
+    provide { std.Unsafe } { provide { omacam.sys.Sys, omacam.dl.Dl, Tj, std.tasks.PoolTasks } {
+        let lib = open()
+        // A machine without libturbojpeg can't tell.
+        if lib.is_empty() { return }
+        let s = omacam.photo.Source { size: omacam.backend.size(40, 150), stride: 160 }
+        let d: Vec<u8> = Vec.filled(160 * 150, 90)
+        let .Some(p) = omacam.photo.plan(s, omacam.photo.Finish { window: omacam.photo.Window { width: 40, height: 150 } }) else { assert false; return }
+        let out = encode(lib, p, d, 92)
+        assert out.error == ""
+        let all = std.bytes.Bytes.new()
+        for b in out.pieces { all.push_bytes(b.view_of()) }
+        let v = all.view_of()
+        assert v[0] == 0xff && v[1] == 0xd8 && v[v.len() - 2] == 0xff && v[v.len() - 1] == 0xd9
+        // The whole height and width in the frame header, and two restart markers between three strips.
+        let sof: u64 = 0
+        let again: u64 = 0
+        for i in 0..v.len() - 8 {
+            if v[i] == 0xff && v[i + 1] == 0xc0 { sof = i }
+            if v[i] == 0xff && v[i + 1] >= 0xd0 && v[i + 1] <= 0xd7 { again += 1 }
+        }
+        assert v[sof + 5] == 0 && v[sof + 6] == 150 && v[sof + 7] == 0 && v[sof + 8] == 40
+        assert again == 2
+    } }
+}

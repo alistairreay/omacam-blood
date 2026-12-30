@@ -1,0 +1,711 @@
+/// The cameras, on a thread of their own: libcamera's (`omacam.bridge`), or made up ones
+/// (`omacam.fake`).
+///
+/// The window sends commands and takes events; an eventfd says when there are any. Pictures for
+/// the screen are copied once, straight from the camera's memory into a slot of `omacam.pool`,
+/// already upright and only the part that is needed, and the camera has its buffer back at once.
+/// Stills are copied whole, as the sensor gives them. With `dmabuf` the pictures for the screen
+/// are the camera's own memory, lent until the window gives them back.
+namespace omacam.camera
+
+@derive(Copy, Eq)
+pub struct Options {
+    /// Made up cameras, and what they are like.
+    pub fake: Option<omacam.fake.Options> = .None,
+    /// Lend the camera's memory to the compositor instead of copying.
+    pub dmabuf: bool = false,
+    /// Pass exposure and gain hints to a starting stream.
+    pub exposure_hints: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum Level { Info, Warn, Error }
+
+/// Something for the log.
+pub struct Line { pub level: Level, pub text: str }
+
+/// How often to look for cameras while there are none, in milliseconds.
+priv const LOOK_AGAIN: i32 = 2000
+/// How long a stop waits for the window to give back lent buffers, in milliseconds.
+priv const LENT_WAIT: i64 = 300
+/// How much wider than the processed frame a raw frame may be: the software ISP's output can be a
+/// few columns narrower than the sensor's (4072 of 4080 on the S5KGN1), the raw frame's left part.
+priv const RAW_EXTRA_COLUMNS: u32 = 16
+/// Pictures for the screen that wait for a slow window; a newer one then takes the last one's place.
+priv const WAITING: u64 = 2
+
+/// What the two threads tell each other.
+struct Mail {
+    commands: Vec<omacam.backend.Command> = [],
+    events: Vec<omacam.backend.Event> = [],
+    lines: Vec<Line> = [],
+    view: omacam.backend.View = omacam.backend.View {},
+    stop: bool = false,
+}
+
+pub linear struct Camera {
+    priv mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    priv thread: std.sys.Thread<()>,
+    /// Rung for the thread.
+    priv asked: i32,
+    /// Rung for the window.
+    priv ready: i32,
+}
+
+/// The thread's side of it.
+struct Post {
+    mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    pool: std.sync.Shared<std.sync.Mutex<omacam.pool.Pool>>,
+    asked: i32,
+    ready: i32,
+    options: Options,
+    paths: Vec<str>,
+}
+
+/// The kernel that copies, once more: called by its C name it takes memory that isn't Blood's as
+/// addresses. `kept` is what keeps it in the program. Both are used in the same function, and have
+/// to be: a module of the program that has only the address of a C function calls it a variable,
+/// and a full LTO link that sees that one first loses the function.
+pub shareable extern service Turner {
+    priv fn from_c(src: std.ffi.CSize, src_len: std.ffi.CSize, dst: std.ffi.CSize, dst_len: std.ffi.CSize, w: [u32]) -> u32 = "omacam_turn"
+    priv fn from_list(src: [u8], dst: std.ffi.CSize, dst_len: std.ffi.CSize, w: [u32]) -> u32 = "omacam_turn"
+    @c_symbol("omacam_turn") priv fn kept() -> std.ffi.CFn<u64>
+}
+
+@c_fn("omacam_turn")
+pub fn turn(src: [u8], mut dst: [u32], w: [u32]) -> u32 {
+    let job = omacam.turn.Job {
+        size: omacam.backend.size(w[0], w[1]), stride: w[2], layout: omacam.backend.Layout.from_fourcc(w[3]) ?? .Xrgb8888,
+        rotation: w[4], mirror: w[5] != 0, part: omacam.turn.Part { x: w[6], y: w[7], w: w[8], h: w[9] },
+    }
+    if omacam.turn.copy(job, src, mut dst, w[10].to_u64()) { 1 } else { 0 }
+}
+
+/// Starts the thread. It looks for the cameras at once and says so with `Event.Cameras`. The slots
+/// it fills come from `pool`. `.None` when there is no thread to be had.
+pub fn start(options: Options, pool: std.sync.Shared<std.sync.Mutex<omacam.pool.Pool>>) -> Option<Camera> needs {
+    omacam.sys.Sys, omacam.dl.Dl, omacam.bridge.Bridge, Turner, std.sys.Threads, std.sys.Env,
+} {
+    let mail = std.sync.Shared.new_mutex(Mail {})
+    let asked = omacam.sys.event()
+    let ready = omacam.sys.event()
+    let post = Post { mail: mail.share(), pool: pool.share(), asked, ready, options, paths: library_paths() }
+    let settings = std.sys.Thread.Options { name: .Some("camera"), stack_bytes: .Some(262144) }
+    match std.sys.Thread.spawn(move post, settings, { move p => work(move p) }) {
+        .Ok(thread) => .Some(Camera { mail, thread, asked, ready }),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Post { mail: other, pool: slots, .. } = move arg
+            std.sync.Shared.release_mutex(move other)
+            std.sync.Shared.release_mutex(move slots)
+            std.sync.Shared.release_mutex(move mail)
+            let _ = omacam.sys.Sys.close(asked)
+            let _ = omacam.sys.Sys.close(ready)
+            .None
+        }
+    }
+}
+
+priv const LIBRARY: str = "lib/omacam/libomacam-camera.so"
+
+/// Where the bridge to libcamera may be: where the environment says, beside the program, or
+/// installed.
+priv fn library_paths() -> Vec<str> needs { omacam.sys.Sys, std.sys.Env } {
+    if std.sys.Env.var_non_empty("OMACAM_BRIDGE") is .Some(path) { return [path] }
+    let exe = omacam.sys.read_link(omacam.sys.AT_FDCWD, "/proc/self/exe")
+    let out: Vec<str> = []
+    let bin = exe.rfind("/bin/") ?? 0
+    if bin > 0 { out.push("${exe[0..bin]}/$LIBRARY") }
+    if !out.contains("/usr/$LIBRARY") { out.push("/usr/$LIBRARY") }
+    out
+}
+
+/// Readable when `take` has something.
+pub fn Camera.fd(c: Camera) -> i32 { c.ready }
+
+pub fn Camera.send(c: Camera, move command: omacam.backend.Command) needs { omacam.sys.Sys } {
+    let one: Option<omacam.backend.Command> = .Some(move command)
+    std.sync.Shared.with_mutex(c.mail, { mut m => if std.mem.replace(mut one, .None) is .Some(x) { m.commands.push(x) } })
+    omacam.sys.ring(c.asked)
+}
+
+/// How the frames that follow are wanted.
+pub fn Camera.look(c: Camera, view: omacam.backend.View) { std.sync.Shared.with_mutex(c.mail, { mut m => m.view = view }) }
+
+/// Moves the events there are to the end of `out`, and lines for the log to the end of `lines`.
+pub fn Camera.take(c: Camera, mut out: Vec<omacam.backend.Event>, mut lines: Vec<Line>) needs { omacam.sys.Sys } {
+    omacam.sys.hush(c.ready)
+    let (events, said) = std.sync.Shared.with_mutex(c.mail, { mut m => (std.mem.replace(mut m.events, []), std.mem.replace(mut m.lines, [])) })
+    for e in move events { out.push(e) }
+    for l in move said { lines.push(l) }
+}
+
+/// Stops the stream, lets go of the cameras and waits for the thread. What it had still to say is
+/// lost, and slots in it stay taken: the pool goes too.
+pub fn Camera.end(move c: Camera) needs { omacam.sys.Sys } {
+    std.sync.Shared.with_mutex(c.mail, { mut m => m.stop = true })
+    omacam.sys.ring(c.asked)
+    let Camera { mail, thread, asked, ready } = move c
+    thread.join()
+    std.sync.Shared.release_mutex(move mail)
+    let _ = omacam.sys.Sys.close(asked)
+    let _ = omacam.sys.Sys.close(ready)
+}
+
+priv fn work(move p: Post) needs { omacam.sys.Sys, omacam.dl.Dl, omacam.bridge.Bridge, Turner } {
+    if p.options.fake is .Some(f) { pretend(p, f) } else { serve(p) }
+    let Post { mail, pool, .. } = move p
+    std.sync.Shared.release_mutex(move mail)
+    std.sync.Shared.release_mutex(move pool)
+}
+
+priv fn Post.log(p: Post, level: Level, text: str) needs { omacam.sys.Sys } {
+    std.sync.Shared.with_mutex(p.mail, { mut m => m.lines.push(Line { level, text: text.clone() }) })
+    omacam.sys.ring(p.ready)
+}
+
+priv fn Post.say(p: Post, move event: omacam.backend.Event) needs { omacam.sys.Sys } {
+    let one: Option<omacam.backend.Event> = .Some(move event)
+    std.sync.Shared.with_mutex(p.mail, { mut m => if std.mem.replace(mut one, .None) is .Some(x) { m.events.push(x) } })
+    omacam.sys.ring(p.ready)
+}
+
+/// Sends a picture for the screen. When the window is behind, it takes the place of the last one
+/// that still waits, which is answered.
+priv fn Post.show(p: Post, move frame: omacam.backend.Frame) -> Option<omacam.backend.Frame> needs { omacam.sys.Sys } {
+    let generation = frame.generation
+    let one: Option<omacam.backend.Frame> = .Some(move frame)
+    let old: Option<omacam.backend.Event> = std.sync.Shared.with_mutex(p.mail, { mut m =>
+        let n = m.events.len()
+        let behind = n >= WAITING
+        for i in 1..=WAITING { if behind && !(m.events[n - i] is .Frame(f) && f.generation == generation) { behind = false } }
+        let last: Option<omacam.backend.Event> = if behind { m.events.try_pop() } else { .None }
+        if std.mem.replace(mut one, .None) is .Some(x) { m.events.push(.Frame(x)) }
+        last
+    })
+    omacam.sys.ring(p.ready)
+    if move old is .Some(.Frame(f)) { .Some(f) } else { .None }
+}
+
+/// The commands that came, and whether to end.
+priv fn Post.commands(p: Post) -> (Vec<omacam.backend.Command>, bool) needs { omacam.sys.Sys } {
+    omacam.sys.hush(p.asked)
+    std.sync.Shared.with_mutex(p.mail, { mut m => (std.mem.replace(mut m.commands, []), m.stop) })
+}
+
+/// Waits for either descriptor; -1 waits for ever.
+priv fn wait(a: i32, b: i32, ms: i32) -> bool needs { omacam.sys.Sys } {
+    let p: [omacam.sys.PollFd; 2] = [omacam.sys.PollFd { fd: a, events: omacam.sys.POLLIN, revents: 0 }, omacam.sys.PollFd { fd: b, events: omacam.sys.POLLIN, revents: 0 }]
+    (omacam.sys.Sys.poll(mut p, ms) catch { std.os.Errno { .. } => 1i32 }) != 0
+}
+
+// Pictures into slots.
+
+/// Memory with a picture in it: the camera's, or a list's.
+priv enum Source { Raw { at: u64, bytes: u64 }, List(Vec<u8>) }
+
+/// The part of the upright picture that `view` needs, grown to multiples of four, which the
+/// kernel likes.
+pub fn part(view: omacam.backend.View, up: omacam.backend.Size) -> omacam.turn.Part {
+    let x = down(view.left, up.width)
+    let y = down(view.top, up.height)
+    let right = grow(view.right, up.width)
+    let bottom = grow(view.bottom, up.height)
+    if right <= x || bottom <= y { return omacam.turn.Part { x: 0, y: 0, w: up.width, h: up.height } }
+    omacam.turn.Part { x, y, w: right - x, h: bottom - y }
+}
+priv fn down(at: f32, side: u32) -> u32 { (std.f64.clamp(at.to_f64(), 0.0, 1.0) * side.to_f64()).to_u32() & ~3u32 }
+priv fn grow(at: f32, side: u32) -> u32 { std.num.min((std.f64.ceil(std.f64.clamp(at.to_f64(), 0.0, 1.0) * side.to_f64()).to_u32() + 3) & ~3u32, side) }
+
+/// Copies a picture into a slot the way the window wants it. `.None` when no slot is free.
+priv fn Post.slot(p: Post, generation: u64, size: omacam.backend.Size, stride: u32, layout: omacam.backend.Layout, source: Source) -> Option<(u32, omacam.backend.Shown)> needs { omacam.sys.Sys, Turner } {
+    let view = std.sync.Shared.with_mutex(p.mail, { mut m => m.view })
+    if view.generation != generation { view = omacam.backend.View { generation } }
+    let up = omacam.turn.upright(size, view.rotation)
+    let part = part(view, up)
+    // Rows start at a cache line. The slot has room for the whole picture, so that it stays when
+    // the part changes; what isn't written costs nothing.
+    let row = (part.w + 15) & ~15u32
+    let room = ((up.width + 15) & ~15u32).to_u64() * up.height.to_u64() * 4
+    let .Some(slot) = omacam.pool.take(p.pool, room) else { return .None }
+    let words: [u32; 11] = [
+        size.width, size.height, stride, layout.fourcc(), view.rotation, if view.mirror { 1 } else { 0 },
+        part.x, part.y, part.w, part.h, row,
+    ]
+    let (to, room4) = (std.ffi.CSize.from_u64(slot.at), std.ffi.CSize.from_u64(slot.bytes / 4))
+    if Turner.kept().raw() == 0 { return .None }
+    let done = match source {
+        .Raw { at, bytes } => Turner.from_c(std.ffi.CSize.from_u64(at), std.ffi.CSize.from_u64(bytes), to, room4, words),
+        .List(px) => Turner.from_list(px, to, room4, words),
+    }
+    if done == 0 {
+        omacam.pool.drop(p.pool, slot.id)
+        return .None
+    }
+    .Some((slot.id, omacam.backend.Shown {
+        upright: up, x: part.x, y: part.y, width: part.w, height: part.h, stride: row, rotation: view.rotation, mirror: view.mirror,
+    }))
+}
+
+/// The bytes of a picture, copied.
+priv fn copied(at: u64, bytes: u64) -> Vec<u8> needs { omacam.sys.Sys } {
+    let out = Vec.zeroed_u8(bytes)
+    if bytes > 0 { let _ = omacam.sys.Sys.copy_from(mut out.view_of_mut(), at, bytes) }
+    out
+}
+
+/// Whoever gets a picture for the screen that nobody will look at.
+priv fn Post.forget(p: Post, move frame: omacam.backend.Frame) needs { omacam.sys.Sys } {
+    if frame.pixels is .Slot(id) { omacam.pool.drop(p.pool, id) }
+}
+
+// Made up cameras.
+
+priv fn pretend(p: Post, options: omacam.fake.Options) needs { omacam.sys.Sys, Turner } {
+    let fake = omacam.fake.Fake.new(options)
+    let out: Vec<omacam.backend.Event> = []
+    let still: u64 = 0 // the generation of the last still stream
+    p.say(.Cameras(fake.cameras()))
+    while true {
+        let due = fake.next_wake()
+        let now = omacam.sys.now_ns()
+        let ms: i32 = if due == 0 { -1 } else { std.num.clamp((due - now + 999_999) / 1_000_000, 0, 60_000).to_i32() }
+        let _ = omacam.sys.wait_for(p.asked, ms)
+        let (commands, end) = p.commands()
+        if end { return }
+        now = omacam.sys.now_ns()
+        for c in move commands {
+            if c is .Start { generation, stream, .. } && stream.purpose == .Still { still = generation }
+            let release = c is .Release
+            fake.handle(c, now, mut out)
+            if release { omacam.pool.clear(p.pool) }
+        }
+        fake.step(now, mut out)
+        let all = std.mem.replace(mut out, [])
+        for e in move all {
+            match move e {
+                .Frame(f) => {
+                    if f.generation == still { p.say(.Frame(f)) } else { p.pretend_frame(move f) }
+                }
+                other => p.say(move other),
+            }
+        }
+    }
+}
+
+priv fn Post.pretend_frame(p: Post, move f: omacam.backend.Frame) needs { omacam.sys.Sys, Turner } {
+    let px = std.mem.replace(mut f.pixels, .Nowhere)
+    let list: Vec<u8> = if move px is .Memory(v) { v } else { [] }
+    let .Some((id, shown)) = p.slot(f.generation, f.size, f.stride, f.layout, .List(list)) else { return }
+    f.pixels = .Slot(id)
+    f.shown = shown
+    if p.show(move f) is .Some(old) { p.forget(move old) }
+}
+
+// libcamera's cameras.
+
+/// A configured, running camera.
+priv struct Stream {
+    generation: u64 = 0,
+    camera: str = "",
+    size: omacam.backend.Size = omacam.backend.Size {},
+    stride: u32 = 0,
+    layout: omacam.backend.Layout = .Xrgb8888,
+    /// Every frame counts and is copied whole.
+    still: bool = false,
+    /// Buffers lent to the window.
+    lent: Vec<u32> = [],
+    /// Controls to put on the next request that goes back.
+    pending: Option<omacam.backend.Controls> = .None,
+    max_fps: Option<f64> = .None,
+    /// The raw stream beside the processed one, when the start asked for it and the camera gives
+    /// it: where its red sample sits.
+    raw: Option<(u8, u8)> = .None,
+    raw_size: omacam.backend.Size = omacam.backend.Size {},
+    raw_stride: u32 = 0,
+    /// For the raw frames' tuning file.
+    sensor_model: Option<str> = .None,
+}
+
+priv struct Server {
+    library: omacam.bridge.Library = omacam.bridge.new(),
+    /// Rung by libcamera's thread.
+    bell: i32 = -1,
+    /// The stream, while `live`.
+    live: bool = false,
+    stream: Stream = Stream {},
+    /// Commands that came while a stop waited for lent buffers.
+    deferred: Vec<omacam.backend.Command> = [],
+    /// The cameras last announced, and whether any list went out.
+    known: Vec<str> = [],
+    models: Vec<str> = [],
+    announced: bool = false,
+    /// It was said that there is no library.
+    complained: bool = false,
+    /// The operations for the request that goes back next.
+    scratch: Vec<u32> = [],
+}
+
+/// `Failed.step` of a size that needs a raw stream and got none.
+priv const NO_RAW_STREAM: str = "raw stream beside the processed one"
+priv const EINVAL: i32 = 22
+
+priv fn serve(p: Post) needs { omacam.sys.Sys, omacam.dl.Dl, omacam.bridge.Bridge, Turner } {
+    let s = Server { bell: omacam.sys.event() }
+    s.open(p) catch { omacam.bridge.Failed { why, .. } => {
+        p.log(.Warn, "libcamera didn't start; waiting for cameras error=\"$why\"")
+        if !s.library.is_loaded() {
+            s.complained = true
+            p.say(.Error { generation: .None, message: "No libcamera: $why" })
+        }
+    } }
+    s.announce(p)
+    while true {
+        if s.deferred.is_empty() {
+            // No cameras yet (the drivers load late in boot): look again every couple of seconds.
+            let idle = s.known.is_empty() && !s.live
+            if !wait(p.asked, s.bell, if idle { LOOK_AGAIN } else { -1 }) {
+                s.library.close()
+                // Why it doesn't has been said.
+                s.open(p) catch { omacam.bridge.Failed { .. } => {} }
+                s.announce(p)
+                continue
+            }
+        }
+        let (commands, end) = p.commands()
+        if end { break }
+        let all = std.mem.replace(mut s.deferred, [])
+        for c in move commands { all.push(c) }
+        for c in move all {
+            // A stop may have put some aside: the order stays.
+            if s.deferred.is_empty() { s.command(p, move c) } else { s.deferred.push(c) }
+        }
+        omacam.sys.hush(s.bell)
+        s.news(p)
+    }
+    s.stop(p)
+    s.library.close()
+    let _ = omacam.sys.Sys.close(s.bell)
+}
+
+priv fn Server.open(mut s: Server, p: Post) needs { omacam.sys.Sys, omacam.dl.Dl, omacam.bridge.Bridge } fails { omacam.bridge.Failed } {
+    let why = s.library.load(p.paths)
+    if !why.is_empty() { fail omacam.bridge.Failed { step: "camera manager", why } }
+    let code = s.library.open(s.bell)
+    if code != 0 { fail omacam.bridge.Failed { step: "camera manager", why: s.library.reason(code), memory: code == 12 } }
+}
+
+/// Sends the list of cameras when it differs from the last one sent.
+priv fn Server.announce(mut s: Server, p: Post) needs { omacam.sys.Sys, omacam.bridge.Bridge } {
+    let cameras = s.library.cameras()
+    let same = cameras.len() == s.known.len() && s.announced
+    for i in 0..cameras.len() { if same && cameras[i].id != s.known[i] { same = false } }
+    if same { return }
+    s.known.clear()
+    s.models.clear()
+    for c in cameras {
+        p.log(.Info, "camera controls camera=\"${c.id}\" caps=${capabilities(c.caps)}")
+        s.known.push(c.id.clone())
+        s.models.push(c.model.clone())
+    }
+    p.log(.Info, "cameras found count=${cameras.len()}")
+    s.announced = true
+    p.say(.Cameras(cameras))
+}
+
+/// What a camera can do, for the log.
+priv fn capabilities(c: omacam.backend.Caps) -> str {
+    let out: Vec<str> = []
+    if c.ev is .Some(r) { out.push("ev ${r.0}..${r.1}") }
+    if c.exposure_time is .Some(r) { out.push("exposure ${r.0}..${r.1} us") }
+    if c.gain is .Some(r) { out.push("gain ${r.0}..${r.1}") }
+    if c.manual_exposure { out.push("exposure by hand") }
+    if c.awb_modes { out.push("white balance presets") }
+    if c.color_temperature is .Some(r) { out.push("colour temperature ${r.0}..${r.1}") }
+    if c.color_gains is .Some(r) { out.push("colour gains ${r.0}..${r.1}") }
+    if c.lens_position is .Some(r) { out.push("lens ${r.0}..${r.1}") }
+    if c.ae_enable { out.push("AE lock") }
+    if c.ae_metering { out.push("spot metering") }
+    if c.af_pause { out.push("AF lock") }
+    if out.is_empty() { "none" } else { "\"${std.text.join(out, ", ")}\"" }
+}
+
+/// What libcamera's thread left.
+priv fn Server.news(mut s: Server, p: Post) needs { omacam.sys.Sys, omacam.bridge.Bridge, Turner } {
+    // A picture for the screen waits here until it is known that no newer one is there: then only
+    // the last is copied.
+    let waiting: Option<(u32, omacam.backend.FrameMeta)> = .None
+    while true {
+        match s.library.take() {
+            .Nothing => break,
+            .Added => s.announce(p),
+            .Removed(id) => {
+                p.log(.Warn, "camera removed camera=\"$id\"")
+                if s.live && s.stream.camera == id {
+                    waiting = .None
+                    s.stop(p)
+                }
+                s.announce(p)
+            }
+            .Frame { request, complete, picture, raw } => {
+                // Cancelled by a stop.
+                if !s.live || !complete { continue }
+                if !picture {
+                    s.requeue(p, request)
+                    continue
+                }
+                let meta = s.library.frame_meta()
+                if s.stream.still { s.still(p, request, meta, raw) } else {
+                    if waiting is .Some(older) { s.requeue(p, older.0) }
+                    waiting = .Some((request, meta))
+                }
+            }
+        }
+    }
+    if waiting is .Some(w) { s.show(p, w.0, w.1) }
+}
+
+priv fn Server.frame(s: Server, move pixels: omacam.backend.Pixels, shown: omacam.backend.Shown, meta: omacam.backend.FrameMeta, move raw: Option<omacam.backend.RawFrame>) -> omacam.backend.Frame {
+    let t = s.stream
+    omacam.backend.Frame { generation: t.generation, camera: t.camera.clone(), size: t.size, stride: t.stride, layout: t.layout, pixels, shown, meta, raw }
+}
+
+/// A picture for the screen.
+priv fn Server.show(mut s: Server, p: Post, request: u32, meta: omacam.backend.FrameMeta) needs { omacam.sys.Sys, omacam.bridge.Bridge, Turner } {
+    let at = s.library.memory(request, false)
+    if p.options.dmabuf {
+        if at.fd < 0 { return s.requeue(p, request) }
+        s.stream.lent.push(request)
+        let f = s.frame(.Dmabuf { fd: at.fd, offset: at.offset, buffer: request }, omacam.backend.Shown {}, meta, .None)
+        if p.show(move f) is .Some(old) && old.pixels is .Dmabuf { buffer, .. } { s.give_back(p, buffer) }
+        return
+    }
+    let t = s.stream
+    let bytes = std.num.min(t.stride.to_u64() * t.size.height.to_u64(), at.length.to_u64())
+    let got: Option<(u32, omacam.backend.Shown)> = if at.at == 0 { .None } else { p.slot(t.generation, t.size, t.stride, t.layout, .Raw { at: at.at, bytes }) }
+    s.requeue(p, request)
+    if got is .Some((id, shown)) {
+        if p.show(s.frame(.Slot(id), shown, meta, .None)) is .Some(old) { p.forget(move old) }
+    }
+}
+
+/// A frame of a still stream: whole, with its raw picture.
+priv fn Server.still(mut s: Server, p: Post, request: u32, meta: omacam.backend.FrameMeta, raw: bool) needs { omacam.sys.Sys, omacam.bridge.Bridge } {
+    let t = s.stream
+    let extra: Option<omacam.backend.RawFrame> = .None
+    if raw && t.raw is .Some(first_red) {
+        let isp = s.library.isp_meta(t.sensor_model)
+        let at = s.library.memory(request, true)
+        let bytes = std.num.min(t.raw_stride.to_u64() * t.raw_size.height.to_u64(), at.length.to_u64())
+        extra = .Some(omacam.backend.RawFrame { size: t.raw_size, stride: t.raw_stride, first_red, data: copied(at.at, bytes), isp })
+    }
+    let at = s.library.memory(request, false)
+    let bytes = std.num.min(t.stride.to_u64() * t.size.height.to_u64(), at.length.to_u64())
+    let px = copied(at.at, bytes)
+    s.requeue(p, request)
+    p.say(.Frame(s.frame(.Memory(px), omacam.backend.Shown {}, meta, extra)))
+}
+
+/// A request goes back to the camera, with the controls that wait.
+priv fn Server.requeue(mut s: Server, p: Post, request: u32) needs { omacam.sys.Sys, omacam.bridge.Bridge } {
+    s.scratch.clear()
+    if std.mem.replace(mut s.stream.pending, .None) is .Some(c) { omacam.bridge.operations(c, p.options.exposure_hints, mut s.scratch) }
+    let code = s.library.requeue(request, s.scratch)
+    if code != 0 { p.log(.Warn, "requeue failed error=\"${s.library.reason(code)}\"") }
+}
+
+/// The window is done with a lent buffer.
+priv fn Server.give_back(mut s: Server, p: Post, buffer: u32) needs { omacam.sys.Sys, omacam.bridge.Bridge } {
+    for i in 0..s.stream.lent.len() {
+        if s.stream.lent[i] == buffer {
+            let _ = s.stream.lent.swap_remove(i) ?? 0
+            s.requeue(p, buffer)
+            return
+        }
+    }
+}
+
+priv fn Server.command(mut s: Server, p: Post, move command: omacam.backend.Command) needs { omacam.sys.Sys, omacam.dl.Dl, omacam.bridge.Bridge } {
+    match move command {
+        .Start { generation, camera, stream, controls } => {
+            s.stop(p)
+            let began = omacam.sys.now_ms()
+            let note = s.start(p, generation, camera, stream, controls) catch { omacam.bridge.Failed { step, why, .. } => {
+                p.log(.Error, "camera didn't start generation=$generation camera=\"$camera\" step=\"$step\" error=\"$why\"")
+                p.say(.Error { generation: .Some(generation), message: "Camera didn't start ($step): $why" })
+                return
+            } }
+            let t = s.stream
+            p.log(.Info, "stream started generation=$generation camera=\"$camera\" size=${t.size.text()} stride=${t.stride} ms=${omacam.sys.now_ms() - began}")
+            p.say(.Started { generation, camera, size: t.size, stride: t.stride, layout: t.layout, max_fps: t.max_fps })
+            if !note.is_empty() { p.say(.Notice(note)) }
+        }
+        // One that is already gone (a camera that went away) is said to be stopped too, so the app
+        // doesn't wait for it.
+        .Stop { generation } => if s.live && s.stream.generation == generation { s.stop(p) } else { p.say(.Stopped { generation }) },
+        .SetControls { generation, controls } => if s.live && s.stream.generation == generation {
+            // Two changes before the next request both apply.
+            s.stream.pending = .Some(if s.stream.pending is .Some(older) { older.merged(controls) } else { controls })
+        },
+        .Release => {
+            s.stop(p)
+            if s.library.is_open() {
+                s.library.close()
+                p.log(.Info, "camera manager released")
+            }
+            omacam.pool.clear(p.pool)
+        }
+        .GiveBack { generation, buffer } => if s.live && s.stream.generation == generation { s.give_back(p, buffer) },
+    }
+}
+
+/// Stops the stream, if there is one, and says so.
+priv fn Server.stop(mut s: Server, p: Post) needs { omacam.sys.Sys, omacam.bridge.Bridge } {
+    if !s.live { return }
+    // The window gets a moment to hand back lent buffers: they are closed with the camera.
+    let until = omacam.sys.now_ms() + LENT_WAIT
+    while !s.stream.lent.is_empty() {
+        let left = until - omacam.sys.now_ms()
+        if left <= 0 || !omacam.sys.wait_for(p.asked, left.to_i32()) { break }
+        let (commands, end) = p.commands()
+        for c in move commands {
+            if c is .GiveBack { generation, buffer } && generation == s.stream.generation {
+                for i in 0..s.stream.lent.len() { if i < s.stream.lent.len() && s.stream.lent[i] == buffer { let _ = s.stream.lent.swap_remove(i) ?? 0 } }
+            } else { s.deferred.push(c) }
+        }
+        if end { break }
+    }
+    if !s.stream.lent.is_empty() { p.log(.Warn, "stopping with buffers still lent count=${s.stream.lent.len()}") }
+    let code = s.library.stop()
+    if code != 0 { p.log(.Warn, "stop failed error=\"${s.library.reason(code)}\"") }
+    s.live = false
+    p.say(.Stopped { generation: s.stream.generation })
+    s.stream = Stream {}
+}
+
+/// Starts a stream, trying again when memory runs short: once more after letting go of libcamera,
+/// then with one buffer, then at each smaller size. A still stream also goes on to the next after
+/// other errors. Answers a note for the user when it had to settle for less.
+priv fn Server.start(mut s: Server, p: Post, generation: u64, camera: str, request: omacam.backend.StreamRequest, controls: omacam.backend.Controls) -> str needs { omacam.sys.Sys, omacam.dl.Dl, omacam.bridge.Bridge } fails { omacam.bridge.Failed } {
+    let attempts: Vec<(Option<omacam.backend.Size>, u32)> = [(request.size, request.buffers), (request.size, request.buffers)]
+    if request.buffers > 1 { attempts.push((request.size, 1)) }
+    for f in request.fallbacks { attempts.push((.Some(f), std.num.min(request.buffers, 2))) }
+    let last = omacam.bridge.Failed { step: "", why: "" }
+    // A size that had no raw stream it needs isn't tried again.
+    let raw_missing = false
+    let no_raw_at: Option<omacam.backend.Size> = .None
+    for i in 0..attempts.len() {
+        let (size, buffers) = attempts[i]
+        if raw_missing && no_raw_at == size { continue }
+        if i > 0 { p.log(.Warn, "retrying the start generation=$generation camera=\"$camera\" size=${named(size)} buffers=$buffers") }
+        let ok = true
+        s.begin(p, generation, camera, size, buffers, request, controls) catch { omacam.bridge.Failed { step, why, memory } => {
+            ok = false
+            last = omacam.bridge.Failed { step, why, memory }
+        } }
+        if ok {
+            if size == request.size { return "" }
+            let got = s.stream.size.text()
+            return if raw_missing { "The camera gives no raw frames in the full mode: used $got instead" } else { "Not enough camera memory for the full mode: used $got instead" }
+        }
+        let _ = s.library.stop()
+        p.log(.Warn, "start failed generation=$generation camera=\"$camera\" step=\"${last.step}\" error=\"${last.why}\" attempt=${i + 1}")
+        if last.step == NO_RAW_STREAM {
+            raw_missing = true
+            no_raw_at = size
+        }
+        // Let go of everything libcamera holds, then try again.
+        if i == 0 && last.memory { s.library.close() }
+        if !last.memory && request.purpose != .Still { break }
+    }
+    fail move last
+}
+
+priv fn named(size: Option<omacam.backend.Size>) -> str { if size is .Some(s) { s.text() } else { "default" } }
+
+priv fn Server.begin(mut s: Server, p: Post, generation: u64, camera: str, size: Option<omacam.backend.Size>, buffers: u32, request: omacam.backend.StreamRequest, controls: omacam.backend.Controls) needs { omacam.sys.Sys, omacam.dl.Dl, omacam.bridge.Bridge } fails { omacam.bridge.Failed } {
+    s.open(p)?
+    let still = request.purpose == .Still
+    // A raw stream beside the processed one, where the camera gives one at the processed frame's
+    // size in a format the raw merge reads; otherwise the processed stream alone. A size that needs
+    // its raw frame (`raw_required`) is given up when there is none; the smaller sizes after it are
+    // plain stills.
+    let raw_only = request.raw_required && size == request.size
+    let raw = request.raw && (!request.raw_required || raw_only)
+    let got = omacam.bridge.Proposal {}
+    while true {
+        let refused = false
+        got = s.library.configure(camera, size, std.num.max(buffers, 1), raw, still || !p.options.dmabuf) catch { omacam.bridge.Failed { step, why, memory } => {
+            // No configuration at all with a raw stream: without one, then.
+            if !raw || step != "generate configuration" { fail omacam.bridge.Failed { step, why, memory } }
+            refused = true
+            omacam.bridge.Proposal {}
+        } }
+        if !refused {
+            p.log(.Info, "configuration validated generation=$generation camera=\"$camera\" purpose=${if still { "Still" } else { "Preview" }} asked=${named(size)} buffers=$buffers raw=$raw status=${status(got.status)} config=\"${got.text}\"")
+        }
+        if !raw || !refused && got.status < 2 && fits(got) { break }
+        if raw_only { fail omacam.bridge.Failed { step: NO_RAW_STREAM, why: "no raw stream beside this mode" } }
+        if !refused { p.log(.Warn, "no raw stream to match the processed one: bursts merge the processed frames generation=$generation camera=\"$camera\"") }
+        raw = false
+    }
+    if got.status >= 2 { fail omacam.bridge.Failed { step: "validate", why: s.library.reason(EINVAL) } }
+    let known: Option<omacam.backend.Layout> = if got.modifier { .None } else { omacam.backend.Layout.from_fourcc(got.fourcc) }
+    let .Some(layout) = known else { fail omacam.bridge.Failed { step: "format", why: "unsupported pixel format 0x${std.text.fmt_hex_u64(got.fourcc.to_u64(), 1)}" } }
+
+    let operations: Vec<u32> = []
+    omacam.bridge.operations(controls, p.options.exposure_hints, mut operations)
+    // Start where the lens was: the preview's focus, a still's or the preview's after one.
+    // Continuous focus takes over from the first request that goes back.
+    let by_hand = controls.settings is .Some(e) && e.lens is .Some(_)
+    let held = controls.lens_position is .Some(_) && !by_hand
+    if held && controls.lens_position is .Some(at) { omacam.bridge.hold_lens(at, mut operations) }
+    let run = s.library.run(operations)?
+    p.log(.Info, "frame rate generation=$generation camera=\"$camera\" max_fps=${if run.max_fps is .Some(f) { "$f" } else { "none" }}")
+    let mib = run.buffers.to_f64() * got.frame_bytes.to_f64() / 1048576.0
+    p.log(.Info, "buffers allocated generation=$generation count=${run.buffers} asked=${got.buffers} frame_bytes=${got.frame_bytes} total_mib=${std.text.fmt_f64_fixed(mib, 1)}")
+    if run.idle > 0 {
+        p.log(.Warn, "queueing requests failed generation=$generation count=${run.idle}")
+        if run.idle >= run.buffers { fail omacam.bridge.Failed { step: "queue requests", why: "no request could be queued" } }
+    }
+    let model: Option<str> = .None
+    for i in 0..s.known.len() { if s.known[i] == camera && !s.models[i].is_empty() { model = .Some(s.models[i].clone()) } }
+    s.stream = Stream {
+        generation, camera: camera.clone(), size: got.size, stride: got.stride, layout, still,
+        pending: if held && controls.af_continuous { .Some(omacam.backend.Controls { af_continuous: true }) } else { .None },
+        max_fps: run.max_fps, raw: if raw { got.first_red } else { .None }, raw_size: got.raw_size, raw_stride: got.raw_stride, sensor_model: model,
+    }
+    s.live = true
+}
+
+priv fn status(s: u32) -> str { match s { 0 => "Valid", 1 => "Adjusted", _ => "Invalid" } }
+
+/// The proposal has a raw stream at the processed one's size, in a format the merge reads.
+priv fn fits(got: omacam.bridge.Proposal) -> bool {
+    got.first_red is .Some(_) && got.raw_size.height == got.size.height && got.raw_size.width >= got.size.width && got.raw_size.width <= got.size.width + RAW_EXTRA_COLUMNS
+}
+
+// `omacam --list`.
+
+/// The cameras and what the lens table makes of them, a line for each.
+pub fn describe(cameras: [omacam.backend.CameraInfo], spec: omacam.lens.TableSpec) -> str {
+    let table = spec.resolve(cameras)
+    let out: Vec<str> = []
+    for c in cameras {
+        if table.index_of(c.id) is .Some(i) {
+            let l = table.lenses[i]
+            let role = match l.role { .Ultrawide => "ultrawide ", .Main => "main      ", .Tele => "tele      ", .Front => "front     " }
+            out.push("$role ${right(std.text.fmt_f64_fixed(l.zoom, 2), 5)}x  rotation ${right("${l.rotation}", 3)} (turned ${right("${l.upright_clockwise()}", 3)} clockwise)  ${c.id}  (${c.model})\n")
+        } else {
+            out.push("unused             rotation ${right("${c.rotation}", 3)}  ${c.id}  (${c.model})\n")
+        }
+    }
+    std.text.join(out, "")
+}
+
+/// At the right of `width` columns.
+priv fn right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out = " $out" }
+    out
+}

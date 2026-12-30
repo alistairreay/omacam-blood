@@ -1,0 +1,127 @@
+namespace omacam.bridge
+
+/// The words of a camera: no property, no control.
+priv fn nothing() -> Vec<u32> { Vec.filled(112, 0) }
+priv fn property(mut w: Vec<u32>, slot: u64, words: [u32]) {
+    w[slot * SLOT] = words.len().to_u32()
+    for i in 0..words.len() { w[slot * SLOT + 1 + i] = words[i] }
+}
+priv fn control(mut w: Vec<u32>, key: u32, kind: u32, lo: u32, hi: u32) {
+    w[place(key)] = kind
+    w[place(key) + 1] = lo
+    w[place(key) + 2] = hi
+}
+
+test "a camera without properties" {
+    let c = camera("id", "model", nothing())
+    assert c.location == .External && c.rotation == 0 && c.crop_maximum is .None && !c.autofocus && !c.af_windows
+    assert c.caps == omacam.backend.Caps {}
+}
+
+test "place, rotation and the coordinates of windows" {
+    let w = nothing()
+    property(mut w, 0, [0])
+    property(mut w, 1, [bits(-90)])
+    // The sensor's active area counts from its own origin.
+    property(mut w, 3, [8, 16, 4080, 3072])
+    let c = camera("id", "model", w)
+    assert c.location == .Front && c.rotation == 270
+    assert c.crop_maximum == .Some(omacam.backend.Rect { x: 0, y: 0, width: 4080, height: 3072 })
+    property(mut w, 0, [1])
+    property(mut w, 2, [bits(-4), 2, 4000, 3000])
+    let d = camera("id", "model", w)
+    assert d.location == .Back && d.crop_maximum == .Some(omacam.backend.Rect { x: -4, y: 2, width: 4000, height: 3000 })
+}
+
+test "what a camera can do" {
+    let w = nothing()
+    control(mut w, EXPOSURE_TIME, 2, 50, 200_000)
+    control(mut w, EXPOSURE_VALUE, 3, std.f32.to_bits(-4.0), std.f32.to_bits(4.0))
+    // A range the wrong way round is none.
+    control(mut w, ANALOGUE_GAIN, 3, std.f32.to_bits(4.0), std.f32.to_bits(1.0))
+    // No use without the switch, and no lens without autofocus.
+    control(mut w, COLOUR_TEMPERATURE, 2, 2000, 8000)
+    control(mut w, LENS_POSITION, 3, std.f32.to_bits(0.0), std.f32.to_bits(10.0))
+    let a = caps(w)
+    assert a.exposure_time == .Some((50, 200_000)) && a.ev == .Some((-4.0, 4.0)) && a.gain is .None
+    assert a.color_temperature is .None && a.lens_position is .None && !a.manual_exposure && !a.ae_metering
+    control(mut w, AWB_ENABLE, 1, 0, 0)
+    control(mut w, AF_MODE, 2, 0, 2)
+    control(mut w, AE_ENABLE, 1, 0, 0)
+    control(mut w, AE_METERING_MODE, 2, 0, 3)
+    let b = caps(w)
+    assert b.color_temperature == .Some((2000, 8000)) && b.lens_position == .Some((0.0, 10.0)) && b.manual_exposure && b.ae_enable
+    // Spot metering needs the window too.
+    assert !b.ae_metering
+    control(mut w, AF_WINDOWS, 1, 0, 0)
+    assert caps(w).ae_metering && camera("id", "model", w).af_windows
+}
+
+priv fn list(c: omacam.backend.Controls, hints: bool = false) -> Vec<u32> {
+    let out: Vec<u32> = []
+    operations(c, hints, mut out)
+    out
+}
+
+test "nothing to say" {
+    assert list(omacam.backend.Controls {}).is_empty()
+    // Hints only on request.
+    let c = omacam.backend.Controls { exposure_us: .Some(100), analog_gain: .Some(2.0), color_gains: .Some((1.0, 2.0)), lens_position: .Some(1.0) }
+    assert list(c).is_empty()
+    assert list(c, true) == [EXPOSURE_TIME, 1, 100, ANALOGUE_GAIN, 1, 0x4000_0000]
+}
+
+test "all automatic" {
+    assert list(omacam.backend.Controls { settings: .Some(omacam.backend.ExposureSettings {}) }) == [
+        EXPOSURE_VALUE, 1, 0, EXPOSURE_TIME_MODE, 1, 0, ANALOGUE_GAIN_MODE, 1, 0, AE_ENABLE, 1, 1, AE_METERING_MODE, 1, 2,
+        AWB_ENABLE, 1, 1, AWB_MODE, 1, 0, AF_PAUSE, 1, 2,
+    ]
+}
+
+test "all by hand" {
+    let s = omacam.backend.ExposureSettings { shutter: .Some(10_000), gain: .Some(2.0), white_balance: .Some(.Gains(1.0, 2.0)), lens: .Some(1.0), spot: true }
+    assert list(omacam.backend.Controls { settings: .Some(s) }) == [
+        EXPOSURE_VALUE, 1, 0, EXPOSURE_TIME_MODE, 1, 1, EXPOSURE_TIME, 1, 10_000, ANALOGUE_GAIN_MODE, 1, 1, ANALOGUE_GAIN, 1, 0x4000_0000,
+        AE_ENABLE, 1, 0, AE_METERING_MODE, 1, 1, AWB_ENABLE, 1, 0, COLOUR_GAINS, 2, 0x3f80_0000, 0x4000_0000, AF_MODE, 1, 0, LENS_POSITION, 1, 0x3f80_0000,
+    ]
+}
+
+test "a lock sends no modes" {
+    let s = omacam.backend.ExposureSettings { ae_hold: true, af_hold: true, white_balance: .Some(.Kelvin(5000)) }
+    assert list(omacam.backend.Controls { settings: .Some(s) }) == [
+        EXPOSURE_VALUE, 1, 0, AE_ENABLE, 1, 0, AE_METERING_MODE, 1, 2, AWB_ENABLE, 1, 0, COLOUR_TEMPERATURE, 1, 5000, AF_PAUSE, 1, 0,
+    ]
+}
+
+test "windows, a tap and a frame rate" {
+    let w = omacam.backend.Rect { x: -1, y: 2, width: 3, height: 4 }
+    assert list(omacam.backend.Controls { af_window: .Some(w), frame_duration_us: .Some(33_333) }) == [
+        AF_MODE, 1, 2, AF_METERING, 1, 1, AF_WINDOWS, 4, 0xffff_ffff, 2, 3, 4, FRAME_DURATION_LIMITS, 2, 33_333, 33_333,
+    ]
+    assert list(omacam.backend.Controls { focus: .Some(omacam.backend.FocusRequest { window: .Some(w) }) }) == [
+        AF_MODE, 1, 1, AF_METERING, 1, 1, AF_WINDOWS, 4, 0xffff_ffff, 2, 3, 4, AF_TRIGGER, 1, 0,
+    ]
+    assert list(omacam.backend.Controls { focus: .Some(omacam.backend.FocusRequest {}), af_continuous: true }) == [AF_MODE, 1, 2, AF_MODE, 1, 1, AF_TRIGGER, 1, 0]
+}
+
+priv fn word(key: u64) -> u64 { 8 + key * SLOT }
+
+test "metadata" {
+    let l = new()
+    l.words = Vec.filled(256, 0)
+    assert l.frame_meta() == omacam.backend.FrameMeta {}
+    l.words[4] = 7
+    l.words[word(0)] = 2
+    l.words[word(0) + 1] = 0xffff_ffff
+    l.words[word(0) + 2] = 1
+    l.words[word(5)] = 1
+    l.words[word(5) + 1] = 2
+    l.words[word(7)] = 1
+    l.words[word(7) + 1] = 1
+    l.words[word(8)] = 4
+    for i in 0u64..4u64 { l.words[word(8) + 1 + i] = 64 + 2 * i.to_u32() }
+    let m = l.frame_meta()
+    assert m.sequence == 7 && m.timestamp_ns == 0x1_ffff_ffff && m.af_state == .Some(.Focused) && m.ae_state == .Some(.Searching)
+    let isp = l.isp_meta(.Some("s5kgn1"))
+    assert isp.black_level == .Some(67.0) && isp.color_matrix is .None && isp.sensor_model == .Some("s5kgn1")
+}

@@ -1,0 +1,71 @@
+/// The control socket: other programs (a volume key's binding, say) send commands to the camera
+/// that runs, one a line. `omacam --remote shutter` is one of them.
+namespace omacam.remote
+
+pub fn path(runtime: str) -> str { "$runtime/omacam/control" }
+
+pub struct Remote {
+    pub fd: i32 = -1,
+    /// Who is connected, and what came of a line.
+    pub clients: Vec<(i32, str)> = [],
+}
+
+/// The most that may be connected at once, and the longest line.
+pub const CLIENTS: u64 = 4
+priv const LONGEST: u64 = 4096
+
+/// Listens at the path; whoever listened there before no longer does.
+pub fn open(path: str, log: omacam.log.Log) -> Remote needs { omacam.sys.Sys } {
+    let r = Remote {}
+    let _ = omacam.sys.make_dirs(omacam.sys.parent(path))
+    let _ = omacam.sys.remove_file(path)
+    let code: i32 = 0
+    if omacam.sys.unix_address(path) is .Some(a) {
+        let fd = omacam.sys.Sys.socket(1, omacam.sys.SOCK_STREAM | omacam.sys.O_CLOEXEC | omacam.sys.O_NONBLOCK, 0) catch { std.os.Errno { .. } => -1i32 }
+        let _ = omacam.sys.Sys.bind_unix(fd, a.0, a.1) catch { std.os.Errno { code: c } => { code = c; 0i32 } }
+        if code == 0 { let _ = omacam.sys.Sys.listen(fd, 4) catch { std.os.Errno { code: c } => { code = c; 0i32 } } }
+        if code == 0 { r.fd = fd } else if fd >= 0 { let _ = omacam.sys.Sys.close(fd) }
+    } else { code = 36 }
+    if code != 0 { log.warn("no control socket path=$path error=${omacam.files.problem(code)}") }
+    r
+}
+
+/// Call when `fd` is readable.
+pub fn Remote.accept(mut r: Remote) needs { omacam.sys.Sys } {
+    let zero = std.ffi.CSize.from_u64(0)
+    let fd = omacam.sys.Sys.accept4(r.fd, zero, zero, omacam.sys.O_CLOEXEC | omacam.sys.O_NONBLOCK) catch { std.os.Errno { .. } => return }
+    if r.clients.len() >= CLIENTS { let _ = omacam.sys.Sys.close(fd) } else { r.clients.push((fd, "")) }
+}
+
+/// Call when a client's descriptor is readable. Answers the lines that are whole.
+pub fn Remote.receive(mut r: Remote, fd: i32) -> Vec<str> needs { omacam.sys.Sys } {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < r.clients.len() && r.clients[i].0 != fd { i += 1 }
+    if i == r.clients.len() { return out }
+    let data = std.bytes.Bytes.new()
+    let over = omacam.sys.drain(fd, mut data) == 0
+    let text = "${r.clients[i].1}${std.text.from_utf8_lossy(data.view_of())}"
+    let lines = text.split("\n")
+    for n in 0..lines.len() {
+        let l = lines[n].trim()
+        if (n + 1 < lines.len() || over) && !l.is_empty() { out.push(l.clone()) }
+    }
+    r.clients[i].1 = lines[lines.len() - 1].clone()
+    if over || r.clients[i].1.len() > LONGEST {
+        let _ = omacam.sys.Sys.close(fd)
+        let _ = r.clients.try_remove(i)
+    }
+    out
+}
+
+/// Sends one command; what went wrong, or nothing.
+pub fn send(path: str, command: str) -> str needs { omacam.sys.Sys } {
+    let .Some(a) = omacam.sys.unix_address(path) else { return omacam.files.problem(36) }
+    let fd = omacam.sys.Sys.socket(1, omacam.sys.SOCK_STREAM | omacam.sys.O_CLOEXEC, 0) catch { std.os.Errno { code } => return omacam.files.problem(code) }
+    let code: i32 = 0
+    let _ = omacam.sys.Sys.connect_unix(fd, a.0, a.1) catch { std.os.Errno { code: c } => { code = c; 0i32 } }
+    if code == 0 { let _ = omacam.sys.Sys.send(fd, "$command\n", 0x4000) catch { std.os.Errno { code: c } => { code = c; 0i64 } } }
+    let _ = omacam.sys.Sys.close(fd)
+    if code == 0 { "" } else { omacam.files.problem(code) }
+}

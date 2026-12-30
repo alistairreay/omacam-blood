@@ -127,7 +127,7 @@ pub fn App.pointer_move(mut a: App, id: i32, x: f64, y: f64) {
             a.press.drags = true
             a.press.base = a.scroll + (y - p.y0)
         }
-        if a.narrow() && p.y0 < a.sheet_at.1 - a.pulled + HEAD { a.pulled = std.f64.max(y - p.y0, 0.0); a.dirty = true; return }
+        if a.narrow() && p.y0 < a.sheet_at.1 + HEAD { a.pulled = std.f64.max(y - p.y0, 0.0); a.dirty = true; return }
         let to = a.press.base - (y - p.y0)
         a.scroll = std.num.clamp(to, 0.0, a.most_scroll())
         // Beyond the top, or by its head: the sheet itself comes down.
@@ -439,3 +439,7 @@ pub fn App.set_preedit(mut a: App, text: str, cursor: i32) {
 
 /// Whether text is being typed.
 pub fn App.typing(a: App) -> bool { a.editing }
+
+/// The text that is being typed, for an input method: with the cursor and the other end of the
+/// selection.
+pub fn App.typed(a: App) -> (str, u64, u64) { if a.editing { (a.folder.text.clone(), a.folder.cursor, a.folder.anchor) } else { ("", 0, 0) } }

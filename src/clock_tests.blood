@@ -1,0 +1,24 @@
+namespace omacam.clock
+
+test "days and dates" {
+    assert days(1970, 1, 1) == 0
+    assert days(2000, 3, 1) == 11017
+    assert days(2026, 12, 30) == 20817
+    for d in 19000i64..21000i64 {
+        let (y, m, k) = date(d)
+        assert days(y, m, k) == d
+    }
+    assert date(20817) == (2026, 12, 30)
+    assert date(19782) == (2024, 2, 29)
+}
+
+test "how files and tags write a moment" {
+    let m = Moment { local: omacam.sys.Local { second: 1, minute: 5, hour: 7, day: 3, month: 8, year: 2026 }, ms: 42, ahead: 120 }
+    assert m.stamp() == "20260903_070501"
+    assert m.exif() == "2026:09:03 07:05:01"
+    assert m.iso() == "2026-09-03T07:05:01+02:00"
+    assert m.fraction() == "042"
+    m.ahead = -210
+    assert m.zone() == "-03:30"
+    assert utc(1_700_000_000_500) == ("2023:11:14", 22, 13, 20.5)
+}

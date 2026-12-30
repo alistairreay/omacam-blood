@@ -1,0 +1,62 @@
+/// The place in a file that is written by hand.
+namespace omacam.mp4
+
+priv fn boxed(kind: str, body: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let n = 8 + body.len()
+    for s in [24u64, 16, 8, 0] { b.push_byte((n >> s & 0xff).to_u8()) }
+    b.push_str(kind)
+    b.push_bytes(body)
+    b
+}
+
+priv fn slurp(path: str) -> std.bytes.Bytes needs { omacam.sys.Sys } {
+    let b = std.bytes.Bytes.new()
+    let _ = omacam.sys.read_path(path, mut b)
+    b
+}
+
+test "places read as phones write them" {
+    let nan: f64 = std.f64.NAN
+    assert iso6709(Place { latitude: 51.4779, longitude: -0.0015, altitude: .Some(46.0) }) == .Some("+51.4779-000.0015+46.0/")
+    assert iso6709(Place { latitude: 0.0, longitude: 0.0, altitude: .None }) == .Some("+00.0000+000.0000/")
+    assert iso6709(Place { latitude: -33.8567844, longitude: 151.2152967, altitude: .Some(-3.25) }) == .Some("-33.8568+151.2153-3.2/")
+    assert iso6709(Place { latitude: 1.00005, longitude: 2.00015, altitude: .Some(0.05) }) == .Some("+01.0001+002.0002+0.1/")
+    assert iso6709(Place { latitude: nan, longitude: 0.0, altitude: .None }) == .None
+    assert iso6709(Place { latitude: 91.0, longitude: 0.0, altitude: .None }) == .None
+}
+
+test "the place goes into a moov at the end, and an early one is left alone" {
+    provide { omacam.sys.Sys } {
+        let path = "/tmp/omacam-place-${omacam.sys.Sys.getpid()}.mp4"
+        let zero = Place { latitude: 0.0, longitude: 0.0, altitude: .None }
+        let seven: [u8; 20] = [7; 20]
+        let none: [u8; 12] = [0; 12]
+        let head = boxed("ftyp", "isom")
+        let media = boxed("mdat", seven)
+        let movie = boxed("moov", boxed("mvhd", none).view_of())
+        let file = std.bytes.Bytes.new()
+        file.push_bytes(head.view_of())
+        file.push_bytes(media.view_of())
+        let before = file.len()
+        file.push_bytes(movie.view_of())
+        assert omacam.sys.replace_file(path, file.view_of())
+        assert add_place(path, zero) == ""
+        let out = slurp(path)
+        let size: u64 = 0
+        for i in 0..4 { size = size << 8 | out.byte(before + i).to_u64() }
+        assert before + size == out.len()
+        let end = "+00.0000+000.0000/"
+        assert std.text.from_utf8_lossy(out.view_of()[out.len() - end.len()..out.len()]) == end
+        assert std.slice.eq(out.view_of()[0..before], file.view_of()[0..before])
+        // A moov before the media: moving the end would not be enough.
+        let early = std.bytes.Bytes.new()
+        early.push_bytes(head.view_of())
+        early.push_bytes(movie.view_of())
+        early.push_bytes(media.view_of())
+        assert omacam.sys.replace_file(path, early.view_of())
+        assert add_place(path, zero) != ""
+        assert std.slice.eq(slurp(path).view_of(), early.view_of())
+        let _ = omacam.sys.remove_file(path)
+    }
+}

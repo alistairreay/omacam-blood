@@ -1,0 +1,70 @@
+/// Looks at pictures in the slots of `omacam.pool`: how bright they are, and smaller copies.
+/// The slots are memory that the compositor shares, so a function of this program is called by its
+/// C name and gets them as slices.
+namespace omacam.eye
+
+/// `kept` is what keeps the function in the program; see `omacam.camera.Turner`.
+pub shareable extern service Eye {
+    priv fn seen(src: std.ffi.CSize, src_len: std.ffi.CSize, mut dst: [u32], w: [u32]) -> u32 = "omacam_look"
+    @c_symbol("omacam_look") priv fn kept() -> std.ffi.CFn<u64>
+}
+
+priv const REGION: u32 = 0
+priv const MEAN: u32 = 1
+priv const HISTOGRAM: u32 = 2
+priv const SMALLER: u32 = 3
+
+@c_fn("omacam_look")
+pub fn look(src: [u32], mut dst: [u32], w: [u32]) -> u32 {
+    let s = omacam.backend.Shown { upright: omacam.backend.size(w[1], w[2]), x: w[3], y: w[4], width: w[5], height: w[6], stride: w[7] }
+    match w[0] {
+        REGION => std.f32.to_bits(omacam.finder.region_luma(src, s, std.f32.from_bits(w[8]).to_f64(), std.f32.from_bits(w[9]).to_f64(), 0.04).to_f32()),
+        MEAN => match omacam.finder.mean_luma(src, s) { .Some(l) => std.f32.to_bits(l.to_f32()), .None => std.f32.to_bits(-1.0) },
+        HISTOGRAM => {
+            let bins = omacam.finder.histogram(src, s)
+            for i in 0..std.num.min(bins.len(), dst.len()) { dst[i] = std.f32.to_bits(bins[i]) }
+            0
+        },
+        _ => {
+            omacam.finder.smaller(src, s, (std.f32.from_bits(w[8]).to_f64(), std.f32.from_bits(w[9]).to_f64(), std.f32.from_bits(w[10]).to_f64(), std.f32.from_bits(w[11]).to_f64()), mut dst, w[12], w[13])
+            0
+        },
+    }
+}
+
+priv fn bits(v: f64) -> u32 { std.f32.to_bits(v.to_f32()) }
+
+priv fn ask(at: omacam.pool.Slot, s: omacam.backend.Shown, mut dst: [u32], op: u32, more: [u32; 6]) -> u32 needs { Eye } {
+    if Eye.kept().raw() == 0 { return 0 }
+    let words: [u32; 14] = [op, s.upright.width, s.upright.height, s.x, s.y, s.width, s.height, s.stride, more[0], more[1], more[2], more[3], more[4], more[5]]
+    let count = std.num.min(at.bytes / 4, s.stride.to_u64() * s.height.to_u64())
+    Eye.seen(std.ffi.CSize.from_u64(at.at), std.ffi.CSize.from_u64(count), mut dst, words)
+}
+
+/// How bright the picture is around a point of the upright frame (0 to 1): 0 to 255.
+pub fn around(at: omacam.pool.Slot, s: omacam.backend.Shown, x: f64, y: f64) -> f64 needs { Eye } {
+    let none: [u32; 1] = [0]
+    std.f32.from_bits(ask(at, s, mut none, REGION, [bits(x), bits(y), 0, 0, 0, 0])).to_f64()
+}
+
+/// How bright all of it is.
+pub fn mean(at: omacam.pool.Slot, s: omacam.backend.Shown) -> Option<f64> needs { Eye } {
+    let none: [u32; 1] = [0]
+    let l = std.f32.from_bits(ask(at, s, mut none, MEAN, [0; 6])).to_f64()
+    if l < 0.0 { .None } else { .Some(l) }
+}
+
+pub fn histogram(at: omacam.pool.Slot, s: omacam.backend.Shown) -> Vec<f32> needs { Eye } {
+    let words: [u32; 32] = [0; 32]
+    let _ = ask(at, s, mut words, HISTOGRAM, [0; 6])
+    let out: Vec<f32> = []
+    for v in words { out.push(std.f32.from_bits(v)) }
+    out
+}
+
+/// `w` by `h` pixels of a part of the slot, given in its own pixels: opaque colours.
+pub fn smaller(at: omacam.pool.Slot, s: omacam.backend.Shown, left: f64, top: f64, wide: f64, high: f64, w: u32, h: u32) -> Vec<u32> needs { Eye } {
+    let out: Vec<u32> = Vec.filled(w.to_u64() * h.to_u64(), 0xff000000)
+    let _ = ask(at, s, mut out.view_of_mut(), SMALLER, [bits(left), bits(top), bits(wide), bits(high), w, h])
+    out
+}

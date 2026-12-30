@@ -141,3 +141,16 @@ test "brightness around a point, and how it is spread" {
     let part = omacam.backend.Shown { upright: omacam.backend.size(128, 80), width: 64, height: 80, stride: 64 }
     assert region_luma(px, part, 0.9, 0.5, 0.04) == 118.0
 }
+
+test "a smaller copy" {
+    // Four columns: blue 0, 64, 128 and 192; two rows, green 0 and 100.
+    let px: Vec<u32> = []
+    for y in 0u32..2 { for x in 0u32..4 { px.push(x * 64 | y * 100 << 8) } }
+    let s = omacam.backend.Shown { upright: omacam.backend.size(4, 2), width: 4, height: 2, stride: 4 }
+    let out: Vec<u32> = [0, 0]
+    smaller(px, s, (0.0, 0.0, 4.0, 2.0), mut out, 2, 1)
+    assert out == [0xff003220, 0xff0032a0]
+    let one: Vec<u32> = [0]
+    smaller(px, s, (2.0, 1.0, 1.0, 1.0), mut one, 1, 1)
+    assert one == [0xff006480]
+}

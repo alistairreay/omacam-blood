@@ -1,0 +1,199 @@
+/// The command line, as the original's.
+namespace omacam.cli
+
+pub const VERSION: str = omacam.app.VERSION
+
+/// What is asked for. A value that isn't given is empty.
+pub struct Wish {
+    pub list: bool = false,
+    pub fake: bool = false,
+    pub dmabuf: bool = false,
+    pub capture: str = "full",
+    pub lens_table: str = "",
+    pub exposure_hints: bool = false,
+    pub debug: bool = false,
+    pub no_raw_merge: bool = false,
+    pub script: Option<str> = .None,
+    pub output_dir: str = "",
+    pub remote: Option<str> = .None,
+    pub front: bool = false,
+    pub zoom: Option<f64> = .None,
+    pub fake_light: f64 = 1.0,
+    pub fake_fps: Option<f64> = .None,
+}
+
+/// It ends here: what to print, where, and the exit code.
+pub struct Said { pub text: str, pub code: i32 = 0 }
+
+struct Option_ {
+    name: str,
+    /// What its value is called; empty for a flag.
+    value: str = "",
+    about: str,
+    env: str = "",
+    default: str = "",
+    /// The values it can have, and what they mean.
+    values: Vec<(str, str)> = [],
+}
+
+priv fn options() -> Vec<Option_> {
+    [
+        Option_ { name: "--list", about: "List the cameras and their roles, then exit (opens no stream)" },
+        Option_ { name: "--fake", about: "Use synthetic frames instead of the cameras" },
+        Option_ { name: "--display", value: "DISPLAY", about: "How frames reach the screen", env: "OMACAM_DISPLAY", default: "memory", values: [
+            ("memory", "Copy each frame into memory (works around the panthor dmabuf export bug until the Mesa fix lands)"),
+            ("dmabuf", "Show the camera's own dmabufs, with no copy"),
+        ] },
+        Option_ { name: "--capture", value: "CAPTURE", about: "", env: "OMACAM_CAPTURE", default: "full", values: [
+            ("full", "Reconfigure into the camera's full-resolution mode for each photo"),
+            ("quick", "Keep a preview frame (fast, preview resolution)"),
+            ("night", "Night: a burst at full resolution, merged to cut the noise (omacam-merge)"),
+            ("hdr", "HDR: a burst under the settled exposure, merged and tone mapped"),
+        ] },
+        Option_ { name: "--lens-table", value: "LENS_TABLE", about: "A lens table to use instead of the built-in one (also read from ~/.config/omacam/lenses.toml)" },
+        Option_ { name: "--exposure-hints", about: "Pass the old camera's exposure to the new one at a lens switch", env: "OMACAM_EXPOSURE_HINTS" },
+        Option_ { name: "--debug", about: "Show frame rate, lens and switch time over the viewfinder", env: "OMACAM_DEBUG" },
+        Option_ { name: "--no-raw-merge", about: "Merge Night and HDR bursts from the processed frames, as before the raw merge (for comparing the two)", env: "OMACAM_NO_RAW_MERGE" },
+        Option_ { name: "--script", value: "SCRIPT", about: "Run a test script (see `script.blood`), e.g. \"wait 3; zoom 5; wait 2; shot /tmp/tele.png; quit\"" },
+        Option_ { name: "--output-dir", value: "OUTPUT_DIR", about: "Save photos here instead of the Pictures folder's Camera directory" },
+        Option_ { name: "--remote", value: "COMMAND", about: "Send a command to the running omacam and exit (`shutter`)" },
+        Option_ { name: "--front", about: "Start on the front camera" },
+        Option_ { name: "--zoom", value: "ZOOM", about: "Start at this zoom" },
+        Option_ { name: "--fake-light", value: "FAKE_LIGHT", about: "With --fake: how bright the scene is (1 daylight indoors; 0.05 a dim room, where the telephoto gives way to the main camera)", default: "1" },
+        Option_ { name: "--fake-fps", value: "FAKE_FPS", about: "With --fake: the frame rate every camera's mode reports (60 offers 60 fps video)" },
+    ]
+}
+
+/// Help: with a line for each option, or with all there is to say.
+pub fn help(long: bool, vars: Vec<(str, Option<str>)>) -> str {
+    let out = "Camera for Omamobile\n\nUsage: omacam [OPTIONS]\n\nOptions:\n"
+    let all = options()
+    if long {
+        for o in all {
+            out.push("      ${title(o)}\n")
+            if !o.about.is_empty() { out.push("          ${o.about}\n") }
+            if !o.values.is_empty() {
+                if !o.about.is_empty() { out.push("\n") }
+                out.push("          Possible values:\n")
+                let widest: u64 = 0
+                for v in o.values { widest = std.num.max(widest, v.0.len()) }
+                for v in o.values { out.push("          - ${padded("${v.0}:", widest + 1)} ${v.1}\n") }
+            }
+            let gap = false
+            for n in notes(o, vars) { if !gap { out.push("          \n"); gap = true }; out.push("          $n\n") }
+            out.push("\n")
+        }
+        out.push("  -h, --help\n          Print help (see a summary with '-h')\n\n  -V, --version\n          Print version\n")
+        return out
+    }
+    for o in all {
+        let words = o.about.clone()
+        for n in notes(o, vars) { words = if words.is_empty() { n.clone() } else { "$words $n" } }
+        if !o.values.is_empty() { words = "$words [possible values: ${names(o)}]" }
+        out.push("      ${padded(title(o), 25)}  $words\n")
+    }
+    out.push("  -h, --help                     Print help (see more with '--help')\n  -V, --version                  Print version\n")
+    out
+}
+
+/// A variable's value, when it is set.
+priv fn look(vars: Vec<(str, Option<str>)>, name: str) -> Option<str> {
+    for v in vars { if v.0 == name { return v.1.clone() } }
+    .None
+}
+
+priv fn title(o: Option_) -> str { if o.value.is_empty() { o.name.clone() } else { "${o.name} <${o.value}>" } }
+priv fn padded(s: str, width: u64) -> str { let out = s.clone(); while out.len() < width { out.push(" ") }; out }
+priv fn names(o: Option_) -> str { let all: Vec<str> = []; for v in o.values { all.push(v.0.clone()) }; std.text.join(all, ", ") }
+
+priv fn notes(o: Option_, vars: Vec<(str, Option<str>)>) -> Vec<str> {
+    let out: Vec<str> = []
+    if !o.env.is_empty() { out.push("[env: ${o.env}=${look(vars, o.env) ?? ""}]") }
+    if !o.default.is_empty() { out.push("[default: ${o.default}]") }
+    out
+}
+
+priv fn wrong(text: str, usage: str = "") -> Said {
+    Said { text: "error: $text\n\n${if usage.is_empty() { "" } else { "Usage: omacam $usage\n\n" }}For more information, try '--help'.\n", code: 2 }
+}
+
+/// Reads the arguments (without the program's name). `vars` are the environment variables that count.
+pub fn parse(args: Vec<str>, vars: Vec<(str, Option<str>)>) -> Result<Wish, Said> {
+    let all = options()
+    let given: Vec<Option<str>> = []
+    for _ in all { given.push(.None) }
+    let i: u64 = 0
+    let plain = false
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if !plain && a == "--" { plain = true; continue }
+        if !plain && a == "--help" { return .Err(Said { text: help(true, vars) }) }
+        if !plain && (a.starts_with("-h") || a.starts_with("-V")) { return .Err(Said { text: if a.byte(1) == 'h' { help(false, vars) } else { "omacam $VERSION\n" } }) }
+        if !plain && a == "--version" { return .Err(Said { text: "omacam $VERSION\n" }) }
+        let eq = a.find("=") catch { std.NotFound { .. } => a.len() }
+        let name: str = a[0..eq].clone()
+        let which: Option<u64> = .None
+        if !plain { for n in 0..all.len() { if all[n].name == name { which = .Some(n) } } }
+        let .Some(n) = which else {
+            let shown = if a.starts_with("--") { name } else if a.starts_with("-") && a.len() > 2 { a[0..2].clone() } else { a.clone() }
+            return .Err(wrong("unexpected argument '$shown' found", "[OPTIONS]"))
+        }
+        let o = all[n]
+        if given[n] is .Some(_) { return .Err(wrong("the argument '${title(o)}' cannot be used multiple times", "[OPTIONS]")) }
+        if o.value.is_empty() {
+            if eq < a.len() { return .Err(wrong("unexpected value '${a[eq + 1..a.len()]}' for '${o.name}' found; no more were expected", o.name)) }
+            given[n] = .Some("true")
+        } else if eq < a.len() {
+            given[n] = .Some(a[eq + 1..a.len()].clone())
+        } else {
+            if i == args.len() || args[i].starts_with("-") && args[i] != "-" { return .Err(missing(o)) }
+            given[n] = .Some(args[i].clone())
+            i += 1
+        }
+    }
+    let w = Wish {}
+    for n in 0..all.len() {
+        let o = all[n]
+        let text: Option<str> = given[n].clone()
+        if text is .None && !o.env.is_empty() { text = look(vars, o.env) }
+        let .Some(v) = text else { continue }
+        if o.value.is_empty() {
+            if v.is_empty() { return .Err(missing(Option_ { name: o.name.clone(), about: "", values: [("true", ""), ("false", "")] })) }
+            if v != "true" && v != "false" { return .Err(wrong("invalid value '$v' for '${o.name}'\n  [possible values: true, false]")) }
+        } else if !o.values.is_empty() {
+            if v.is_empty() { return .Err(missing(o)) }
+            let known = false
+            for p in o.values { if p.0 == v { known = true } }
+            if !known { return .Err(wrong("invalid value '$v' for '${title(o)}'\n  [possible values: ${names(o)}]")) }
+        }
+        let on = v == "true"
+        let number: f64 = 0.0
+        if o.value == "ZOOM" || o.value == "FAKE_LIGHT" || o.value == "FAKE_FPS" {
+            if v.is_empty() { return .Err(wrong("invalid value '' for '${title(o)}': cannot parse float from empty string")) }
+            number = std.num.parse_f64(v) catch { std.Malformed { .. } => return .Err(wrong("invalid value '$v' for '${title(o)}': invalid float literal")) }
+        }
+        match o.name {
+            "--list" => w.list = on,
+            "--fake" => w.fake = on,
+            "--display" => w.dmabuf = v == "dmabuf",
+            "--capture" => w.capture = v,
+            "--lens-table" => w.lens_table = v,
+            "--exposure-hints" => w.exposure_hints = on,
+            "--debug" => w.debug = on,
+            "--no-raw-merge" => w.no_raw_merge = on,
+            "--script" => w.script = .Some(v),
+            "--output-dir" => w.output_dir = v,
+            "--remote" => w.remote = .Some(v),
+            "--front" => w.front = on,
+            "--zoom" => w.zoom = .Some(number),
+            "--fake-light" => w.fake_light = number,
+            _ => w.fake_fps = .Some(number),
+        }
+    }
+    .Ok(w)
+}
+
+priv fn missing(o: Option_) -> Said {
+    wrong("a value is required for '${title(o)}' but none was supplied${if o.values.is_empty() { "" } else { "\n  [possible values: ${names(o)}]" }}")
+}

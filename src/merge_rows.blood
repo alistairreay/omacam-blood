@@ -1,0 +1,240 @@
+/// The burst's frames as the camera left them, read row by row.
+///
+/// A frame is 32-bit pixels, or raw samples packed ten bits each. A raw frame counts in quads, the
+/// 2x2 blocks of its colour pattern, so that a tile moves by whole blocks and the pattern stays in
+/// place. Either way the merge sees one *cell* per pixel or quad: two words of two 16-bit numbers
+/// each. For a pixel those are blue and red, then green (and a byte nobody uses); for a quad the
+/// two samples of its upper row, then of its lower one.
+namespace omacam.merge
+
+/// 10-bit samples as the ISP's 8-bit scale counts them.
+priv const SCALE: f32 = 1020.0
+
+/// The frames of a burst, all alike.
+priv struct Burst {
+    priv raw: bool,
+    /// Size in cells.
+    priv w: u64,
+    priv h: u64,
+    /// Bytes in a row: of pixels, or of samples, two rows to a quad.
+    priv stride: u64,
+    /// A pixel starts with red, not blue.
+    priv swap: bool,
+    priv frames: Vec<Vec<u8>>,
+}
+
+/// The samples of two packed groups as eight 16-bit numbers. A group is four samples in five bytes,
+/// the high eight bits of each and then a byte with their low two (MIPI CSI-2 RAW10). Reads three
+/// bytes past the second group.
+@inline(always)
+@overflow(wrap)
+priv fn unpack8(b: [u8], at: u64) -> simd<u64, 2> {
+    let x = std.simd.u64x2.from_array([std.bytes.load_u64_le(b, at), std.bytes.load_u64_le(b, at + 5)])
+    let t = x & std.simd.u64x2.splat(0xffff_ffff)
+    let t2 = (t | (t << std.simd.u64x2.splat(16))) & std.simd.u64x2.splat(0x0000_ffff_0000_ffff)
+    let t3 = (t2 | (t2 << std.simd.u64x2.splat(8))) & std.simd.u64x2.splat(0x00ff_00ff_00ff_00ff)
+    let low = (x >> std.simd.u64x2.splat(32)) & std.simd.u64x2.splat(255)
+    let l2 = low | (low << std.simd.u64x2.splat(28))
+    let l4 = l2 | (l2 << std.simd.u64x2.splat(14))
+    (t3 << std.simd.u64x2.splat(2)) | (l4 & std.simd.u64x2.splat(0x0003_0003_0003_0003))
+}
+
+/// Unpacks `groups` groups of `b` from byte `at` into 16-bit numbers at the start of `out`.
+@inline(never)
+@overflow(wrap)
+priv fn unpack_groups(b: [u8], at: u64, groups: u64, mut out: [u8]) {
+    assert out.len() >= groups * 8 && b.len() >= at + groups * 5
+    let g: u64 = 0
+    while g + 2 <= groups && at + g * 5 + 13 <= b.len() {
+        std.simd.u64x2.store(unpack8(b, at + g * 5), mut out, g * 8)
+        g += 2
+    }
+    while g < groups {
+        let p = at + g * 5
+        for i in 0u64..4 {
+            let v = (b[p + i].to_u32() << 2) | ((b[p + 4].to_u32() >> (2 * i).to_u32()) & 3)
+            out[g * 8 + 2 * i] = v.to_u8()
+            out[g * 8 + 2 * i + 1] = (v >> 8).to_u8()
+        }
+        g += 1
+    }
+}
+
+/// The room `line` needs for `n` cells.
+@inline
+priv fn line_room(n: u64) -> u64 { n * 4 + 64 }
+
+/// Four bytes a cell of cells `x..x + n` of row `y`: a pixel, or the two samples of a quad's upper
+/// (`lower` false) or lower row. Cells outside the picture are those at its edge. The bytes are the
+/// frame's own where they can be, else put together in `room`.
+@inline(always)
+priv fn line(b: Burst, f: u64, x: i64, y: i64, n: u64, lower: bool, mut room: [u8]) -> [u8] {
+    let yy = inside(y, b.h)
+    let whole = x >= 0 && x.to_u64() + n <= b.w
+    if !b.raw && whole {
+        let at = yy * b.stride + x.to_u64() * 4
+        return b.frames[f][at..at + n * 4]
+    }
+    if whole {
+        let at = (2 * yy + (if lower { 1u64 } else { 0 })) * b.stride
+        let g = x.to_u64() / 2
+        unpack_groups(b.frames[f], at + g * 5, (x.to_u64() + n + 1) / 2 - g, mut room)
+        let skip = (x.to_u64() - 2 * g) * 4
+        return room[skip..skip + n * 4]
+    }
+    line_edge(b, f, x, yy, n, lower, mut room)
+    room[0..n * 4]
+}
+
+/// `line` where some cells are outside the picture.
+@inline(never)
+priv fn line_edge(b: Burst, f: u64, x: i64, y: u64, n: u64, lower: bool, mut room: [u8]) {
+    let src: [u8] = b.frames[f]
+    for i in 0..n {
+        let xx = inside(x + i.to_i64(), b.w)
+        if b.raw {
+            let p = (2 * y + (if lower { 1u64 } else { 0 })) * b.stride + xx / 2 * 5
+            for k in 0u64..2 {
+                let s = xx % 2 * 2 + k
+                let v = (src[p + s].to_u32() << 2) | ((src[p + 4].to_u32() >> (2 * s).to_u32()) & 3)
+                room[i * 4 + 2 * k] = v.to_u8()
+                room[i * 4 + 2 * k + 1] = (v >> 8).to_u8()
+            }
+        } else {
+            for k in 0u64..4 { room[i * 4 + k] = src[y * b.stride + xx * 4 + k] }
+        }
+    }
+}
+
+priv const LUMA_R: f32 = 0.299
+priv const LUMA_G: f32 = 0.587
+priv const LUMA_B: f32 = 0.114
+
+/// The brightness, 0..255, of cells `x..x + n` of row `y`: BT.601 luma, or a quad's mean. Cells
+/// outside the picture are those at its edge. `out` has room for seven more.
+@inline(never)
+@overflow(wrap)
+priv fn luma_cells(b: Burst, f: u64, x: i64, y: i64, n: u64, mut out: [f32], mut room: [u8], mut room2: [u8]) {
+    let up = line(b, f, x, y, n, false, mut room)
+    let i = n / 8 * 8
+    if b.raw {
+        let down = line(b, f, x, y, n, true, mut room2)
+        luma_quads(up[0..i * 4], down[0..i * 4], mut out[0..i])
+        while i < n {
+            let s = std.bytes.load_u32_le(up, i * 4) + std.bytes.load_u32_le(down, i * 4)
+            out[i] = ((s & 0xffff) + (s >> 16)).to_f32() * QUAD_LUMA
+            i += 1
+        }
+        return
+    }
+    luma_pixels(up[0..i * 4], b.swap, mut out[0..i])
+    let (r, bl) = if b.swap { (0u32, 16u32) } else { (16u32, 0u32) }
+    while i < n {
+        let p = std.bytes.load_u32_le(up, i * 4)
+        out[i] = LUMA_R * ((p >> r) & 255).to_f32() + LUMA_G * ((p >> 8) & 255).to_f32() + LUMA_B * ((p >> bl) & 255).to_f32()
+        i += 1
+    }
+}
+
+// Loops here and below walk views of just the length they use: then one comparison, their own, is
+// all that is left of the bounds checks.
+
+@inline(always)
+@overflow(wrap)
+priv fn luma_quads(up: [u8], down: [u8], mut out: [f32]) {
+    assert up.len() == down.len()
+    let (at, i) = (0u64, 0u64)
+    while at + 32 <= up.len() {
+        let s = std.simd.u32x8.load(up, at) + std.simd.u32x8.load(down, at)
+        store8(float8((s & u8s(0xffff)) + (s >> u8s(16))) * f8(QUAD_LUMA), mut out, i)
+        at += 32
+        i += 8
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn luma_pixels(px: [u8], swap: bool, mut out: [f32]) {
+    let (kr, kb) = if swap { (f8(LUMA_B), f8(LUMA_R)) } else { (f8(LUMA_R), f8(LUMA_B)) }
+    let mask = u8s(255)
+    let (at, i) = (0u64, 0u64)
+    while at + 32 <= px.len() {
+        let p = std.simd.u32x8.load(px, at)
+        let high = float8((p >> u8s(16)) & mask)
+        let green = float8((p >> u8s(8)) & mask)
+        let low = float8(p & mask)
+        // Red first: the order the sum is rounded in.
+        let sum = if swap { low * kb + f8(LUMA_G) * green + high * kr } else { high * kr + f8(LUMA_G) * green + low * kb }
+        store8(sum, mut out, i)
+        at += 32
+        i += 8
+    }
+}
+
+/// A quad's sum to its mean on a 0..255 scale.
+priv const QUAD_LUMA: f32 = 255.0 / (4.0 * SCALE)
+
+/// Three rows of brightness kept as they are read, for the blur.
+priv struct Rolling { priv rows: Vec<f32>, priv has: [u64; 3], priv room: Vec<u8>, priv room2: Vec<u8> }
+
+priv const NO_ROW: u64 = 0xffff_ffff_ffff
+
+priv fn rolling(w: u64) -> Rolling {
+    Rolling { rows: Vec.filled(3 * (w + 8), 0.0), has: [NO_ROW; 3], room: Vec.filled(line_room(w), 0), room2: Vec.filled(line_room(w), 0) }
+}
+
+/// Reads row `y` unless it is there; its place among the rows.
+priv fn want_row(mut r: Rolling, b: Burst, f: u64, y: u64) -> u64 {
+    let at = y % 3
+    if r.has[at] != y {
+        let size = b.w + 8
+        luma_cells(b, f, 0, y.to_i64(), b.w, mut r.rows.slice_mut(at * size, (at + 1) * size), mut r.room.view_of_mut(), mut r.room2.view_of_mut())
+        r.has[at] = y
+    }
+    at * (b.w + 8)
+}
+
+/// Row `y` of the frame's brightness blurred over 3x3 cells, edges repeated, into `out` from `at`.
+/// `col` has room for w + 16. Matching is about structure: noise would otherwise pull tiles of
+/// little texture a pixel off.
+@inline(never)
+@overflow(wrap)
+priv fn blur_row(b: Burst, f: u64, y: u64, mut r: Rolling, mut col: [f32], mut out: [f32], at: u64) {
+    let w = b.w
+    let i0 = want_row(mut r, b, f, if y == 0 { 0 } else { y - 1 })
+    let i1 = want_row(mut r, b, f, y)
+    let i2 = want_row(mut r, b, f, if y + 1 == b.h { y } else { y + 1 })
+    let rows: [f32] = r.rows
+    let n = round8(w)
+    sum_rows(rows[i0..i0 + n], rows[i1..i1 + n], rows[i2..i2 + n], mut col[1..1 + n])
+    col[0] = col[1]
+    col[w + 1] = col[w]
+    let x = w / 8 * 8
+    ninths(col[0..x], col[1..1 + x], col[2..2 + x], mut out[at..at + x])
+    while x < w {
+        out[at + x] = (col[x] + col[x + 1] + col[x + 2]) / 9.0
+        x += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sum_rows(a: [f32], b: [f32], c: [f32], mut out: [f32]) {
+    assert b.len() == a.len() && c.len() == a.len() && out.len() == a.len()
+    let x: u64 = 0
+    while x + 8 <= a.len() {
+        store8(load8(a, x) + load8(b, x) + load8(c, x), mut out, x)
+        x += 8
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ninths(a: [f32], b: [f32], c: [f32], mut out: [f32]) {
+    assert b.len() == a.len() && c.len() == a.len() && out.len() == a.len()
+    let x: u64 = 0
+    while x + 8 <= a.len() {
+        store8((load8(a, x) + load8(b, x) + load8(c, x)) / f8(9.0), mut out, x)
+        x += 8
+    }
+}

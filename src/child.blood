@@ -1,5 +1,4 @@
-/// Programs this one starts (sudo, systemctl, hyprctl, fc-match). Their output arrives on a
-/// descriptor that the event loop polls, so nothing here ever waits.
+/// Programs this one starts: fc-match, what plays the shutter's sound, what shows a photo.
 namespace omacam.child
 
 priv const MSG_NOSIGNAL: i32 = 0x4000
@@ -64,6 +63,23 @@ pub fn start(argv: Vec<str>, input: [u8], plain: bool) -> Option<Child> needs { 
         nowhere = omacam.sys.Sys.openat(omacam.sys.AT_FDCWD, "/dev/null\0", omacam.sys.O_WRONLY | omacam.sys.O_CLOEXEC, 0) catch { std.os.Errno { .. } => -1i32 }
         if nowhere >= 0 { let _ = omacam.sys.Sys.actions_dup(mut actions, nowhere, 1) }
     }
+    let pid = spawn(argv, actions, plain)
+    let _ = omacam.sys.Sys.actions_destroy(mut actions)
+    let _ = omacam.sys.Sys.close(feed.second)
+    let _ = omacam.sys.Sys.close(reply.second)
+    if nowhere >= 0 { let _ = omacam.sys.Sys.close(nowhere) }
+    if pid >= 0 && input.len() > 0 {
+        let _ = omacam.sys.Sys.send(feed.first, input, MSG_NOSIGNAL) catch { std.os.Errno { .. } => 0i64 }
+    }
+    let _ = omacam.sys.Sys.close(feed.first)
+    if pid < 0 {
+        let _ = omacam.sys.Sys.close(reply.first)
+        return .None
+    }
+    .Some(Child { pid, fd: reply.first })
+}
+
+priv fn spawn(argv: Vec<str>, actions: std.sys.SpawnActions, plain: bool) -> i32 needs { omacam.sys.Sys } {
     let pid = std.sys.SpawnPid { value: -1 }
     let program = std.bytes.Bytes.new()
     omacam.sys.cpath(mut program, argv[0])
@@ -80,19 +96,7 @@ pub fn start(argv: Vec<str>, input: [u8], plain: bool) -> Option<Child> needs { 
         rc = omacam.sys.Sys.spawnp(mut pid, program.view_of(), .Some(actions), .None, omacam.sys.native(args), omacam.sys.native(vars))
         let _ = omacam.sys.Sys.munmap(base, text.len())
     }
-    let _ = omacam.sys.Sys.actions_destroy(mut actions)
-    let _ = omacam.sys.Sys.close(feed.second)
-    let _ = omacam.sys.Sys.close(reply.second)
-    if nowhere >= 0 { let _ = omacam.sys.Sys.close(nowhere) }
-    if rc == 0 && input.len() > 0 {
-        let _ = omacam.sys.Sys.send(feed.first, input, MSG_NOSIGNAL) catch { std.os.Errno { .. } => 0i64 }
-    }
-    let _ = omacam.sys.Sys.close(feed.first)
-    if rc != 0 {
-        let _ = omacam.sys.Sys.close(reply.first)
-        return .None
-    }
-    .Some(Child { pid: pid.value, fd: reply.first })
+    if rc == 0 { pid.value } else { -1 }
 }
 
 /// Call when `fd` is readable. Answers the exit code once the child is done; 255 when a signal
@@ -120,10 +124,22 @@ pub fn run(argv: Vec<str>) -> str needs { omacam.sys.Sys } {
     ""
 }
 
-/// Collects children nobody waits for (systemctl).
-pub fn reap(mut pids: Vec<i32>) needs { omacam.sys.Sys } {
-    pids.retain { pid =>
-        let status = std.sys.SpawnStatus { value: 0 }
-        omacam.sys.Sys.waitpid(pid, mut status, WNOHANG) == 0
-    }
+/// Starts a program that goes its own way, with nothing to read and nobody to talk to. Its process
+/// id, or -1 when it isn't there.
+pub fn launch(argv: Vec<str>) -> i32 needs { omacam.sys.Sys } {
+    let nowhere = omacam.sys.Sys.openat(omacam.sys.AT_FDCWD, "/dev/null\0", omacam.sys.O_RDWR | omacam.sys.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return -1 }
+    let actions = std.sys.SpawnActions { words: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    let _ = omacam.sys.Sys.actions_init(mut actions)
+    for n in 0i32..3i32 { let _ = omacam.sys.Sys.actions_dup(mut actions, nowhere, n) }
+    let pid = spawn(argv, actions, false)
+    let _ = omacam.sys.Sys.actions_destroy(mut actions)
+    let _ = omacam.sys.Sys.close(nowhere)
+    pid
+}
+
+/// Whether one of those has ended: its exit code, 255 when a signal ended it.
+pub fn ended(pid: i32) -> Option<i32> needs { omacam.sys.Sys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    if omacam.sys.Sys.waitpid(pid, mut status, WNOHANG) == 0 { return .None }
+    .Some(if status.value & 0x7f == 0 { (status.value >> 8) & 0xff } else { 255 })
 }

@@ -1,0 +1,84 @@
+/// Files with the reason when something goes wrong, in the words everybody knows.
+namespace omacam.files
+
+/// What an error number means, as "No such file or directory (os error 2)".
+pub fn problem(code: i32) -> str {
+    let words = match code {
+        1 => "Operation not permitted",
+        2 => "No such file or directory",
+        5 => "Input/output error",
+        12 => "Cannot allocate memory",
+        13 => "Permission denied",
+        17 => "File exists",
+        20 => "Not a directory",
+        21 => "Is a directory",
+        24 => "Too many open files",
+        27 => "File too large",
+        28 => "No space left on device",
+        30 => "Read-only file system",
+        36 => "File name too long",
+        122 => "Disk quota exceeded",
+        _ => "Error",
+    }
+    "$words (os error $code)"
+}
+
+/// Makes a directory and those above it. Answers 0, or the errno that stopped it.
+pub fn make_dirs(path: str) -> i32 needs { omacam.sys.Sys } {
+    let b: [u8] = path
+    let c = std.bytes.Bytes.new()
+    let err: i32 = 0
+    for i in 1..=b.len() {
+        if i == b.len() || b[i] == '/' {
+            omacam.sys.cpath(mut c, b[0..i])
+            let r = omacam.sys.Sys.mkdirat(omacam.sys.AT_FDCWD, c.view_of(), 0o777) catch { std.os.Errno { code } => code }
+            // Above a directory that is there, any answer is fine.
+            if i == b.len() && r != 17 { err = r }
+        }
+    }
+    if err != 0 || omacam.sys.exists("$path/.") { err } else { 20 }
+}
+
+/// `dir/PRE_stamp.ext`, with `_1`, `_2` and so on after the stamp when that is taken.
+pub fn next_path(dir: str, pre: str, stamp: str, ext: str) -> str needs { omacam.sys.Sys } {
+    let base = if dir.ends_with("/") { "$dir${pre}_$stamp" } else { "$dir/${pre}_$stamp" }
+    let path = "$base.$ext"
+    let n: u64 = 1
+    while omacam.sys.exists(path) {
+        path = "${base}_$n.$ext"
+        n += 1
+    }
+    path
+}
+
+/// Writes these pieces one after the other to `path`, whole or not at all: they are in
+/// `path.part` until the last byte. Answers what went wrong; "" when nothing did.
+pub fn write_whole(path: str, pieces: Vec<std.bytes.Bytes>) -> str needs { omacam.sys.Sys } {
+    let part = "$path.part"
+    let from = std.bytes.Bytes.new()
+    omacam.sys.cpath(mut from, part)
+    let err: i32 = 0
+    let fd = omacam.sys.Sys.openat(omacam.sys.AT_FDCWD, from.view_of(), omacam.sys.O_WRONLY | omacam.sys.O_CREAT | omacam.sys.O_TRUNC | omacam.sys.O_CLOEXEC, 0o666) catch { std.os.Errno { code } => -code }
+    if fd < 0 { return "writing $part: ${problem(-fd)}" }
+    for i in 0..pieces.len() { if err == 0 { err = write_all(fd, pieces[i].view_of()) } }
+    let _ = omacam.sys.Sys.close(fd)
+    if err != 0 {
+        let _ = omacam.sys.remove_file(part)
+        return "writing $part: ${problem(err)}"
+    }
+    let to = std.bytes.Bytes.new()
+    omacam.sys.cpath(mut to, path)
+    err = omacam.sys.Sys.renameat(omacam.sys.AT_FDCWD, from.view_of(), omacam.sys.AT_FDCWD, to.view_of()) catch { std.os.Errno { code } => code }
+    if err != 0 { "renaming to $path: ${problem(err)}" } else { "" }
+}
+
+/// Answers 0, or an errno.
+pub fn write_all(fd: i32, d: [u8]) -> i32 needs { omacam.sys.Sys } {
+    let at: u64 = 0
+    while at < d.len() {
+        let n = omacam.sys.Sys.write(fd, d[at..d.len()]) catch { std.os.Errno { code } => -(code.to_i64()) }
+        if n < 0 && n != -(omacam.sys.EINTR.to_i64()) { return (-n).to_i32() }
+        at += std.num.max(n, 0).to_u64()
+    }
+    0
+}

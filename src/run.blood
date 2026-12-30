@@ -1,0 +1,843 @@
+/// The window's life: waits for everything at once, and does what `omacam.app` asks for.
+namespace omacam.run
+
+pub struct Options {
+    pub start: omacam.app.Start,
+    /// Made up cameras.
+    pub fake: Option<omacam.fake.Options> = .None,
+    /// Show the camera's own memory instead of copies.
+    pub dmabuf: bool = false,
+    pub lens_table: str = "",
+    pub steps: Vec<omacam.script.Step> = [],
+    /// Where photos and videos go, whatever the settings say.
+    pub output_dir: str = "",
+}
+
+/// Whom the work is shared with.
+linear struct Crew {
+    pool: std.sync.Shared<std.sync.Mutex<omacam.pool.Pool>>,
+    camera: Option<omacam.camera.Camera>,
+    recorder: Option<omacam.record.Recorder>,
+    darkroom: Option<omacam.darkroom.Darkroom>,
+}
+
+/// The recording that runs.
+struct Take {
+    /// The camera its frames come from.
+    camera: str,
+    /// Width over height of the file, seen upright.
+    aspect: f64,
+    steady: Option<omacam.stabilize.Stabilizer> = .None,
+}
+
+/// Another camera's last picture on its way out.
+struct Leaving { pixels: Vec<u32>, w: i32, h: i32, spot: omacam.wayland.Spot, since: i64 }
+
+/// A key that is held down, and when it comes again.
+struct Held { code: u32, stroke: omacam.keyboard.Stroke, at: i64 }
+
+struct Run {
+    a: omacam.app.App,
+    w: omacam.wayland.Window,
+    cv: omacam.canvas.Canvas,
+    log: omacam.log.Log,
+    o: Options,
+    phone: omacam.phone.Phone,
+    runtime: str,
+    settings_path: str,
+    scale: f64 = 1.0,
+    /// The slot that is on the window, held for taps, the histogram and the pictures of it; 0 for none.
+    slot: u32 = 0,
+    shown: omacam.backend.Shown = omacam.backend.Shown {},
+    spot: omacam.wayland.Spot = omacam.wayland.Spot {},
+    /// The stream whose frames are asked for as `view` says.
+    generation: u64 = 0,
+    streaming: str = "",
+    view: omacam.backend.View = omacam.backend.View {},
+    leaving: Option<Leaving> = .None,
+    take: Option<Take> = .None,
+    /// Programs that were started: which, and whether they were to open the last photo.
+    started: Vec<(i32, bool)> = [],
+    running: bool = true,
+    /// Where the script is, and when it goes on.
+    step: u64 = 0,
+    step_at: i64 = 0,
+}
+
+const BASE_STEP: i32 = 120
+
+/// The lens table for this phone: the one asked for, the user's, or the built-in one.
+pub fn lens_table(asked: str, log: omacam.log.Log) -> omacam.lens.TableSpec needs { omacam.sys.Sys, std.sys.Env } {
+    let path = asked.clone()
+    if path.is_empty() {
+        let own = omacam.settings.config_file("lenses.toml")
+        if omacam.sys.exists(own) { path = own }
+    }
+    if !path.is_empty() {
+        let data = std.bytes.Bytes.new()
+        let why = ""
+        if omacam.sys.read_path(path, mut data) {
+            try {
+                let spec = omacam.lens.TableSpec.parse(std.text.from_utf8_lossy(data.view_of()))?
+                log.info("lens table path=$path")
+                return spec
+            } catch { omacam.toml.Bad { line, what } => why = "$path: line $line: $what" }
+        } else { why = "$path: ${omacam.files.problem(2)}" }
+        log.warn("using the built-in lens table error=$why")
+    }
+    let data = std.bytes.Bytes.new()
+    let _ = omacam.sys.read_path("/proc/device-tree/compatible", mut data)
+    let names: Vec<str> = []
+    for s in std.text.from_utf8_lossy(data.view_of()).split("\0") { if !s.is_empty() { names.push(s.clone()) } }
+    let borrowed: Vec<str> = names
+    omacam.lens.TableSpec.builtin(borrowed)
+}
+
+/// What fc-match says when it is done.
+priv fn finish(child: Option<omacam.child.Child>) -> str needs { omacam.sys.Sys } {
+    let .Some(c) = child else { return "" }
+    let mine = c.clone()
+    while true { if mine.advance() is .Some(code) { return if code == 0 { std.text.from_utf8_lossy(mine.output.view_of()) } else { "" } } }
+    ""
+}
+
+const FONTS: str = "Adwaita Sans,Inter,Cantarell,sans-serif"
+
+/// Shows the window until it is closed. Answers the exit code.
+pub fn run(move o: Options, log: omacam.log.Log) -> i32 needs {
+    omacam.sys.Sys, omacam.dl.Dl, omacam.bridge.Bridge, omacam.camera.Turner, omacam.record.Own, omacam.jpeg.Tj, omacam.eye.Eye,
+    std.os.Libc, omacam.shaping.Native, std.sys.Env, std.sys.Threads, std.tasks.Tasks,
+} {
+    // One malloc arena instead of one per thread: separate arenas only keep freed memory apart.
+    let _ = omacam.sys.Sys.mallopt(-8, 1)
+    // Whoever pastes from here may be gone before it has read everything.
+    let _ = omacam.sys.Sys.signal(13, 1)
+    let began = omacam.sys.now_ns()
+    let home = omacam.sys.env("HOME", "/")
+    let runtime = omacam.sys.env("XDG_RUNTIME_DIR", "/run/user/${omacam.sys.Sys.getuid()}")
+
+    // The slow things run side by side: finding the fonts, the cameras, and the compositor's hello.
+    let format = "--format=%{file}|%{index}|%{fontvariations}"
+    let normal = omacam.child.start(["fc-match", format.clone(), FONTS.clone()], [], false)
+    let bold = omacam.child.start(["fc-match", format, "$FONTS:weight=200"], [], false)
+    let pool = omacam.pool.new()
+    let camera = omacam.camera.start(omacam.camera.Options { fake: o.fake, dmabuf: o.dmabuf, exposure_hints: o.start.exposure_hints }, pool)
+    let crew = Crew { pool: move pool, camera: move camera, recorder: .None, darkroom: .None }
+
+    let .Some(window) = omacam.wayland.open(omacam.sys.env("WAYLAND_DISPLAY"), runtime, "Camera", "omacam", omacam.sys.env("WAYLAND_SOCKET"), omacam.sys.env("XDG_ACTIVATION_TOKEN")) else {
+        log.error("no Wayland compositor to show a window on")
+        crew.end()
+        return 1
+    }
+    window.home = home.clone()
+    window.keys.locale = omacam.sys.env("LC_ALL", omacam.sys.env("LC_CTYPE", omacam.sys.env("LANG", "C")))
+    window.cursor_theme = omacam.sys.env("XCURSOR_THEME", "default")
+    window.cursor_size = std.num.max(std.num.parse_u64(omacam.sys.env("XCURSOR_SIZE", "24")) ?? 24, 8).to_u32()
+
+    let settings_path = omacam.settings.config_file("settings.toml")
+    let settings = omacam.settings.load(settings_path, log)
+    let current = omacam.theme.omarchy_dir(home)
+    let watch = omacam.watch.Watch {}
+    watch.aim(current)
+    let theme = match omacam.theme.load(current) { .Some(p) => p.theme(), .None => omacam.theme.stock(false) }
+    let app = omacam.app.new(o.start.clone(), settings, theme, omacam.lens.TableSpec.empty())
+    app.now = began
+    let plain = omacam.settings.Settings {}
+    app.photo_dir = plain.photo_dir()
+    app.video_dir = omacam.settings.video_dir()
+    if !omacam.record.present() { app.cannot_record() }
+    if crew.camera is .None { app.no_camera("The camera's thread didn't start") }
+
+    let r = Run {
+        a: move app, w: move window, cv: omacam.canvas.Canvas.new(), log, o: move o, runtime,
+        phone: omacam.phone.open(omacam.sys.env("DBUS_SYSTEM_BUS_ADDRESS"), log), settings_path,
+    }
+    let remote = omacam.remote.open(omacam.remote.path(r.runtime), log)
+    if r.a.settings.location { r.phone.start_locating(omacam.sys.now_ms()) }
+    r.cv.set_fonts(finish(normal), finish(bold))
+
+    let mapped = false
+    let own = (480i32, 1040i32)
+    let mouse = (0.0f64, 0.0f64)
+    let held: Option<Held> = .None
+    let theme_again: i64 = 0
+    let trim_at = began + 3_000_000_000
+    let suspended = false
+    let lines: Vec<omacam.camera.Line> = []
+    let events: Vec<omacam.backend.Event> = []
+
+    while r.running {
+        r.effects(mut crew)
+        // Draw, when something changed and the last frame is on the screen.
+        let busy = r.w.waiting
+        if mapped && !busy && (r.a.dirty || r.a.moving || r.leaving is .Some(_)) { r.draw(mut crew) }
+        r.w.cursor(if r.a.hover_text { .Text } else { .Arrow })
+        r.w.flush()
+        if r.w.broken { break }
+
+        // Wait for whatever comes first.
+        let until: i64 = 0
+        let ms = 1_000_000i64
+        for at in [
+            r.a.next_tick(), r.phone.due_at() * ms, watch.due * ms, theme_again, trim_at, if held is .Some(h) { h.at } else { 0 },
+            if r.step < r.o.steps.len() { std.num.max(r.step_at, 1) } else { 0 },
+        ] { if at > 0 && (until == 0 || at < until) { until = at } }
+        let now = omacam.sys.now_ns()
+        let wait: i32 = if until == 0 { -1 } else { std.num.clamp((until - now + 999_999) / ms, 0, 60000).to_i32() }
+        if !r.w.events.is_empty() || !r.a.effects.is_empty() || mapped && !r.w.waiting && (r.a.dirty || r.a.moving) { wait = 0 }
+        let p: [omacam.sys.PollFd; 13] = [readable(-1); 13]
+        p[0] = readable(r.w.fd())
+        p[1] = readable(if crew.camera is .Some(c) { c.fd() } else { -1 })
+        p[2] = readable(if crew.recorder is .Some(c) { c.fd() } else { -1 })
+        p[3] = readable(if crew.darkroom is .Some(c) { c.fd() } else { -1 })
+        p[4] = readable(r.phone.fd())
+        p[5] = readable(r.w.paste_fd)
+        p[6] = readable(watch.fd)
+        p[7] = readable(remote.fd)
+        for i in 0..remote.clients.len() { p[8 + i] = readable(remote.clients[i].0) }
+        let _ = omacam.sys.Sys.poll(mut p, wait) catch { std.os.Errno { .. } => 0i32 }
+        let now = omacam.sys.now_ns()
+        r.a.now = now
+
+        if p[0].revents != 0 { r.w.receive() }
+        for e in move std.mem.take(mut r.w.events) {
+            match e {
+                .Configure { w, h } => {
+                    let size = (if w > 0 { w } else { own.0 }, if h > 0 { h } else { own.1 })
+                    if r.w.floating() { own = size }
+                    mapped = true
+                    r.w.resize(size.0, size.1)
+                    r.a.w = size.0
+                    r.a.h = size.1
+                    r.a.dirty = true
+                },
+                .Scale { scale } => { let s = scale.to_f64() / 120.0; if s > 0.0 && s != r.scale { r.scale = s; r.a.dirty = true } },
+                .Close => r.running = false,
+                .Frame => {},
+                .Active { on } => r.a.set_active(on, !suspended),
+                .Suspended { on } => {
+                    log.info("window state suspended=$on")
+                    suspended = on
+                    r.a.set_suspended(on)
+                },
+                .Motion { x, y } => { mouse = (x, y); r.a.pointer_move(-1, x, y) },
+                .Leave => r.a.pointer_leave(),
+                .Button { down } => if down { r.a.pointer_down(-1, mouse.0, mouse.1) } else { r.a.pointer_up(-1) },
+                .Middle => if r.a.typing() { r.w.paste(true) },
+                .Wheel { dx, dy, notches } => r.a.wheel(dx, dy, notches),
+                .PinchBegin => r.a.pinch_begin(),
+                .Pinch { scale } => r.a.pinch_by(scale),
+                .PinchEnd => r.a.pinch_end(),
+                .TouchDown { id, x, y } => r.a.pointer_down(id, x, y),
+                .TouchMove { id, x, y } => r.a.pointer_move(id, x, y),
+                .TouchUp { id } => r.a.pointer_up(id),
+                .TouchCancel => r.a.pointer_cancel(),
+                .Key { code, stroke, down } => {
+                    if down {
+                        r.a.key(stroke)
+                        // Of what repeats, only what types or moves something.
+                        let again = stroke.repeats && (r.a.typing() || stroke.sym >= 0xff51 && stroke.sym <= 0xff54 || stroke.sym == 0xff09)
+                        held = if again && r.w.keys.rate > 0 { .Some(Held { code, stroke, at: now + r.w.keys.delay.to_i64() * ms }) } else { .None }
+                    } else if held is .Some(h) && h.code == code { held = .None }
+                },
+                .KeyboardLeave => held = .None,
+                .Insert { text, before, after } => r.a.insert(text, before.to_u64(), after.to_u64()),
+                .Preedit { text, cursor } => r.a.set_preedit(text, cursor),
+                .Paste { text } => r.a.insert(text, 0, 0),
+                .Shown { slot } => omacam.pool.drop(crew.pool, slot),
+                .GaveBack { generation, buffer } => crew.send(.GiveBack { generation, buffer }),
+            }
+        }
+        if p[1].revents != 0 {
+            if crew.camera is .Some(c) { c.take(mut events, mut lines) }
+            for l in std.mem.take(mut lines) { log.line(match l.level { .Info => .Info, .Warn => .Warn, .Error => .Error }, l.text) }
+            for e in move std.mem.take(mut events) { r.camera_event(move e, mut crew) }
+        }
+        if p[2].revents != 0 { r.recorder_events(mut crew) }
+        if p[3].revents != 0 {
+            let done = if crew.darkroom is .Some(d) { d.take() } else { [] }
+            for d in move done { r.developed(move d, mut crew) }
+        }
+        if p[4].revents != 0 {
+            if r.phone.receive(now / ms) { r.a.hold(r.phone.held) }
+            r.phone_said()
+        }
+        if p[5].revents != 0 { r.w.paste_ready() }
+        if p[6].revents != 0 { watch.notice(now / ms) }
+        for i in 8u64..13 {
+            if p[i].revents == 0 { continue }
+            for command in remote.receive(p[i].fd) {
+                if command == "shutter" { r.a.press_shutter() } else { log.warn("unknown remote command command=$command") }
+            }
+        }
+        if p[7].revents != 0 { remote.accept() }
+
+        if r.phone.due_at() != 0 && now / ms >= r.phone.due_at() { r.phone.tick(now / ms); r.phone_said() }
+        if held is .Some(h) && now >= h.at {
+            r.a.key(h.stroke)
+            held = .Some(Held { code: h.code, stroke: h.stroke, at: now + ms * std.num.max(1000 / std.num.max(r.w.keys.rate.to_i64(), 1), 1) })
+        }
+        if watch.due != 0 && now / ms >= watch.due {
+            watch.due = 0
+            watch.aim(current)
+            // Between two themes there may be none for a moment.
+            theme_again = now + 1000 * ms
+            if omacam.theme.load(current) is .Some(t) { r.a.theme = t.theme(); r.a.dirty = true }
+        }
+        if theme_again != 0 && now >= theme_again {
+            theme_again = 0
+            r.a.theme = match omacam.theme.load(current) { .Some(t) => t.theme(), .None => omacam.theme.stock(false) }
+            r.a.dirty = true
+        }
+        if trim_at != 0 && now >= trim_at {
+            // Starting up leaves freed memory behind; give it back once the first frames are out.
+            trim_at = 0
+            let _ = omacam.sys.Sys.malloc_trim(0)
+        }
+        r.a.tick()
+        r.look_after_children()
+        r.script(mut crew)
+    }
+    let code: i32 = 0
+    if r.w.broken {
+        log.error(if r.w.error.is_empty() { "the compositor went away" } else { "the compositor refused: ${r.w.error}" })
+        code = 1
+    }
+    r.close(mut crew)
+    crew.end()
+    code
+}
+
+priv fn readable(fd: i32) -> omacam.sys.PollFd { omacam.sys.PollFd { fd, events: omacam.sys.POLLIN, revents: 0 } }
+
+fn Crew.send(c: Crew, move command: omacam.backend.Command) needs { omacam.sys.Sys } { if c.camera is .Some(t) { t.send(move command) } }
+
+fn Crew.end(move c: Crew) needs { omacam.sys.Sys } {
+    let Crew { pool, camera, recorder, darkroom } = move c
+    match move recorder { .Some(r) => { let _ = r.end() }, .None => {} }
+    match move darkroom { .Some(d) => { let _ = d.end() }, .None => {} }
+    match move camera { .Some(t) => t.end(), .None => {} }
+    std.sync.Shared.release_mutex(move pool)
+}
+
+/// The end: the video is finished, photos are written, the cameras let go.
+priv fn Run.close(mut r: Run, mut crew: Crew) needs { omacam.sys.Sys, omacam.dl.Dl, omacam.jpeg.Tj, omacam.record.Own, omacam.eye.Eye, std.sys.Threads, std.tasks.Tasks, std.sys.Env } {
+    if r.take is .Some(_) {
+        r.take = .None
+        if move std.mem.replace(mut crew.recorder, .None) is .Some(rec) { for e in rec.end() { r.recorded(e) } }
+    }
+    r.a.set_suspended(true)
+    for e in move std.mem.take(mut r.a.effects) { if e is .Send(command) { crew.send(command) } }
+    // A burst that is still being merged is saved, too.
+    for _ in 0..2 {
+        if move std.mem.replace(mut crew.darkroom, .None) is .Some(d) {
+            let left = d.end()
+            for done in move left { r.developed(move done, mut crew) }
+        }
+    }
+    r.phone.close()
+    let _ = omacam.sys.remove_file(omacam.remote.path(r.runtime))
+}
+
+// ---- what the camera says
+
+priv fn Run.camera_event(mut r: Run, move e: omacam.backend.Event, mut crew: Crew) needs { omacam.sys.Sys, std.sys.Env } {
+    match move e {
+        .Cameras(all) => { let spec = lens_table(r.o.lens_table, r.log); r.a.cameras(spec, all) },
+        .Started { generation, camera, size, stride, layout, max_fps } => {
+            r.generation = generation
+            r.streaming = camera.clone()
+            r.a.on_event(.Started { generation, camera, size, stride, layout, max_fps })
+            r.look_at(size, crew)
+        },
+        .Error { generation, message } => {
+            if generation is .None && !r.a.ready { r.a.no_camera(message) }
+            r.a.on_event(.Error { generation, message })
+        },
+        other => r.a.on_event(move other),
+    }
+}
+
+/// Tells the camera's thread how to turn the frames of the stream that runs, and which part of
+/// them is needed.
+priv fn Run.look_at(mut r: Run, size: omacam.backend.Size, crew: Crew) {
+    let .Some(c) = crew.camera else { return }
+    let t = r.a.transform_of(r.streaming)
+    let v = omacam.backend.View { generation: r.generation, rotation: t.rotation, mirror: t.mirror }
+    // All of it where more than the window needs it.
+    if !r.a.quick() && r.take is .None && !r.a.histogram && !r.a.measures() && r.a.w > 0 {
+        let (up, _) = omacam.finder.sizes(t, size)
+        omacam.finder.wanted(omacam.finder.place(t, size, (0, 0, up.0.to_u32(), up.1.to_u32()), r.a.finder(), r.a.aspect()), mut v)
+    }
+    if v == r.view { return }
+    r.view = v
+    c.look(v)
+}
+
+// ---- what the interface asks for
+
+priv fn Run.effects(mut r: Run, mut crew: Crew) needs {
+    omacam.sys.Sys, omacam.dl.Dl, omacam.record.Own, omacam.jpeg.Tj, omacam.eye.Eye, std.sys.Env, std.sys.Threads, std.tasks.Tasks,
+} {
+    while !r.a.effects.is_empty() {
+        for e in move std.mem.take(mut r.a.effects) {
+            match move e {
+                .Send(command) => crew.send(move command),
+                .Log(level, text) => r.log.line(level, text),
+                .Show { frame, fade } => r.show(move frame, fade, mut crew),
+                .Drop(frame) => crew.drop(frame),
+                .Tap { u, v } => { let l = r.luma_at(u, v, crew); r.a.tapped(u, v, l) },
+                .Sound => r.play_sound(),
+                .Save(p) => r.save(move p, mut crew),
+                .Merge { frames, hdr } => crew.develop(.Merge { frames: move frames, hdr }),
+                .Store => if !r.a.stored().save(r.settings_path) { r.a.error("Settings not saved: ${r.settings_path} can't be written") },
+                .Locate(on) => if on { r.phone.start_locating(omacam.sys.now_ms()); r.phone_said() } else { r.phone.stop_locating() },
+                .StartRecording => r.start_recording(mut crew),
+                .StopRecording => r.stop_recording(crew),
+                .Open(path) => r.open_last(path),
+                .Home => {
+                    let pid = omacam.child.launch(["omamobile-home"])
+                    if pid < 0 { r.running = false } else { r.started.push((pid, false)) }
+                },
+                .Close => r.running = false,
+                .Copy(text) => r.w.copy_text(text),
+                .Paste => r.w.paste(),
+            }
+        }
+    }
+}
+
+priv fn Run.phone_said(mut r: Run) {
+    r.a.has_gyro = r.phone.has_gyro
+    if std.mem.replace(mut r.phone.no_location, .None) is .Some(why) {
+        r.a.effects.push(.Log(.Info, "location tags without a location why=$why"))
+        r.a.error("No location for tags: turn on Location in the quick settings")
+    }
+}
+
+/// Back to where they came from.
+fn Crew.drop(c: Crew, frame: omacam.backend.Frame) needs { omacam.sys.Sys } {
+    match frame.pixels {
+        .Slot(id) => omacam.pool.drop(c.pool, id),
+        .Dmabuf { buffer, .. } => c.send(.GiveBack { generation: frame.generation, buffer }),
+        _ => {},
+    }
+}
+
+fn Crew.develop(mut c: Crew, move job: omacam.darkroom.Job) needs { omacam.sys.Sys, omacam.dl.Dl, omacam.jpeg.Tj, std.sys.Threads, std.tasks.Tasks } {
+    if c.darkroom is .None { if move std.mem.replace(mut c.darkroom, omacam.darkroom.start()) is .Some(d) { let _ = d.end() } }
+    if c.darkroom is .Some(d) { d.add(move job) }
+}
+
+// ---- the picture
+
+priv fn Run.show(mut r: Run, move frame: omacam.backend.Frame, fade: bool, mut crew: Crew) needs { omacam.sys.Sys, omacam.eye.Eye } {
+    if fade { r.start_leaving(crew) }
+    let place = r.a.place()
+    match frame.pixels {
+        .Slot(id) => {
+            let .Some(slot) = omacam.pool.find(crew.pool, id) else { return }
+            let s = frame.shown
+            // Once for the compositor, once for whoever looks at the last picture.
+            omacam.pool.keep(crew.pool, id)
+            if r.slot != 0 { omacam.pool.drop(crew.pool, r.slot) }
+            r.slot = id
+            r.shown = s
+            if place.spot.w > 0 && place.spot.h > 0 && r.w.size.0 > 0 {
+                r.w.show_slot(slot, s.width, s.height, s.stride, place.spot)
+            } else {
+                r.w.hide_video()
+                omacam.pool.drop(crew.pool, id)
+            }
+            if r.a.histogram { r.a.bins = omacam.eye.histogram(slot, s) }
+            if r.take is .Some(_) { r.record(frame, slot.id, crew) }
+            let there: Vec<u32> = []
+            omacam.pool.ids(crew.pool, mut there)
+            r.w.forget_slots(there)
+        },
+        .Dmabuf { .. } => {
+            if r.w.takes_dmabuf() && place.spot.w > 0 && r.w.size.0 > 0 {
+                let t = r.a.transform()
+                r.w.show_dmabuf(frame, t.rotation, t.mirror, place.spot)
+            } else {
+                if !r.w.takes_dmabuf() { r.a.error("The compositor doesn't take the camera's memory (--display memory)") }
+                crew.drop(frame)
+            }
+        },
+        _ => {},
+    }
+    if place.spot != r.spot { r.spot = place.spot; r.a.dirty = true }
+    r.look_at(frame.size, crew)
+}
+
+/// The slot that shows, and what is in it.
+priv fn Run.last(r: Run, crew: Crew) -> Option<(omacam.pool.Slot, omacam.backend.Shown)> {
+    if r.slot == 0 { return .None }
+    match omacam.pool.find(crew.pool, r.slot) { .Some(s) => .Some((s, r.shown)), .None => .None }
+}
+
+/// How bright it is around a point of the picture.
+priv fn Run.luma_at(r: Run, u: f64, v: f64, crew: Crew) -> Option<f64> needs { omacam.eye.Eye } {
+    let .Some((slot, s)) = r.last(crew) else { return .None }
+    let at = r.a.frame_point(u, v)
+    .Some(omacam.eye.around(slot, s, at.0, at.1))
+}
+
+/// Keeps a small copy of the picture there is, to fade it out over the next camera's.
+priv fn Run.start_leaving(mut r: Run, crew: Crew) needs { omacam.eye.Eye } {
+    let .Some((slot, s)) = r.last(crew) else { return }
+    let p = r.spot
+    if p.w <= 0 || p.h <= 0 { return }
+    r.leaving = .Some(Leaving { pixels: omacam.eye.smaller(slot, s, p.left, p.top, p.wide, p.high, p.w.to_u32(), p.h.to_u32()), w: p.w, h: p.h, since: r.a.now, spot: omacam.wayland.Spot { x: p.x, y: p.y, w: p.w, h: p.h, wide: p.w.to_f64(), high: p.h.to_f64() } })
+}
+
+/// The next step of that. True while there is more.
+priv fn Run.fade(mut r: Run) -> bool needs { omacam.sys.Sys } {
+    let t = match r.leaving { .Some(l) => (r.a.now - l.since).to_f64() / (omacam.app.FADE_MS * 1_000_000).to_f64(), .None => return false }
+    if t >= 1.0 { r.leaving = .None; r.w.end_fade(); return false }
+    if r.leaving is .Some(l) {
+        let addr = r.w.fade_memory(l.w, l.h)
+        if addr == 0 { return true }
+        let by = ((1.0 - t) * 256.0).to_u32()
+        let row: Vec<u32> = Vec.filled(l.w.to_u64(), 0)
+        for y in 0..l.h.to_u64() {
+            for x in 0..row.len() { row[x] = omacam.canvas.dim(l.pixels[y * row.len() + x], by) }
+            let _ = omacam.sys.Sys.copy_words_to(addr + y * row.len() * 4, row.view_of(), row.len() * 4)
+        }
+        r.w.show_fade(addr, l.spot)
+    }
+    true
+}
+
+// ---- the window
+
+priv fn Run.draw(mut r: Run, mut crew: Crew) needs { omacam.sys.Sys, std.os.Libc, omacam.shaping.Native } {
+    let (wide, high) = (r.a.w, r.a.h)
+    if wide <= 0 || high <= 0 { return }
+    let w = (wide.to_f64() * r.scale + 0.5).floor().to_i32()
+    let h = (high.to_f64() * r.scale + 0.5).floor().to_i32()
+    // Corners of the canvases lie on whole pixels of both the interface and the screen.
+    let step = step_for(r.scale)
+    let place = r.a.place()
+    r.a.begin()
+    for n in 0..omacam.wayland.PANES {
+        r.cv.begin(w, h, r.scale)
+        r.a.draw(n, mut r.cv)
+        r.cv.crop(step)
+        r.w.pane(n, mut r.cv, if n == omacam.app.SETTINGS { r.a.sheet_drop() } else { 0 })
+    }
+    r.w.patch(.Mat, place.x, place.y, place.w, place.h)
+    let lines = r.a.settings.grid.lines()
+    for i in 0u32..omacam.wayland.LINES / 2 {
+        let on = i + 1 < lines && place.w > 0
+        let x = place.x + (place.w.to_f64() * (i + 1).to_f64() / std.num.max(lines, 1).to_f64() - 0.5).round().to_i32()
+        let y = place.y + (place.h.to_f64() * (i + 1).to_f64() / std.num.max(lines, 1).to_f64() - 0.5).round().to_i32()
+        r.w.patch(.Line(i * 2), x, place.y, if on { 1 } else { 0 }, place.h)
+        r.w.patch(.Line(i * 2 + 1), place.x, y, place.w, if on { 1 } else { 0 })
+    }
+    r.w.patch(.Flash, 0, 0, wide, if r.a.flash_until != 0 { r.a.finder().1.to_i32() } else { 0 })
+    let shade = (r.a.shading() * omacam.wayland.SHADES.to_f64()).round().to_u32()
+    r.w.patch(.Shade(if r.a.theme.dark { shade + omacam.wayland.SHADES } else { shade }), 0, 0, wide, if shade > 0 { high } else { 0 })
+    if place.spot != r.spot {
+        r.spot = place.spot
+        if place.spot.w > 0 && r.slot != 0 { r.w.move_video(place.spot, (r.shown.width, r.shown.height)) }
+    }
+    if r.a.camera.is_empty() { r.w.hide_video() }
+    r.look_at(r.a.size, crew)
+    let more = r.fade()
+    let f = r.a.typed()
+    r.w.set_typing(r.a.typing(), r.a.caret, f.0, f.1, f.2)
+    r.w.commit(r.a.moving || more)
+}
+
+/// Every how many pixels of the screen one of the interface ends with one of the screen.
+fn step_for(scale: f64) -> i32 {
+    let k = (scale * 120.0).round().to_i32()
+    let (a, b) = (k, BASE_STEP)
+    while b != 0 { let t = a % b; a = b; b = t }
+    k / std.num.max(a, 1)
+}
+
+// ---- photos
+
+priv fn Run.dir(r: Run, video: bool) -> str { if !r.o.output_dir.is_empty() { r.o.output_dir.clone() } else if video { r.a.video_dir.clone() } else if r.a.settings.save_dir.is_empty() { r.a.photo_dir.clone() } else { r.a.settings.save_dir.clone() } }
+
+/// Where it is, for a picture's tags.
+priv fn Run.gps(r: Run) -> Option<omacam.phone.Fix> needs { omacam.sys.Sys } {
+    if r.a.settings.location { r.phone.place(omacam.sys.now_ms()) } else { .None }
+}
+
+priv fn Run.save(mut r: Run, move p: omacam.controller.Picture, mut crew: Crew) needs { omacam.sys.Sys, omacam.dl.Dl, omacam.jpeg.Tj, std.sys.Threads, std.tasks.Tasks } {
+    let s = r.a.settings
+    let front = p.lens.role == .Front
+    let held = r.a.held
+    let turn = omacam.orientation.turn(p.rotation, held, front)
+    let mirror = s.mirror_front && front
+    // A preview frame is upright already, and mirrored if it was shown so: its pixels are copied
+    // out of the window's memory, and only how the phone was held is left to turn.
+    if p.frame.pixels is .Slot(id) {
+        let shown = p.frame.shown
+        let data: Vec<u8> = Vec.filled(shown.stride.to_u64() * shown.height.to_u64() * 4, 0)
+        if omacam.pool.find(crew.pool, id) is .Some(slot) { let n = std.num.min(data.len(), slot.bytes); let _ = omacam.sys.Sys.copy_from(mut data.view_of_mut(), slot.at, n) }
+        omacam.pool.drop(crew.pool, id)
+        p.frame.pixels = .Memory(move data)
+        p.frame.size = omacam.backend.size(shown.width, shown.height)
+        p.frame.stride = shown.stride * 4
+        p.frame.layout = .Xrgb8888
+        p.transform.rotation = 0
+        p.transform.mirror = false
+        let extra = omacam.orientation.extra_turn(held, front)
+        turn = if shown.mirror { (360 - extra) % 360 } else { extra }
+        if shown.mirror { mirror = !mirror }
+    }
+    let m = omacam.clock.now()
+    let info = omacam.exif.Info { datetime: m.exif(), offset: .Some(m.zone()), subsec: .Some(m.fraction()) }
+    if r.gps() is .Some(f) {
+        let (at, ms) = omacam.sys.wall()
+        let (date, hour, minute, second) = omacam.clock.utc(at * 1000 + ms - (omacam.sys.now_ms() - f.at))
+        info.gps = .Some(omacam.exif.Gps { latitude: f.latitude, longitude: f.longitude, altitude: f.altitude, accuracy: if f.accuracy.is_finite() { .Some(f.accuracy) } else { .None }, date, hour, minute, second })
+    }
+    let portrait = s.aspect.portrait_ratio()
+    // Held sideways: the picture turns with the phone, and its shape is a landscape one.
+    let aspect: Option<f64> = match portrait { .Some(v) => .Some(if held.is_landscape() { 1.0 / v } else { v }), .None => .None }
+    let order = omacam.darkroom.Order { dir: r.dir(false), stamp: m.stamp(), turn, aspect, portrait, medium: s.resolution == .Medium, mirror, quality: s.jpeg_quality, info: move info, picture: move p }
+    crew.develop(.Save(move order))
+}
+
+priv fn Run.developed(mut r: Run, move d: omacam.darkroom.Done, mut crew: Crew) needs { omacam.sys.Sys, omacam.dl.Dl, omacam.jpeg.Tj, std.sys.Threads, std.tasks.Tasks } {
+    match move d {
+        .Line(level, text) => r.log.line(level, text),
+        .Saved(s) => {
+            r.log.info("photo saved path=${s.path}")
+            r.a.saved(s.path)
+            r.a.set_thumb(s.thumb.side, s.thumb.pixels.clone())
+        },
+        .NotSaved(why) => { r.a.merged(); r.a.error("Photo not saved: $why") },
+        .Merged(p) => { r.a.merged(); r.a.flash(); r.save(move p, mut crew) },
+    }
+}
+
+// ---- videos
+
+priv fn Run.start_recording(mut r: Run, mut crew: Crew) needs { omacam.sys.Sys, omacam.dl.Dl, omacam.record.Own, std.sys.Threads } {
+    if crew.recorder is .Some(_) { return }
+    let .Some(camera) = r.a.c.recording_source() else { return }
+    if r.o.dmabuf { r.a.error("Video recording needs the memory display for now (--display memory)"); return }
+    if r.a.size.width == 0 { return }
+    let s = r.a.settings
+    let t = r.a.transform_of(camera)
+    // 60 a second when asked for, offered, and the camera really gives them; else 30.
+    let want60 = s.video_fps >= 60 && r.a.view.can_60fps
+    let fps: u32 = if want60 && r.a.fps >= 50.0 { 60 } else { 30 }
+    if want60 && fps == 30 { r.a.error("60 fps not reached (${r.a.fps.round().to_i64()} fps): recording at 30 fps") }
+    let (width, height) = s.video_resolution.size()
+    let m = omacam.clock.now()
+    let options = omacam.record.Options {
+        dir: r.dir(true), stamp: m.stamp(), width, height, fps, turn: (360 - t.rotation) % 360,
+        // Turned for how the phone is held when the recording starts.
+        rotation: omacam.orientation.turn(t.rotation, r.a.held, t.mirror),
+        created: .Some(m.iso()),
+        place: match r.gps() { .Some(f) => .Some(omacam.mp4.Place { latitude: f.latitude, longitude: f.longitude, altitude: f.altitude }), .None => .None },
+    }
+    let steady = r.a.steadies(camera)
+    match move std.mem.replace(mut crew.recorder, omacam.record.start(move options, crew.pool)) { .Some(old) => { let _ = old.end() }, .None => {} }
+    if crew.recorder is .None { r.a.error("Recording didn't start: no thread for it"); return }
+    if steady { r.phone.claim_gyro() }
+    let aspect = if t.rotation % 180 == 90 { height.to_f64() / width.to_f64() } else { width.to_f64() / height.to_f64() }
+    r.take = .Some(Take { camera, aspect, steady: if steady { .Some(omacam.stabilize.Stabilizer.new()) } else { .None } })
+    r.look_at(r.a.size, crew)
+}
+
+/// Gives a frame to the recording: what the view shows of it, moved against the shake.
+priv fn Run.record(mut r: Run, frame: omacam.backend.Frame, slot: u32, crew: Crew) needs { omacam.sys.Sys } {
+    let .Some(rec) = crew.recorder else { return }
+    let t = r.a.transform_of(frame.camera)
+    let table = r.a.c.table
+    let .Some(i) = table.index_of(frame.camera) else { return }
+    let lens = table.lenses[i]
+    let shift = (0.0f64, 0.0f64)
+    let other = false
+    if r.take is .Some(k) { other = k.camera != frame.camera }
+    if other { r.log.info("recording from another camera camera=${frame.camera}") }
+    if std.mem.replace(mut r.take, .None) is .Some(k) {
+        let k = k
+        if other { k.camera = frame.camera.clone() }
+        if std.mem.replace(mut k.steady, .None) is .Some(s) {
+            let s = s
+            if other { s.reset_path() }
+            if r.phone.read_gyro(mut s) {
+                // The picture's upright shape, for the focal length's share.
+                let shape: Option<omacam.backend.Size> = if lens.still is .Some(_) { lens.still } else { lens.preview }
+                let aspect = if shape is .Some(v) { let p = omacam.framing.upright_pair((v.width.to_f64(), v.height.to_f64()), t.rotation); p.0 / std.f64.max(p.1, 1.0) } else { 0.75 }
+                shift = s.correction(frame.meta.timestamp_ns, frame.meta.exposure_us, omacam.stabilize.focal_over_sides((lens.focal_length_35mm ?? 25).to_f64(), aspect), t.scale)
+            }
+            k.steady = .Some(s)
+        }
+        let s = frame.shown
+        let (x, y, w, h) = omacam.record.crop_for(s.upright.width, s.upright.height, t.coverage.0, t.coverage.1, k.aspect, omacam.record.Look { scale: t.scale, cx: t.center.0, cy: t.center.1, dx: shift.0, dy: shift.1 })
+        rec.submit(omacam.record.Shot { slot, shown: s, x, y, w, h, mirror: s.mirror })
+        r.take = .Some(k)
+    }
+}
+
+priv fn Run.stop_recording(mut r: Run, crew: Crew) needs { omacam.sys.Sys, omacam.eye.Eye } {
+    if r.take is .None { return }
+    r.take = .None
+    if crew.recorder is .Some(rec) { rec.stop() }
+    r.phone.release_gyro()
+    r.a.set_recording(false)
+    // The last frame becomes the gallery button's picture.
+    if r.last(crew) is .Some((slot, s)) {
+        let side = std.num.min(s.width, s.height).to_f64()
+        let n = omacam.photo.THUMB
+        r.a.set_thumb(n, omacam.eye.smaller(slot, s, (s.width.to_f64() - side) / 2.0, (s.height.to_f64() - side) / 2.0, side, side, n, n))
+    }
+}
+
+priv fn Run.recorder_events(mut r: Run, mut crew: Crew) needs { omacam.sys.Sys, omacam.eye.Eye } {
+    let events: Vec<omacam.record.Event> = []
+    if crew.recorder is .Some(rec) { rec.take(mut events) }
+    let over = false
+    for e in events { if r.recorded(e) { over = true } }
+    if over {
+        if r.take is .Some(_) {
+            // It ended by itself.
+            r.take = .None
+            r.phone.release_gyro()
+            if r.a.recording != 0 { r.a.set_recording(false) }
+        }
+        if move std.mem.replace(mut crew.recorder, .None) is .Some(rec) { let _ = rec.end() }
+    }
+}
+
+/// True when that was the recording's last word.
+priv fn Run.recorded(mut r: Run, e: omacam.record.Event) -> bool needs { omacam.sys.Sys } {
+    match e {
+        .Started => { if r.take is .Some(_) { r.a.set_recording(true) }; false },
+        .Line(bad, text) => { if bad { r.log.warn(text) } else { r.log.info(text) }; false },
+        .Failed(why) => { r.a.error(why); true },
+        .Broken(why) => { r.a.error("Video not saved: $why"); true },
+        .Saved(clip) => { r.a.saved(clip.path); true },
+    }
+}
+
+// ---- other programs
+
+priv fn Run.look_after_children(mut r: Run) needs { omacam.sys.Sys } {
+    let i: u64 = 0
+    while i < r.started.len() {
+        let (pid, opens) = r.started[i]
+        if omacam.child.ended(pid) is .Some(code) {
+            if opens && code != 0 { r.a.error("Can't open the photo: no program for it (${code})") }
+            let _ = r.started.swap_remove(i) ?? (pid, opens)
+        } else { i += 1 }
+    }
+}
+
+priv fn Run.open_last(mut r: Run, path: str) needs { omacam.sys.Sys } {
+    let pid = omacam.child.launch(["xdg-open", path.clone()])
+    if pid < 0 { pid = omacam.child.launch(["gio", "open", path.clone()]) }
+    if pid < 0 { r.a.error("Can't open the photo: xdg-open is missing") } else { r.started.push((pid, true)) }
+}
+
+priv const SHUTTER: str = "/usr/share/sounds/freedesktop/stereo/camera-shutter.oga"
+
+/// The freedesktop camera shutter sound, through libcanberra's player, or PipeWire's or
+/// PulseAudio's player on the sound file.
+priv fn Run.play_sound(mut r: Run) needs { omacam.sys.Sys } {
+    let pid = omacam.child.launch(["canberra-gtk-play", "-i", "camera-shutter", "-d", "Camera"])
+    if pid < 0 && omacam.sys.exists(SHUTTER) {
+        pid = omacam.child.launch(["pw-play", SHUTTER.clone()])
+        if pid < 0 { pid = omacam.child.launch(["paplay", SHUTTER.clone()]) }
+    }
+    if pid < 0 { r.log.debug("no way to play the shutter sound") } else { r.started.push((pid, false)) }
+}
+
+// ---- the script
+
+priv fn Run.script(mut r: Run, mut crew: Crew) needs {
+    omacam.sys.Sys, omacam.dl.Dl, omacam.record.Own, omacam.jpeg.Tj, omacam.eye.Eye, std.sys.Env, std.sys.Threads, std.tasks.Tasks, std.os.Libc, omacam.shaping.Native,
+} {
+    while r.step < r.o.steps.len() && r.running {
+        if r.step_at != 0 {
+            // A wait: over, or not yet.
+            if r.a.now < r.step_at { return }
+            r.step_at = 0
+            r.step += 1
+            r.log_state(crew)
+            continue
+        }
+        let step = r.o.steps[r.step].clone()
+        r.log.info("script step=${step.text()}")
+        let now = r.a.now
+        match step {
+            .Wait(ms) => { r.step_at = now + std.num.max(ms, 0) * 1_000_000 + 1; continue },
+            .Zoom(z) => r.a.zoom_to(z, .Preset),
+            .Pinch(z) => { r.a.zoom_to(z, .Gesture); r.a.zoom_released() },
+            .Flip => r.a.flip(),
+            .Shutter => r.a.press_shutter(),
+            .Shot(path) => {
+                r.effects(mut crew)
+                let said = r.picture_of_window(path, crew)
+                if said.is_empty() { r.log.info("window saved path=$path") } else { r.log.warn("window not saved error=$said") }
+            },
+            .Settings(page) => r.a.show_sheet(.Some(match page { "video" => 1, "advanced" => 2, _ => 0 })),
+            .CloseSettings => r.a.show_sheet(.None),
+            .Tap(u, v) => { let l = r.luma_at(u, v, crew); r.a.tapped(u, v, l) },
+            .Mode(m) => r.a.set_mode(match m { "video" => .Video, "night" => .Night, _ => .Photo }),
+            .Hdr(on) => r.a.set_hdr(on),
+            .Pro(on) => r.a.set_pro(on),
+            .ProEdit(which) => r.a.edit(match which { "shutter" => .Shutter, "iso" => .Iso, "wb" => .White, _ => .Focus }),
+            .ProShutter(us) => r.a.set_shutter(if us == 0 { .None } else { .Some(us.to_i32()) }),
+            .Lock => r.a.lock(),
+            .Ev(ev) => r.a.set_ev(ev),
+            .Hold(how) => r.a.hold(how),
+            .Quit => { r.running = false; return },
+        }
+        r.effects(mut crew)
+        r.step += 1
+        r.log_state(crew)
+    }
+}
+
+/// One line with what the debug overlay shows.
+priv fn Run.log_state(mut r: Run, crew: Crew) needs { omacam.sys.Sys, omacam.eye.Eye } {
+    if !r.a.ready { return }
+    if r.last(crew) is .Some((slot, s)) { r.a.luma = omacam.eye.mean(slot, s) }
+    r.log.info(r.a.state_line())
+}
+
+/// Saves what the window shows as a PNG, a pixel for each of the interface's. What went wrong,
+/// or nothing.
+priv fn Run.picture_of_window(mut r: Run, path: str, crew: Crew) -> str needs { omacam.sys.Sys, omacam.eye.Eye, std.os.Libc, omacam.shaping.Native } {
+    let alone = r.a.w <= 0
+    if alone {
+        r.log.info("window not drawn (panel off?): drawing the viewfinder alone mapped=false")
+        r.a.w = 480
+        r.a.h = 1040 + omacam.app.BAR
+    }
+    let (w, h) = (r.a.w, if alone { 1040 } else { r.a.h })
+    let page = omacam.shot.Page.new(w, h)
+    let place = r.a.place()
+    page.fill(place.x, place.y, place.w, place.h, 0xff121212)
+    if r.last(crew) is .Some((slot, s)) {
+        let p = place.spot
+        if p.w > 0 && p.h > 0 { page.picture(p.x, p.y, p.w, p.h, omacam.eye.smaller(slot, s, p.left, p.top, p.wide, p.high, p.w.to_u32(), p.h.to_u32())) }
+    }
+    let lines = r.a.settings.grid.lines()
+    for i in 1..std.num.max(lines, 1) {
+        page.fill(place.x + (place.w.to_f64() * i.to_f64() / lines.to_f64() - 0.5).round().to_i32(), place.y, 1, place.h, 0x59595959)
+        page.fill(place.x, place.y + (place.h.to_f64() * i.to_f64() / lines.to_f64() - 0.5).round().to_i32(), place.w, 1, 0x59595959)
+    }
+    if alone { r.a.w = 0; r.a.h = 0 } else {
+        r.a.begin()
+        for n in 0..omacam.wayland.PANES {
+            r.cv.begin(w, h, 1.0)
+            r.a.draw(n, mut r.cv)
+            if n == omacam.app.SETTINGS && r.a.shading() > 0.0 { page.fill(0, 0, w, h, omacam.canvas.faded(0xff000000, r.a.shading() * (if r.a.theme.dark { 0.5 } else { 0.14 }))) }
+            page.canvas(mut r.cv, if n == omacam.app.SETTINGS { r.a.sheet_drop() } else { 0 })
+        }
+        r.a.dirty = true
+    }
+    if omacam.sys.replace_file(path, page.png().view_of(), 0o644) { "" } else { "$path can't be written" }
+}

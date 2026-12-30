@@ -36,6 +36,14 @@ pub fn App.shading(a: App) -> f64 {
     a.sliding.at(a.now, 250, mut ignored)
 }
 
+/// How far below its place a sheet is.
+pub fn App.sheet_drop(a: App) -> i32 {
+    if !a.narrow() { return 0 }
+    let high = (a.h.to_f64() * 0.75).floor()
+    let pulled = std.f64.min(a.pulled, high)
+    (pulled + (high - pulled) * (1.0 - a.shading())).round().to_i32()
+}
+
 fn App.narrow(a: App) -> bool { a.w < 600 }
 fn App.most_scroll(a: App) -> f64 { std.f64.max(a.room.0 - a.room.1, 0.0) }
 
@@ -203,7 +211,7 @@ fn App.draw_sheet(mut a: App, mut c: omacam.canvas.Canvas) needs { omacam.sys.Sy
     let h = a.h.to_f64()
     let b = if a.narrow() {
         let high = (h * 0.75).floor()
-        box(0.0, (h - high + a.pulled + (high - a.pulled) * (1.0 - shown)).round(), w, high)
+        box(0.0, h - high, w, high)
     } else {
         let wide = std.f64.min(640.0, w - 48.0)
         let high = std.f64.min(676.0, h - 48.0)

@@ -1,0 +1,123 @@
+/// The converter against the same sums done one pixel at a time with fractions.
+namespace omacam.convert
+
+/// Where output pixel (col, row) lies in the picture.
+priv fn place(j: Job, col: f64, row: f64) -> (f64, f64) {
+    let ow = j.out_width.to_f64()
+    let oh = j.out_height.to_f64()
+    // Back from the turn, then from the mirror; 0 to 1.
+    let u = (col + 0.5) / ow
+    let v = (row + 0.5) / oh
+    let (a, b) = match j.turn { 90 => (v, 1.0 - u), 180 => (1.0 - u, 1.0 - v), 270 => (1.0 - v, u), _ => (u, v) }
+    if j.mirror { a = 1.0 - a }
+    (j.x + a * j.w - 0.5, j.y + b * j.h - 0.5)
+}
+
+priv fn channel(j: Job, src: [u8], x: f64, y: f64, c: u64) -> f64 {
+    let px = std.f64.clamp(x, 0.0, j.width.to_f64() - 1.0)
+    let py = std.f64.clamp(y, 0.0, j.height.to_f64() - 1.0)
+    let x0 = std.num.min(px.floor().to_u64(), j.width.to_u64() - 2)
+    let y0 = std.num.min(py.floor().to_u64(), j.height.to_u64() - 2)
+    let fx = px - x0.to_f64()
+    let fy = py - y0.to_f64()
+    let i = (y0 * j.stride.to_u64() + x0) * 4 + c
+    let k = i + j.stride.to_u64() * 4
+    (src[i].to_f64() * (1.0 - fx) + src[i + 4].to_f64() * fx) * (1.0 - fy) + (src[k].to_f64() * (1.0 - fx) + src[k + 4].to_f64() * fx) * fy
+}
+
+/// Brightness and the two colours, not rounded.
+priv fn sample(j: Job, src: [u8], col: f64, row: f64) -> (f64, f64, f64) {
+    let (x, y) = place(j, col, row)
+    let b = channel(j, src, x, y, 0)
+    let g = channel(j, src, x, y, 1)
+    let r = channel(j, src, x, y, 2)
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    (16.0 + luma * 219.0 / 255.0, 128.0 + (b - luma) / 1.8556 * 224.0 / 255.0, 128.0 + (r - luma) / 1.5748 * 224.0 / 255.0)
+}
+
+/// The largest differences in brightness and in colour.
+priv fn worst(j: Job, src: [u8]) -> (f64, f64) {
+    let out: Vec<u8> = Vec.filled(frame_bytes(j.out_width, j.out_height), 0)
+    if !convert(j, src, mut out.view_of_mut()) { return (999.0, 999.0) }
+    let ow = j.out_width.to_u64()
+    let oh = j.out_height.to_u64()
+    let a: f64 = 0.0
+    for r in 0..oh { for c in 0..ow { a = std.f64.max(a, (sample(j, src, c.to_f64(), r.to_f64()).0 - out[r * ow + c].to_f64()).abs()) } }
+    let d: f64 = 0.0
+    for r in 0..oh / 2 {
+        for c in 0..ow / 2 {
+            let u: f64 = 0.0
+            let v: f64 = 0.0
+            let taps: [(f64, f64); 3] = [(-1.0, 0.125), (0.0, 0.25), (1.0, 0.125)]
+            for (dc, w) in taps {
+                for dr in [0.0f64, 1.0f64] {
+                    let s = sample(j, src, std.f64.max(c.to_f64() * 2.0 + dc, 0.0), r.to_f64() * 2.0 + dr)
+                    u += s.1 * w
+                    v += s.2 * w
+                }
+            }
+            let at = r * ow / 2 + c
+            let (gu, gv) = if j.nv12 { (out[ow * oh + r * ow + c * 2], out[ow * oh + r * ow + c * 2 + 1]) } else { (out[ow * oh + at], out[ow * oh * 5 / 4 + at]) }
+            d = std.f64.max(d, std.f64.max((u - gu.to_f64()).abs(), (v - gv.to_f64()).abs()))
+        }
+    }
+    (a, d)
+}
+
+/// Slopes, which every way of scaling keeps; `noise` on the brightness alone.
+priv fn picture(width: u64, height: u64, stride: u64, noise: u32) -> Vec<u8> {
+    let d: Vec<u8> = Vec.filled(stride * height * 4, 0)
+    let seed: u32 = 5
+    for y in 0..height {
+        for x in 0..width {
+            seed = (seed * 75 + 74) % 65537
+            let n = if noise == 0 { 0u64 } else { (seed % noise).to_u64() }
+            let i = (y * stride + x) * 4
+            d[i] = (20 + x * 150 / width + n).to_u8()
+            d[i + 1] = (30 + y * 150 / height + n).to_u8()
+            d[i + 2] = (10 + (width - x) * 80 / width + y * 60 / height + n).to_u8()
+            d[i + 3] = (seed & 0xff).to_u8()
+        }
+    }
+    d
+}
+
+test "every turn, mirror and cut comes out like the plain sums" {
+    let src = picture(180, 320, 190, 0)
+    let parts: [(f64, f64, f64, f64); 4] = [(0.0, 0.0, 180.0, 320.0), (2.0, 4.0, 170.0, 302.0), (33.4, 50.7, 90.5, 160.25), (60.0, 100.0, 20.0, 35.5)]
+    for turn in [0u32, 90, 180, 270] {
+        for mirror in [false, true] {
+            for nv12 in [false, true] {
+                for p in parts {
+                    let (w, h): (u32, u32) = if turn % 180 == 90 { (256, 144) } else { (144, 256) }
+                    let j = Job { width: 180, height: 320, stride: 190, x: p.0, y: p.1, w: p.2, h: p.3, mirror, turn, out_width: w, out_height: h, nv12 }
+                    let (a, c) = worst(j, src)
+                    assert a < 1.6
+                    assert c < 2.2
+                }
+            }
+        }
+    }
+}
+
+test "noise survives the scaling" {
+    let src = picture(180, 320, 180, 70)
+    for turn in [0u32, 90, 180, 270] {
+        let (w, h): (u32, u32) = if turn % 180 == 90 { (320, 184) } else { (184, 320) }
+        let j = Job { width: 180, height: 320, stride: 180, x: 3.3, y: 7.7, w: 170.0, h: 296.0, turn, out_width: w, out_height: h }
+        assert worst(j, src).0 < 2.1
+    }
+}
+
+test "what doesn't fit is refused" {
+    let src = picture(64, 64, 64, 0)
+    let out: Vec<u8> = Vec.filled(frame_bytes(64, 64), 0)
+    let j = Job { width: 64, height: 64, stride: 64, x: 0.0, y: 0.0, w: 64.0, h: 64.0, out_width: 64, out_height: 64 }
+    assert convert(j, src, mut out.view_of_mut())
+    assert !convert(j, src[0..src.len() - 4], mut out.view_of_mut())
+    j.out_width = 72
+    assert !convert(j, src, mut out.view_of_mut())
+    j.out_width = 64
+    j.w = 0.0
+    assert !convert(j, src, mut out.view_of_mut())
+}

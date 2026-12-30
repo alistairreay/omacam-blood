@@ -1,0 +1,307 @@
+/// Merging the aligned frames: a weighted average per tile, where a tile that differs from the
+/// reference by more than the noise explains (it moved, or alignment failed there) gets little or no
+/// weight. Moving things then come from the reference alone: no ghosts, less noise reduction there.
+///
+/// The merge tiles are squares of `TILE` cells every half of that, so up to four cover a cell,
+/// blended with a raised-cosine window that sums to one where tiles overlap (no seams).
+namespace omacam.merge
+
+/// Side of a merge tile in cells, and the step from one to the next.
+priv const TILE: u64 = 32
+priv const STEP: u64 = 16
+/// A tile weighs fully while its mean squared difference from the reference is within this many
+/// times what two noisy copies of a still scene give.
+priv const ROBUST_FREE: f32 = 1.5
+/// How fast the weight falls past that: w = exp(-SLOPE * (r - FREE)).
+priv const ROBUST_SLOPE: f32 = 1.0
+/// A tile that weighs less is left out.
+priv const LEAST_WEIGHT: f32 = 0.001
+/// Brightness bins for the noise estimate (noise depends on brightness).
+priv const NOISE_BINS: u64 = 8
+/// The least noise variance assumed for 8-bit samples (units squared), so that a very clean burst
+/// still tolerates quantization and resampling error.
+priv const MIN_NOISE_VAR: f32 = 1.0
+/// The same for 10-bit samples: the 8-bit floor, four times finer.
+priv const MIN_NOISE_VAR_RAW: f32 = 16.0
+/// Samples of this many frames add up in 16 bits.
+priv const WHOLE_FRAMES: u64 = 64
+
+@derive(Copy)
+priv struct Grid { priv nx: u64, priv ny: u64, priv w: u64, priv h: u64 }
+
+/// The tiles of a picture of `w` x `h` cells, at least a tile each way.
+priv fn grid(w: u64, h: u64) -> Grid requires w >= TILE && h >= TILE {
+    Grid { nx: (w - TILE + STEP - 1) / STEP + 1, ny: (h - TILE + STEP - 1) / STEP + 1, w, h }
+}
+
+/// Left edge of a tile column (top edge of a row, with the picture's height). The last one is moved
+/// in so that it ends at the picture's edge.
+@inline(always)
+priv fn tile_at(i: u64, side: u64) -> u64 { std.num.min(i * STEP, side - TILE) }
+
+/// The raised-cosine window over one tile side, w(i) = sin^2(pi (i + 0.5) / n), then half as many
+/// zeros. Two of them offset by n/2 sum to one.
+priv fn window() -> [f32; 48] {
+    let out: [f32; 48] = [0.0; 48]
+    for i in 0..TILE {
+        let s = std.f32.sin(std.f32.PI * (i.to_f32() + 0.5) / TILE.to_f32())
+        out[i] = s * s
+    }
+    out
+}
+
+/// What the merge did, for the log and the tests.
+pub struct Stats {
+    /// The mean tile weight of each frame but the reference.
+    pub frame_weights: Vec<f32> = [],
+    /// Noise standard deviation (in the samples' units, per channel) of the middle brightness bin.
+    pub noise_sigma: f32 = 0.0,
+    /// How long each stage took, in order.
+    pub timings: Vec<(str, u64)> = [],
+}
+
+/// One aligned tile of one frame: its offset, and the sum of squared differences from the reference
+/// over every other cell each way and every channel (brightness alone misses a coloured object on a
+/// background as bright).
+@derive(Copy)
+priv struct Fit { priv at: Move, priv diff: u32 }
+
+/// `n` values in order, but only the one in the middle is sure to be in place: that one.
+priv fn median(mut v: [f32]) -> Option<f32> {
+    if v.len() == 0 { return .None }
+    let k = v.len() / 2
+    let (lo, hi) = (0u64, v.len() - 1)
+    while lo < hi {
+        let pivot = v[lo + (hi - lo) / 2]
+        let (i, j) = (lo, hi)
+        while true {
+            while v[i] < pivot { i += 1 }
+            while v[j] > pivot { j -= 1 }
+            if i >= j { break }
+            v.swap(i, j)
+            i += 1
+            j -= 1
+        }
+        // Everything up to j is at most the pivot, everything after at least.
+        if k <= j { hi = j } else { lo = j + 1 }
+    }
+    .Some(v[k])
+}
+
+/// The noise variance of one frame per brightness bin, from the burst itself: half the median
+/// squared difference between two aligned frames over the tiles of that brightness (the median
+/// ignores tiles that moved). `diffs` are the tiles' mean squared differences, `means` their
+/// brightness.
+priv fn noise_profile(diffs: [f32], means: [f32], min_var: f32) -> [f32; 8] {
+    let some: Vec<f32> = Vec.with_capacity(diffs.len())
+    for d in diffs { some.push(d) }
+    let all = median(mut some.view_of_mut()) ?? 0.0
+    let out: [f32; 8] = [0.0; 8]
+    for b in 0..NOISE_BINS {
+        let lo = 255.0 * b.to_f32() / NOISE_BINS.to_f32()
+        let hi = 255.0 * (b + 1).to_f32() / NOISE_BINS.to_f32()
+        some.clear()
+        for i in 0..diffs.len() { if means[i] >= lo && means[i] < hi { some.push(diffs[i]) } }
+        // Too few tiles of this brightness to trust: the whole picture's.
+        let m = if some.len() >= 16 { median(mut some.view_of_mut()) ?? all } else { all }
+        out[b] = std.f32.max(0.5 * m, min_var)
+    }
+    out
+}
+
+priv fn bin_of(mean: f32) -> u64 { std.num.min((mean / 255.0 * NOISE_BINS.to_f32()).to_u64(), NOISE_BINS - 1) }
+
+/// The weight of one aligned tile of one frame, given its difference from the reference and the
+/// noise variance at its brightness.
+priv fn robust_weight(msd: f32, noise_var: f32) -> f32 {
+    // Two independent noisy copies of the same scene differ by 2 sigma^2.
+    let r = msd / (2.0 * noise_var)
+    if r <= ROBUST_FREE { 1.0 } else { std.f32.exp(-ROBUST_SLOPE * (r - ROBUST_FREE)) }
+}
+
+/// The two words of a cell of 32-bit pixels: blue and red, then green.
+priv const PAIR: u32 = 0x00ff_00ff
+priv const LOW: u32 = 0x0000_00ff
+
+@inline(always)
+priv fn halves(v: simd<u32, 8>) -> simd<i16, 16> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v, mut b, 0)
+    std.simd.i16x16.load(b, 0)
+}
+
+/// Every other of sixteen cells.
+@inline(always)
+priv fn every_other(line: [u8], at: u64) -> simd<u32, 8> {
+    let (x, y) = (std.simd.u32x8.load(line, at).to_array(), std.simd.u32x8.load(line, at + 32).to_array())
+    std.simd.u32x8.from_array([x[0], x[2], x[4], x[6], y[0], y[2], y[4], y[6]])
+}
+
+@inline(always)
+priv fn squares(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<i32, 8> {
+    let d = std.simd.i16x16.wrapping_sub(halves(a), halves(b))
+    std.simd.i16x16.madd(d, d)
+}
+
+/// Squared differences over every other cell of one line of a tile: 32 cells of four bytes.
+@inline(always)
+@overflow(wrap)
+priv fn line_diff(raw: bool, a: [u8], b: [u8]) -> simd<i32, 8> {
+    let (p0, q0) = (every_other(a, 0), every_other(b, 0))
+    let (p1, q1) = (every_other(a, 64), every_other(b, 64))
+    if raw { return squares(p0, q0) + squares(p1, q1) }
+    let (pair, low, by) = (u8s(PAIR), u8s(LOW), u8s(8))
+    squares(p0 & pair, q0 & pair) + squares((p0 >> by) & low, (q0 >> by) & low) + squares(p1 & pair, q1 & pair) + squares((p1 >> by) & low, (q1 >> by) & low)
+}
+
+/// The sum of squared differences between the reference's tile at (x, y) and the frame's moved by
+/// `o`. `kept` are the reference's samples from cell row `top` on, where they had to be unpacked.
+@inline(never)
+@overflow(wrap)
+priv fn tile_diff(b: Burst, reference: u64, f: u64, kept: [u8], top: u64, x: u64, y: u64, o: Move) -> u32 {
+    let sum = i8s(0)
+    let (sx, sy) = (x.to_i64() + o.x.to_i64(), y.to_i64() + o.y.to_i64())
+    let room: [u8; 256] = [0; 256]
+    if b.raw {
+        let bytes = b.w * 4
+        for j in 0..TILE {
+            // Two rows of samples to every other row of quads.
+            let i = ((y + j / 2 * 2 - top) * 2 + j % 2) * bytes + x * 4
+            let there = line(b, f, sx, sy + (j / 2 * 2).to_i64(), TILE, j % 2 == 1, mut room)
+            sum = sum + line_diff(true, kept[i..i + 128], there[0..128])
+        }
+        return sum.reduce_add().to_u32()
+    }
+    let here: [u8] = b.frames[reference]
+    for j in 0..TILE / 2 {
+        let i = (y + 2 * j) * b.stride + x * 4
+        let there = line(b, f, sx, sy + (2 * j).to_i64(), TILE, false, mut room)
+        sum = sum + line_diff(false, here[i..i + 128], there[0..128])
+    }
+    sum.reduce_add().to_u32()
+}
+
+/// Everything about one band of tile rows: every frame's offsets on it, and the tiles' brightness.
+priv struct Band { priv fits: Vec<Fit>, priv means: Vec<f32> }
+
+/// Refines the offsets of tile rows `from..to` of every frame at full resolution, and measures how
+/// much the tiles still differ.
+priv fn align_band(b: Burst, g: Grid, reference: u64, fields: Vec<Option<Field>>, from: u64, to: u64) -> Band {
+    let w = b.w
+    let (top, bottom) = (tile_at(from, g.h), tile_at(to - 1, g.h) + TILE)
+    let n = g.nx * (to - from)
+    let roll = rolling(w)
+    let col: Vec<f32> = Vec.filled(w + 16, 0.0)
+    let base: Vec<f32> = Vec.filled(w * (bottom - top), 0.0)
+    for y in top..bottom { blur_row(b, reference, y, mut roll, mut col.view_of_mut(), mut base.view_of_mut(), (y - top) * w) }
+    let a = Window { px: base.view_of(), stride: w, left: 0, top: top.to_i32(), right: w.to_i32(), bottom: bottom.to_i32() }
+
+    // The reference's samples where the tiles are compared, and its brightness there.
+    let bytes = w * 4
+    let kept: Vec<u8> = if b.raw { Vec.filled((bottom - top) * 2 * bytes + 64, 0) } else { [] }
+    if b.raw {
+        for y in top..bottom {
+            let at = (y - top) * 2 * bytes
+            unpack_groups(b.frames[reference], 2 * y * b.stride, w / 2, mut kept.slice_mut(at, at + bytes))
+            unpack_groups(b.frames[reference], (2 * y + 1) * b.stride, w / 2, mut kept.slice_mut(at + bytes, at + 2 * bytes))
+        }
+    }
+    let means: Vec<f32> = Vec.with_capacity(n)
+    let lumas: Vec<f32> = Vec.filled(TILE / 2 * (w + 8), 0.0)
+    for ty in from..to {
+        let y0 = tile_at(ty, g.h)
+        for j in 0..TILE / 2 {
+            luma_cells(b, reference, 0, (y0 + 2 * j).to_i64(), w, mut lumas.slice_mut(j * (w + 8), (j + 1) * (w + 8)), mut roll.room.view_of_mut(), mut roll.room2.view_of_mut())
+        }
+        for tx in 0..g.nx {
+            let x0 = tile_at(tx, g.w)
+            let mean: f32 = 0.0
+            for j in 0..TILE / 2 {
+                let row = lumas[j * (w + 8) + x0..j * (w + 8) + x0 + TILE]
+                for i in 0..TILE / 2 { mean += row[2 * i] }
+            }
+            means.push(mean / 256.0)
+        }
+    }
+
+    let fits: Vec<Fit> = Vec.filled(n * b.frames.len(), Fit { at: Move {}, diff: 0 })
+    let patch = empty_patch()
+    let pad = PLANE_PAD
+    let stride = w + 2 * pad
+    let block: Vec<f32> = []
+    for f in 0..b.frames.len() {
+        if f == reference { continue }
+        // The rows most of the band's tiles look at.
+        let (lo, hi) = band_reach(fields[f], top, bottom)
+        let first = top.to_i64() + lo.to_i64()
+        let most = (bottom.to_i64() + hi.to_i64() - first).to_u64()
+        if block.len() < most * stride { block = Vec.filled(most * stride, 0.0) }
+        roll.has = [NO_ROW; 3]
+        patch.h = 0
+        let rows: u64 = 0
+        for ty in from..to {
+            let y0 = tile_at(ty, g.h)
+            // Just before the tiles need them, so that they are still in the cache.
+            let need = std.num.min((y0.to_i64() + TILE.to_i64() + hi.to_i64() - first).to_u64(), most)
+            while rows < need {
+                let y = first + rows.to_i64()
+                let at = rows * stride
+                rows += 1
+                if y > 0 && y < b.h.to_i64() || at == 0 {
+                    blur_row(b, f, inside(y, b.h), mut roll, mut col.view_of_mut(), mut block.view_of_mut(), at + pad)
+                    let line = block.slice_mut(at, at + stride)
+                    for x in 0..pad {
+                        line[x] = line[pad]
+                        line[pad + w + x] = line[pad + w - 1]
+                    }
+                } else {
+                    let all = block.view_of_mut()
+                    all.copy_within(at, at - stride, stride)
+                }
+            }
+            let win = Window { px: block.view_of(), stride, left: 0 - pad.to_i32(), top: first.to_i32(), right: (w + pad).to_i32(), bottom: (first + rows.to_i64()).to_i32() }
+            let moved = Moved { win, level: .None, burst: b, f, w: w.to_i32(), h: b.h.to_i32() }
+            for tx in 0..g.nx {
+                let x0 = tile_at(tx, g.w)
+                let (guesses, radius) = if fields[f] is .Some(field) {
+                    (guesses_at(field, (x0 + STEP) / 2, (y0 + STEP) / 2), FINE_RADIUS)
+                } else {
+                    // A picture too small for a pyramid: search near zero.
+                    (Guesses { n: 1 }, COARSE_RADIUS)
+                }
+                let at = search(a, moved, mut patch, x0, y0, TILE, TILE, guesses, radius)
+                fits[f * n + (ty - from) * g.nx + tx] = Fit { at, diff: tile_diff(b, reference, f, kept, top, x0, y0, at) }
+            }
+        }
+    }
+    Band { fits, means }
+}
+
+/// How far above and below their own rows most tiles of cell rows `top..bottom` look. A row more
+/// costs as much as the tiles of about one place of the field do when they have to put their cells
+/// together themselves.
+priv fn band_reach(field: Option<Field>, top: u64, bottom: u64) -> (i32, i32) {
+    let .Some(f) = field else { return (0 - COARSE_RADIUS, COARSE_RADIUS) }
+    let from = std.num.min(top / 2 / LEVEL_TILE, f.ny - 1)
+    let to = std.num.min(bottom / 2 / LEVEL_TILE + 1, f.ny)
+    let ys: Vec<i32> = []
+    for i in (if from == 0 { 0 } else { from - 1 }) * f.nx..to * f.nx { ys.push(2 * f.moves[i].y) }
+    ys.sort()
+    let n = ys.len()
+    let mid = ys[n / 2]
+    let (lo, hi) = (mid, mid)
+    let (lo_cost, hi_cost) = ((n / 2).to_i32(), (n - 1 - n / 2).to_i32())
+    for i in 0..n {
+        let i32s = i.to_i32()
+        if ys[i] <= mid && mid - ys[i] <= BAND_REACH && i32s + (mid - ys[i]) < lo_cost {
+            lo = ys[i]
+            lo_cost = i32s + (mid - ys[i])
+        }
+        let after = (n - 1 - i).to_i32()
+        if ys[i] >= mid && ys[i] - mid <= BAND_REACH && after + (ys[i] - mid) < hi_cost {
+            hi = ys[i]
+            hi_cost = after + (ys[i] - mid)
+        }
+    }
+    (lo - FINE_RADIUS, hi + FINE_RADIUS)
+}

@@ -1,0 +1,48 @@
+/// The window as a picture, for scripts: put together in memory the way the compositor does it.
+namespace omacam.shot
+
+pub struct Page { w: i32, h: i32, pixels: Vec<u32> }
+
+pub fn Page.new(w: i32, h: i32) -> Page { Page { w, h, pixels: Vec.filled((w * h).to_u64(), 0xff000000) } }
+
+/// One colour, with its alpha multiplied in.
+pub fn Page.fill(mut p: Page, x: i32, y: i32, wide: i32, high: i32, color: u32) {
+    for yy in std.num.max(y, 0)..std.num.min(y + high, p.h) {
+        for xx in std.num.max(x, 0)..std.num.min(x + wide, p.w) {
+            let at = (yy * p.w + xx).to_u64()
+            p.pixels[at] = omacam.canvas.lay(p.pixels[at], color)
+        }
+    }
+}
+
+pub fn Page.picture(mut p: Page, x: i32, y: i32, wide: i32, high: i32, from: Vec<u32>) {
+    for yy in std.num.max(y, 0)..std.num.min(y + high, p.h) {
+        for xx in std.num.max(x, 0)..std.num.min(x + wide, p.w) {
+            let at = (yy * p.w + xx).to_u64()
+            p.pixels[at] = omacam.canvas.lay(p.pixels[at], from[((yy - y) * wide + xx - x).to_u64()])
+        }
+    }
+}
+
+/// What a canvas of the page's size holds, so many pixels lower.
+pub fn Page.canvas(mut p: Page, mut c: omacam.canvas.Canvas, drop: i32) needs { omacam.sys.Sys } {
+    let bytes = (p.w * p.h).to_u64() * 4
+    let base = omacam.sys.map_pages(bytes)
+    if base == 0 { return }
+    let none: Vec<u32> = []
+    c.repaint()
+    let _ = c.render(mut none, base)
+    c.repaint()
+    let data: Vec<u8> = Vec.filled(bytes, 0)
+    let _ = omacam.sys.Sys.copy_from(mut data.view_of_mut(), base, bytes)
+    let _ = omacam.sys.Sys.munmap(base, bytes)
+    let from: Vec<u32> = []
+    for i in 0..bytes / 4 { from.push(std.bytes.load_u32_le(data, i * 4)) }
+    p.picture(0, drop, p.w, p.h, from)
+}
+
+pub fn Page.png(p: Page) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for v in p.pixels { b.push_u32_le(v) }
+    omacam.png.encode(b.view_of(), p.w.to_u64(), p.h.to_u64())
+}

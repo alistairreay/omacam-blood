@@ -1,0 +1,76 @@
+/// Moments as files and their tags write them.
+namespace omacam.clock
+
+/// A moment in the machine's own time zone.
+@derive(Copy)
+pub struct Moment {
+    pub local: omacam.sys.Local,
+    /// Milliseconds of the second.
+    pub ms: i64 = 0,
+    /// Minutes before UTC's own time, for places east of Greenwich.
+    pub ahead: i64 = 0,
+}
+
+pub fn now() -> Moment needs { omacam.sys.Sys } {
+    let (seconds, ms) = omacam.sys.wall()
+    let l = omacam.sys.local_time(seconds)
+    let as_utc = days(l.year.to_i64(), l.month.to_i64() + 1, l.day.to_i64()) * 86400 + l.hour.to_i64() * 3600 + l.minute.to_i64() * 60 + l.second.to_i64()
+    Moment { local: l, ms, ahead: (as_utc - seconds) / 60 }
+}
+
+/// Days from 1 January 1970.
+pub fn days(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let of_era = y - era * 400
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+/// Year, month and day so many days after 1 January 1970.
+pub fn date(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+fn two(v: i64) -> str { if v < 10 { "0$v" } else { "$v" } }
+
+/// `20260930_172501`, for a file's name.
+pub fn Moment.stamp(m: Moment) -> str {
+    let l = m.local
+    "${l.year}${two(l.month.to_i64() + 1)}${two(l.day.to_i64())}_${two(l.hour.to_i64())}${two(l.minute.to_i64())}${two(l.second.to_i64())}"
+}
+
+/// `2026:09:30 17:25:01`.
+pub fn Moment.exif(m: Moment) -> str {
+    let l = m.local
+    "${l.year}:${two(l.month.to_i64() + 1)}:${two(l.day.to_i64())} ${two(l.hour.to_i64())}:${two(l.minute.to_i64())}:${two(l.second.to_i64())}"
+}
+
+/// `+02:00`.
+pub fn Moment.zone(m: Moment) -> str {
+    let by = m.ahead.abs()
+    "${if m.ahead < 0 { "-" } else { "+" }}${two(by / 60)}:${two(by % 60)}"
+}
+
+/// `2026-09-30T17:25:01+02:00`.
+pub fn Moment.iso(m: Moment) -> str {
+    let l = m.local
+    "${l.year}-${two(l.month.to_i64() + 1)}-${two(l.day.to_i64())}T${two(l.hour.to_i64())}:${two(l.minute.to_i64())}:${two(l.second.to_i64())}${m.zone()}"
+}
+
+/// Three digits.
+pub fn Moment.fraction(m: Moment) -> str { if m.ms < 10 { "00${m.ms}" } else if m.ms < 100 { "0${m.ms}" } else { "${m.ms}" } }
+
+/// The UTC day as `2026:09:30`, and the hour, minute and second.
+pub fn utc(ms: i64) -> (str, u32, u32, f64) {
+    let s = ms / 1000
+    let (y, m, d) = date(s / 86400)
+    ("$y:${two(m)}:${two(d)}", (s / 3600 % 24).to_u32(), (s / 60 % 60).to_u32(), (ms % 60000).to_f64() / 1000.0)
+}

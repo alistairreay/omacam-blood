@@ -35,6 +35,33 @@ pub enum Step {
     Quit,
 }
 
+/// A step as the log names it.
+pub fn Step.text(s: Step) -> str {
+    match s {
+        .Wait(ms) => if ms >= 1000 { "Wait(${ms.to_f64() / 1000.0}s)" } else { "Wait(${ms}ms)" },
+        .Zoom(z) => "Zoom(${real(z)})",
+        .Pinch(z) => "Pinch(${real(z)})",
+        .Flip => "Flip",
+        .Shutter => "Shutter",
+        .Shot(path) => "Shot(\"$path\")",
+        .Settings(page) => "Settings(\"$page\")",
+        .CloseSettings => "CloseSettings",
+        .Tap(u, v) => "Tap(${real(u)}, ${real(v)})",
+        .Mode(m) => "Mode(\"$m\")",
+        .Hdr(on) => "Hdr($on)",
+        .Pro(on) => "Pro($on)",
+        .ProEdit(which) => "ProEdit(\"$which\")",
+        .ProShutter(us) => "ProShutter($us)",
+        .Lock => "Lock",
+        .Ev(v) => "Ev(${real(v)})",
+        .Hold(how) => "Hold(\"${match how { .Normal => "normal", .LeftUp => "left", .RightUp => "right", .BottomUp => "upside-down" }}\")",
+        .Quit => "Quit",
+    }
+}
+
+/// A float with its point.
+priv fn real(v: f64) -> str { let t = "$v"; if t.contains(".") || t.contains("e") { t } else { "$t.0" } }
+
 pub struct Wrong { pub message: str }
 
 priv fn number(s: str) -> Option<f64> {

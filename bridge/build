@@ -1,0 +1,9 @@
+#!/bin/bash
+# Builds libomacam-camera.so. CXX, CXXFLAGS and PKG_CONFIG_PATH as usual; the first argument is
+# where to put it.
+set -euo pipefail
+cd "$(dirname "$0")"
+${CXX:-g++} -std=c++17 -Os ${CXXFLAGS:-} -fPIC -shared -fvisibility=hidden -fvisibility-inlines-hidden \
+    -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-plt -ffunction-sections -fdata-sections -flto -Wall -Wextra \
+    $(pkg-config --cflags libcamera) omacam-camera.cpp -o "${1:-libomacam-camera.so}" \
+    -Wl,--gc-sections,-O1,-z,relro,-z,now,--as-needed,-soname,libomacam-camera.so -s ${LDFLAGS:-} $(pkg-config --libs libcamera)

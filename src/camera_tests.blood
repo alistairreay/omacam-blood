@@ -1,0 +1,102 @@
+namespace omacam.camera
+
+test "the part of the picture a view needs" {
+    let up = omacam.backend.size(1136, 2016)
+    assert part(omacam.backend.View {}, up) == omacam.turn.Part { x: 0, y: 0, w: 1136, h: 2016 }
+    // Grown to multiples of four, never past the edge.
+    assert part(omacam.backend.View { left: 0.1, right: 0.9 }, up) == omacam.turn.Part { x: 112, y: 0, w: 912, h: 2016 }
+    assert part(omacam.backend.View { top: 0.5, bottom: 2.0 }, up) == omacam.turn.Part { x: 0, y: 1008, w: 1136, h: 1008 }
+    assert part(omacam.backend.View { right: 0.999 }, omacam.backend.size(1006, 758)) == omacam.turn.Part { x: 0, y: 0, w: 1006, h: 758 }
+    // One that makes no sense shows everything.
+    assert part(omacam.backend.View { left: 0.7, right: 0.2 }, up) == omacam.turn.Part { x: 0, y: 0, w: 1136, h: 2016 }
+}
+
+test "a raw picture has to match the processed one" {
+    let got = omacam.bridge.Proposal { size: omacam.backend.size(4072, 3064), raw_size: omacam.backend.size(4080, 3064), first_red: .Some((1, 0)) }
+    assert fits(got)
+    got.raw_size = omacam.backend.size(4089, 3064)
+    assert !fits(got)
+    got.raw_size = omacam.backend.size(4071, 3064)
+    assert !fits(got)
+    got.raw_size = omacam.backend.size(4080, 3072)
+    assert !fits(got)
+    got.raw_size = omacam.backend.size(4072, 3064)
+    got.first_red = .None
+    assert !fits(got)
+}
+
+test "the list of cameras is the original's" {
+    let cameras = omacam.fake.Fake.new(omacam.fake.Options {}).cameras()
+    let odd = cameras[0].clone()
+    odd.id = "/base/odd"
+    odd.model = "ov"
+    odd.rotation = 0
+    cameras.push(odd)
+    let text = describe(cameras, omacam.lens.TableSpec.builtin(["google,cheetah"]))
+    assert text.contains("main        1.00x  rotation  90 (turned 270 clockwise)  /base/soc@0/usi@109000c0/i2c@10900000/camera-sensor@3d  (s5kgn1)\n")
+    assert text.contains("tele        4.78x  rotation 270 (turned  90 clockwise)  /base/soc@0/usi@109300c0/i2c@10930000/camera-sensor@2d  (s5kgm5)\n")
+}
+
+test "a list without lenses" {
+    let c = omacam.backend.CameraInfo { id: "a", location: .External, rotation: 0, model: "m" }
+    let d = omacam.backend.CameraInfo { id: "b", location: .External, rotation: 180, model: "" }
+    let spec = omacam.lens.TableSpec.builtin(["google,cheetah"])
+    let lines = describe([c, d], spec)
+    assert lines.ends_with("  b  ()\n")
+}
+
+/// Waits for events until `done` frames came.
+priv fn frames(c: Camera, pool: std.sync.Shared<std.sync.Mutex<omacam.pool.Pool>>, count: u64, mut last: Option<omacam.backend.Frame>) -> u64 needs { omacam.sys.Sys } {
+    let got: u64 = 0
+    let end = omacam.sys.now_ms() + 3000
+    while got < count && omacam.sys.now_ms() < end {
+        let _ = omacam.sys.wait_for(c.fd(), 100)
+        let events: Vec<omacam.backend.Event> = []
+        let lines: Vec<Line> = []
+        c.take(mut events, mut lines)
+        for e in move events {
+            if move e is .Frame(f) {
+                if f.pixels is .Slot(id) { omacam.pool.drop(pool, id) }
+                got += 1
+                last = .Some(f)
+            }
+        }
+    }
+    got
+}
+
+test "made up cameras fill slots, upright" {
+    provide { std.Unsafe } { provide { omacam.sys.Sys, omacam.dl.Dl, omacam.bridge.Bridge, Turner, std.sys.Threads.Live, std.sys.Env.Empty } {
+        let pool = omacam.pool.new()
+        let options = Options { fake: .Some(omacam.fake.Options { frame_interval: 5_000_000 }) }
+        let .Some(c) = start(options, pool) else {
+            std.sync.Shared.release_mutex(move pool)
+            assert false
+            return
+        }
+        let id = "/base/soc@0/usi@109000c0/i2c@10900000/camera-sensor@3d"
+        let seen: Option<omacam.backend.Frame> = .None
+        c.look(omacam.backend.View { generation: 1, rotation: 270, mirror: true, left: 0.25, right: 0.75 })
+        c.send(.Start { generation: 1, camera: id.clone(), stream: omacam.backend.StreamRequest {}, controls: omacam.backend.Controls {} })
+        assert frames(c, pool, 3, mut seen) >= 3
+        let ok = false
+        if seen is .Some(f) {
+            ok = f.generation == 1 && f.pixels is .Slot(_) && f.shown.rotation == 270 && f.shown.mirror && f.shown.stride % 16 == 0
+                && f.shown.upright == omacam.turn.upright(f.size, 270) && f.shown.width < f.shown.upright.width
+        }
+        assert ok
+        // A still keeps what the sensor gave.
+        c.send(.Start { generation: 2, camera: id, stream: omacam.backend.StreamRequest { purpose: .Still, raw: true }, controls: omacam.backend.Controls {} })
+        ok = false
+        for _ in 0..50 {
+            let _ = frames(c, pool, 1, mut seen)
+            if seen is .Some(f) && f.generation == 2 {
+                ok = f.pixels is .Memory(_) && f.raw is .Some(_)
+                break
+            }
+        }
+        assert ok
+        c.end()
+        std.sync.Shared.release_mutex(move pool)
+    } }
+}

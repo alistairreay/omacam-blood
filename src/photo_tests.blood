@@ -1,0 +1,114 @@
+/// The photo pipeline against what the original's code makes of the same frames.
+namespace omacam.photo
+
+@derive(Copy)
+struct Case {
+    seed: u32,
+    width: u32,
+    height: u32,
+    stride: u32,
+    layout: u64,
+    window: Window,
+    turn: u32,
+    aspect: f64,
+    mirror: bool,
+    half: bool,
+    size: (u32, u32),
+    /// Checksums (FNV-1a) of the picture and of the small one.
+    pixels: u64,
+    thumb: u64,
+}
+
+priv const CASES: [Case; 14] = [
+    Case { seed: 1, width: 64, height: 48, stride: 224, layout: 2, window: Window { x: 0, y: 0, width: 64, height: 48 }, turn: 0, aspect: 1.3333333333333333, mirror: false, half: false, size: (64, 48), pixels: 0x47943c8879b1233a, thumb: 0x997549f40987e8b7 },
+    Case { seed: 3, width: 102, height: 78, stride: 424, layout: 0, window: Window { x: 6, y: 10, width: 96, height: 68 }, turn: 90, aspect: 0.5625, mirror: true, half: false, size: (54, 96), pixels: 0x30143fa6dd4ad1a7, thumb: 0x8f30a844cd54341e },
+    Case { seed: 5, width: 64, height: 48, stride: 224, layout: 2, window: Window { x: 0, y: 6, width: 36, height: 14 }, turn: 0, aspect: 1.0, mirror: true, half: false, size: (14, 14), pixels: 0x248b92b628c5a3e7, thumb: 0x248b92b628c5a3e7 },
+    Case { seed: 9, width: 64, height: 48, stride: 208, layout: 3, window: Window { x: 8, y: 0, width: 44, height: 24 }, turn: 180, aspect: 1.3333333333333333, mirror: true, half: false, size: (32, 24), pixels: 0x9ca8b124f10f7052, thumb: 0x0f6b9a20f6e6e3e3 },
+    Case { seed: 11, width: 102, height: 78, stride: 338, layout: 3, window: Window { x: 10, y: 2, width: 92, height: 32 }, turn: 270, aspect: 1.0, mirror: false, half: false, size: (32, 32), pixels: 0x8498114b6b99bb8e, thumb: 0x8498114b6b99bb8e },
+    Case { seed: 15, width: 102, height: 78, stride: 424, layout: 0, window: Window { x: 14, y: 8, width: 84, height: 42 }, turn: 180, aspect: 1.3333333333333333, mirror: true, half: true, size: (28, 21), pixels: 0x120011466873ec2a, thumb: 0x618ed8711e17491a },
+    Case { seed: 17, width: 64, height: 48, stride: 272, layout: 1, window: Window { x: 6, y: 8, width: 26, height: 36 }, turn: 270, aspect: 0.75, mirror: false, half: false, size: (18, 26), pixels: 0x83b3f770e55d5196, thumb: 0xbed60c4b0e58bbdf },
+    Case { seed: 19, width: 102, height: 78, stride: 338, layout: 2, window: Window { x: 0, y: 0, width: 102, height: 78 }, turn: 90, aspect: 0.0, mirror: true, half: false, size: (78, 102), pixels: 0xafc789f41c3c65a0, thumb: 0xfce194749fd9d474 },
+    Case { seed: 21, width: 64, height: 48, stride: 288, layout: 0, window: Window { x: 0, y: 0, width: 32, height: 42 }, turn: 90, aspect: 0.75, mirror: false, half: false, size: (24, 32), pixels: 0x53ed8beffba68aae, thumb: 0xa21586f3dfac7743 },
+    Case { seed: 23, width: 102, height: 78, stride: 440, layout: 0, window: Window { x: 14, y: 8, width: 72, height: 26 }, turn: 0, aspect: 0.5625, mirror: true, half: true, size: (7, 13), pixels: 0x7bd86b111ba41b40, thumb: 0x792d42e1a63da7b3 },
+    Case { seed: 25, width: 64, height: 48, stride: 256, layout: 0, window: Window { x: 0, y: 0, width: 64, height: 48 }, turn: 90, aspect: 0.75, mirror: true, half: true, size: (24, 32), pixels: 0x8b34a20a4aade28e, thumb: 0x2ad3ce6eb8c6f642 },
+    Case { seed: 27, width: 102, height: 78, stride: 338, layout: 3, window: Window { x: 4, y: 6, width: 92, height: 38 }, turn: 270, aspect: 1.7777777777777777, mirror: true, half: true, size: (19, 10), pixels: 0xf80202af4de5ffad, thumb: 0xb4b42453f47bbb9d },
+    Case { seed: 29, width: 64, height: 48, stride: 256, layout: 0, window: Window { x: 10, y: 10, width: 28, height: 16 }, turn: 270, aspect: 1.7777777777777777, mirror: false, half: true, size: (8, 4), pixels: 0x346ccf82885ff2f2, thumb: 0x93aadc94bc436d8b },
+    Case { seed: 37, width: 64, height: 48, stride: 272, layout: 0, window: Window { x: 0, y: 0, width: 64, height: 48 }, turn: 270, aspect: 1.3333333333333333, mirror: false, half: false, size: (48, 36), pixels: 0x8ab3d0d1f5601c60, thumb: 0x7be785dd2eb06bef },
+]
+
+@overflow(wrap)
+priv fn checksum(d: [u32]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for v in d { for b in 0u32..4 { h = (h ^ ((v | 0xff000000) >> (b * 8) & 0xff).to_u64()) * 0x100000001b3 } }
+    h
+}
+
+/// The frame that the program which made the checksums used: slopes with noise.
+@overflow(wrap)
+priv fn noise(c: Case, bpp: u32) -> Vec<u8> {
+    let at = c.seed
+    let d: Vec<u8> = Vec.filled((c.stride * c.height).to_u64(), 0)
+    for y in 0..c.height {
+        for x in 0..c.width {
+            at = at * 1664525 + 1013904223
+            let n = at >> 8
+            let i = (y * c.stride + x * bpp).to_u64()
+            d[i] = (x * 255 / c.width + (n & 7) & 0xff).to_u8()
+            d[i + 1] = (y * 255 / c.height + (n >> 3 & 7) & 0xff).to_u8()
+            d[i + 2] = (((x + y) & 0xff) ^ (n >> 6 & 15)).to_u8()
+            if bpp == 4 { d[i + 3] = (n >> 10 & 0xff).to_u8() }
+        }
+    }
+    d
+}
+
+test "cut, turned, shaped, mirrored and halved to the same bytes as the original" {
+    let layouts: [omacam.backend.Layout; 4] = [.Xrgb8888, .Xbgr8888, .Rgb888, .Bgr888]
+    for c in CASES {
+        let s = Source { size: omacam.backend.size(c.width, c.height), stride: c.stride, layout: layouts[c.layout] }
+        let d = noise(c, s.layout.bytes_per_pixel())
+        assert enough(s, d.len())
+        let .Some(p) = plan(s, Finish { window: c.window, turn: c.turn, mirror: c.mirror, half: c.half, aspect: if c.aspect == 0.0 { .None } else { .Some(c.aspect) } }) else { assert false; continue }
+        assert p.width == c.size.0 && p.height == c.size.1
+        let w = p.width.to_u64()
+        let all: Vec<u32> = Vec.filled(w * p.height.to_u64(), 0)
+        // In strips, as the encoder takes them.
+        let y: u64 = 0
+        while y < p.height.to_u64() {
+            let n = std.num.min(p.height.to_u64() - y, 24)
+            let strip: Vec<u32> = Vec.filled(w * n, 0)
+            rows(p, d, y, n, mut strip.view_of_mut())
+            for i in 0..w * n { all[y * w + i] = strip[i] }
+            y += n
+        }
+        assert checksum(all) == c.pixels
+        assert checksum(thumbnail(p, d).pixels) == c.thumb
+    }
+}
+
+priv fn rect(r: Window) -> (u32, u32, u32, u32) { (r.x, r.y, r.width, r.height) }
+
+test "windows become even pixels inside the frame" {
+    let nan: f64 = std.f64.NAN
+    assert rect(window_rect(4080, 3072, 0.0, 0.0, 4080.0, 3072.0)) == (0, 0, 4080, 3072)
+    assert rect(window_rect(4080, 3072, 1019.6, 768.2, 2040.4, 1536.9)) == (1020, 768, 2040, 1536)
+    // Past the edges: held inside.
+    assert rect(window_rect(100, 50, 90.0, -5.0, 40.0, 80.0)) == (60, 0, 40, 50)
+    assert rect(window_rect(100, 50, nan, 0.0, nan, 10.0)) == (0, 0, 100, 10)
+}
+
+test "a crop keeps the centre" {
+    let nan: f64 = std.f64.NAN
+    assert rect(crop_rect(4080, 3072, 2.0)) == (1020, 768, 2040, 1536)
+    assert rect(crop_rect(4080, 3072, 1.0)) == (0, 0, 4080, 3072)
+    assert rect(crop_rect(4080, 3072, 0.5)) == (0, 0, 4080, 3072)
+    assert rect(crop_rect(4080, 3072, nan)) == (0, 0, 4080, 3072)
+}
+
+test "short data and windows outside are refused" {
+    let s = Source { size: omacam.backend.size(16, 4), stride: 64 }
+    assert enough(s, 256)
+    assert enough(s, 64 * 3 + 64)
+    assert !enough(s, 10)
+    assert !(plan(s, Finish { window: Window { x: 14, y: 0, width: 4, height: 4 } }) is .Some(_))
+}

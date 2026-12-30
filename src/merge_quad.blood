@@ -1,0 +1,110 @@
+/// Quad-Bayer stills: a sensor's unbinned mode that reads its 2x2 groups of same-colour pixels as
+/// they sit (Komodo's main camera at 8160x6144, a "Tetra" pattern), so every 4x4 tile is
+///
+/// ```text
+/// G G R R
+/// G G R R
+/// B B G G
+/// B B G G
+/// ```
+///
+/// for a GRBG sensor. The software ISP debayers 2x2 patterns, and on this it gives a gray picture.
+/// `develop_quad_bayer` turns the window it is asked for into an ordinary Bayer picture by moving
+/// five pairs of pixels in each tile (each to a neighbour of the same colour, one pixel or one
+/// diagonal away), then finishes it as the ISP would. Moving pixels shifts some samples by a pixel,
+/// which shows as faint zippering on sharp edges at full size; it costs nothing and needs no white
+/// balance, which a sensor's own remosaic does.
+namespace omacam.merge
+
+/// Context kept around the window so the debayer and the post-filter see real neighbours at its
+/// edges, in pixels (a multiple of 4).
+priv const MARGIN: u64 = 8
+
+priv const OUTER: u64 = 0xffff_0000_0000_ffff
+priv const SECOND: u64 = 0x0000_0000_ffff_0000
+priv const THIRD: u64 = 0x0000_ffff_0000_0000
+
+/// Two rows of the Bayer picture from three of the quad-Bayer one's, as 16-bit numbers: the upper
+/// two rows of a tile from its first three, or the `lower` two from its last three. They go to
+/// `out` as floats at `top` and `bottom`, sixteen at a time.
+///
+/// A tile's Bayer rows are (row, column) (0,0) (0,2) (0,1) (0,3), then (2,0) (1,1) (2,1) (2,3),
+/// then (1,0) (1,2) (2,2) (1,3), then (3,0) (3,2) (3,1) (3,3).
+@inline(never)
+@overflow(wrap)
+priv fn remosaic(a: [u8], b: [u8], c: [u8], lower: bool, w: u64, mut out: [f32], top: u64, bottom: u64) {
+    let x: u64 = 0
+    while x < w {
+        let up: [u8; 32] = [0; 32]
+        let down: [u8; 32] = [0; 32]
+        for i in 0u64..4 {
+            let at = 2 * x + 8 * i
+            let (p, q, r) = (std.bytes.load_u64_le(a, at), std.bytes.load_u64_le(b, at), std.bytes.load_u64_le(c, at))
+            if lower {
+                std.bytes.store_u64_le_slice(mut up, 8 * i, (p & OUTER) | ((p >> 16) & SECOND) | (q & THIRD))
+                std.bytes.store_u64_le_slice(mut down, 8 * i, (r & OUTER) | ((r >> 16) & SECOND) | ((r << 16) & THIRD))
+            } else {
+                std.bytes.store_u64_le_slice(mut up, 8 * i, (p & OUTER) | ((p >> 16) & SECOND) | ((p << 16) & THIRD))
+                std.bytes.store_u64_le_slice(mut down, 8 * i, (r & OUTER) | (q & SECOND) | ((r << 16) & THIRD))
+            }
+        }
+        sixteen(up, mut out, top + x)
+        sixteen(down, mut out, bottom + x)
+        x += 16
+    }
+}
+
+/// Sixteen 16-bit numbers as floats.
+@inline(always)
+priv fn sixteen(b: [u8], mut out: [f32], at: u64) {
+    let v = std.simd.u32x8.load(b, 0)
+    let (lo, hi) = (float8(v & u8s(0xffff)), float8(v >> u8s(16)))
+    store8(zip_low(lo, hi), mut out, at)
+    store8(zip_high(lo, hi), mut out, at + 8)
+}
+
+/// Develops the window `rect` of a packed 10-bit quad-Bayer frame: remosaics it with a margin of
+/// context, finishes it as the ISP would, and returns exactly `rect` as 32-bit pixels. The parts of
+/// `rect` outside the frame are left out.
+pub fn develop_quad_bayer(raw: omacam.backend.RawFrame, rect: omacam.backend.Rect, finish: Finish) -> Picture needs { std.tasks.Tasks } fails { Error } {
+    let (w, h) = (raw.size.width.to_u64(), raw.size.height.to_u64())
+    if w % 4 != 0 || h % 4 != 0 || w == 0 || h == 0 { fail .OddSize(raw.size) }
+    check_packed(raw)?
+    let (rx, ry) = (std.num.min(std.num.max(rect.x, 0).to_u64(), w - 1), std.num.min(std.num.max(rect.y, 0).to_u64(), h - 1))
+    let rw = std.num.min(std.num.max(rect.width.to_u64(), 1), w - rx)
+    let rh = std.num.min(std.num.max(rect.height.to_u64(), 1), h - ry)
+    let (x0, y0) = (margin_down(rx), margin_down(ry))
+    let (x1, y1) = (margin_up(rx + rw, w), margin_up(ry + rh, h))
+    let f = finishing(.Quad { data: raw.data.view_of(), stride: raw.stride.to_u64(), x: x0, y: y0 }, x1 - x0, y1 - y0, finish, (x0, y0), (w, h))
+    let out: Vec<u8> = Vec.filled(rw * rh * 4, 0)
+    let row = rw * 4
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), FINISH_ROWS * row) { i, mut part: [u8] =>
+        let first = ry - y0 + i * FINISH_ROWS
+        finish_band(f, first, first + part.len() / row, rx - x0, rw) { y, rgb, size =>
+            pixels(rgb, size, rw, mut part[(y - first) * row..(y - first + 1) * row])
+        }
+    }
+    Picture { size: omacam.backend.size(rw.to_u32(), rh.to_u32()), stride: row.to_u32(), layout: .Xrgb8888, data: out }
+}
+
+priv fn margin_down(v: u64) -> u64 { if v < MARGIN { 0 } else { (v - MARGIN) / 4 * 4 } }
+priv fn margin_up(v: u64, most: u64) -> u64 { std.num.min((v + MARGIN + 3) / 4 * 4, most) }
+
+/// A row of colours in 0..1 as 32-bit pixels.
+@inline(never)
+@overflow(wrap)
+priv fn pixels(rgb: [f32], size: u64, n: u64, mut out: [u8]) {
+    let top = f8(255.0)
+    let x: u64 = 0
+    while x < n {
+        let v = nearest8(load8(rgb, 2 * size + x) * top) | (nearest8(load8(rgb, size + x) * top) << i8s(8)) | (nearest8(load8(rgb, x) * top) << i8s(16)) | i8s(-16777216)
+        if x + 8 <= n {
+            std.simd.i32x8.store(v, mut out, x * 4)
+        } else {
+            let last: [u8; 32] = [0; 32]
+            std.simd.i32x8.store(v, mut last, 0)
+            for j in 0..(n - x) * 4 { out[x * 4 + j] = last[j] }
+        }
+        x += 8
+    }
+}

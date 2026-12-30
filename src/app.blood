@@ -117,6 +117,8 @@ pub struct App {
     wake: i64 = 0,
     start: Start,
     pub settings: omacam.settings.Settings,
+    /// What the settings say about HDR, while the command line has it on for this run only.
+    hdr_kept: Option<bool> = .None,
     /// Where photos and videos go when the settings don't say.
     pub photo_dir: str = "",
     pub video_dir: str = "",
@@ -255,7 +257,7 @@ pub fn new(move start: Start, settings: omacam.settings.Settings, theme: omacam.
     let a = App { start: move start, settings: settings.clone(), theme, view: c.view(), c: move c }
     // Night or HDR from the command line: for this run only.
     if taking == .Night { a.night = true }
-    if taking == .Hdr { a.settings.hdr = true }
+    if taking == .Hdr { a.hdr_kept = .Some(settings.hdr); a.settings.hdr = true }
     a
 }
 
@@ -377,6 +379,8 @@ pub fn App.video(a: App) -> bool { a.ready && a.view.mode == .Video }
 pub fn App.debugging(a: App) -> bool { a.start.debug || a.settings.debug_overlay }
 /// Whether anyone wants to know how bright the picture is.
 pub fn App.measures(a: App) -> bool { a.start.debug || a.start.script }
+/// Whether a preview frame is what a photo is made of, so that all of it is needed.
+pub fn App.quick(a: App) -> bool { a.start.taking == .Quick }
 
 // ---- where the picture is
 
@@ -425,8 +429,8 @@ fn App.picture_point(a: App, x: f64, y: f64) -> Option<(f64, f64)> {
 
 /// Where a point of the picture is on the upright frame (0 to 1).
 pub fn App.frame_point(a: App, u: f64, v: f64) -> (f64, f64) {
-    let c = a.transform().coverage
-    (0.5 + (u - 0.5) / c.0, 0.5 + (v - 0.5) / c.1)
+    let p = omacam.framing.view_to_upright(u, v, a.transform())
+    (std.num.clamp(p.0, 0.0, 1.0), std.num.clamp(p.1, 0.0, 1.0))
 }
 
 // ---- what the controls do
@@ -434,6 +438,13 @@ pub fn App.frame_point(a: App, u: f64, v: f64) -> (f64, f64) {
 /// The capture the controls ask for: a Night or HDR burst, or the command line's single frame.
 fn App.capture_mode(a: App) -> omacam.capture.Mode {
     if a.night { .Burst(omacam.capture.NIGHT) } else if a.settings.hdr { .Burst(omacam.capture.HDR) } else if a.start.taking == .Quick { .Quick } else { .Full }
+}
+
+/// The settings as they are to be saved.
+pub fn App.stored(a: App) -> omacam.settings.Settings {
+    let s = a.settings.clone()
+    if a.hdr_kept is .Some(on) { s.hdr = on }
+    s
 }
 
 fn App.push_capture_mode(mut a: App) {
@@ -470,6 +481,7 @@ pub fn App.set_pro(mut a: App, on: bool) {
 pub fn App.set_hdr(mut a: App, on: bool) {
     if on == a.settings.hdr { return }
     a.settings.hdr = on
+    a.hdr_kept = .None
     a.effects.push(.Store)
     a.push_capture_mode()
 }
@@ -538,7 +550,7 @@ pub fn App.set_ev(mut a: App, ev: f64) {
 }
 
 /// A quick flash, so that the press visibly did something.
-fn App.flash(mut a: App) { a.flash_until = a.now + 120 * MS; a.dirty = true }
+pub fn App.flash(mut a: App) { a.flash_until = a.now + 120 * MS; a.dirty = true }
 
 /// The phone is held another way.
 pub fn App.hold(mut a: App, held: omacam.orientation.Held) {
@@ -693,6 +705,9 @@ fn App.pick(mut a: App, k: Knob) {
     a.knob = if a.knob == .Some(k) { .None } else { .Some(k) }
     a.build_knob()
 }
+
+/// For a script: opens the editor of a value.
+pub fn App.edit(mut a: App, k: Knob) { a.knob = .Some(k); a.build_knob() }
 
 /// The slider's value, or back to automatic.
 fn App.turn_knob(mut a: App, on: bool) {

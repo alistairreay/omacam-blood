@@ -1,0 +1,491 @@
+/// The finish: exposure fusion (Mertens, Kautz and Van Reeth, "Exposure Fusion", 2007) of the merged
+/// picture with brighter copies of itself, so the shadows a short burst left dark come back while
+/// the highlights keep their detail.
+///
+/// The merge is cleaner than any one frame, so it can be brightened without the noise a single frame
+/// would show. Fusion works on the brightness only; the result scales each pixel's colours by its
+/// new brightness over its old, which keeps the hue.
+///
+/// Full resolution is never held but as the picture itself: the copies, their weights and their
+/// pyramids' finest level are made again row by row where they are needed. A copy k times brighter
+/// in linear light, (v^2.2 k)^(1/2.2), is v k^(1/2.2): no power per pixel either.
+namespace omacam.merge
+
+/// The display encoding the software ISP writes is close to a 2.2 gamma.
+priv const GAMMA: f32 = 2.2
+/// Well-exposedness: Gaussian around mid-gray with this sigma (0..1 scale).
+priv const EXPOSEDNESS_SIGMA: f32 = 0.2
+/// The most a pixel's brightness may be raised, so near-black noise isn't blown up.
+priv const MAX_GAIN: f32 = 6.0
+/// Rows of a level that are made and freed together.
+priv const LEVEL_BAND: u64 = 32
+
+/// Some rows of the copies (`image`) and of their weights: row by row, one copy after another.
+priv struct LevelBand { priv image: Vec<f32> = [], priv weight: Vec<f32> = [] }
+
+/// One level of the copies' Gaussian pyramids and of their weights'.
+priv struct Level { priv w: u64, priv h: u64, priv copies: u64, priv bands: Vec<LevelBand> }
+
+priv fn level(w: u64, h: u64, copies: u64) -> Level {
+    let bands: Vec<LevelBand> = []
+    for _ in 0..(h + LEVEL_BAND - 1) / LEVEL_BAND { bands.push(LevelBand {}) }
+    Level { w, h, copies, bands }
+}
+
+priv fn Level.image(l: Level, y: u64, k: u64) -> [f32] {
+    let at = (y % LEVEL_BAND * l.copies + k) * l.w
+    l.bands[y / LEVEL_BAND].image[at..at + l.w]
+}
+
+priv fn Level.weight(l: Level, y: u64, k: u64) -> [f32] {
+    let at = (y % LEVEL_BAND * l.copies + k) * l.w
+    l.bands[y / LEVEL_BAND].weight[at..at + l.w]
+}
+
+priv const K0: f32 = 0.0625
+priv const K1: f32 = 0.25
+priv const K2: f32 = 0.375
+
+/// A row blurred with five binomial taps, every other cell kept: `out` has half the places, rounded up.
+@inline(never)
+@overflow(wrap)
+priv fn narrow_row(p: [f32], mut out: [f32]) {
+    let (w, n) = (p.len(), (p.len() + 1) / 2)
+    assert out.len() >= n
+    let x: u64 = 0
+    while x < n {
+        if x >= 1 && 2 * x + 18 <= w {
+            let i = 2 * x
+            let (a, b) = (load8(p, i - 2), load8(p, i + 6))
+            let (c, d) = (load8(p, i), load8(p, i + 8))
+            let (e, g) = (load8(p, i + 2), load8(p, i + 10))
+            store8(evens(a, b) * f8(K0) + odds(a, b) * f8(K1) + evens(c, d) * f8(K2) + odds(c, d) * f8(K1) + evens(e, g) * f8(K0), mut out, x)
+            x += 8
+            continue
+        }
+        let i = (2 * x).to_i64()
+        out[x] = p[inside(i - 2, w)] * K0 + p[inside(i - 1, w)] * K1 + p[2 * x] * K2 + p[inside(i + 1, w)] * K1 + p[inside(i + 2, w)] * K0
+        x += 1
+    }
+}
+
+/// Five rows blurred into one.
+@inline(never)
+@overflow(wrap)
+priv fn blur_down(r0: [f32], r1: [f32], r2: [f32], r3: [f32], r4: [f32], mut out: [f32]) {
+    let n = out.len()
+    assert r0.len() >= n && r1.len() >= n && r2.len() >= n && r3.len() >= n && r4.len() >= n
+    let x: u64 = 0
+    while x + 8 <= n {
+        store8(load8(r0, x) * f8(K0) + load8(r1, x) * f8(K1) + load8(r2, x) * f8(K2) + load8(r3, x) * f8(K1) + load8(r4, x) * f8(K0), mut out, x)
+        x += 8
+    }
+    while x < n {
+        out[x] = r0[x] * K0 + r1[x] * K1 + r2[x] * K2 + r3[x] * K1 + r4[x] * K0
+        x += 1
+    }
+}
+
+/// A row stretched to the width of `out`, which is twice as wide or one less, with bilinear weights.
+@inline(never)
+@overflow(wrap)
+priv fn widen_row(p: [f32], mut out: [f32]) {
+    let (n, w) = (p.len(), out.len())
+    out[0] = p[0]
+    let x: u64 = 1
+    while x < w {
+        // Places x = 2j + 1 and on lie between p[j] and p[j + 1], a quarter and three quarters along.
+        let j = x / 2
+        if x + 16 <= w && j + 9 <= n {
+            let (a, b) = (load8(p, j), load8(p, j + 1))
+            let near = a * f8(0.75) + b * f8(0.25)
+            let far = a * f8(0.25) + b * f8(0.75)
+            store8(zip_low(near, far), mut out, x)
+            store8(zip_high(near, far), mut out, x + 8)
+            x += 16
+            continue
+        }
+        let b = p[std.num.min(j + 1, n - 1)]
+        out[x] = p[j] * 0.75 + b * 0.25
+        if x + 1 < w { out[x + 1] = p[j] * 0.25 + b * 0.75 }
+        x += 2
+    }
+}
+
+/// Which rows of the coarser level row `y` lies between, and how far along.
+@inline
+priv fn between(y: u64, h: u64) -> (u64, u64, f32) {
+    if y == 0 { return (0, std.num.min(1, h - 1), 0.0) }
+    let a = (y - 1) / 2
+    (a, std.num.min(a + 1, h - 1), if y % 2 == 1 { 0.25 } else { 0.75 })
+}
+
+/// Rows of a coarser level's planes made as wide as the finer level: the two last used of each.
+priv struct Stretched { priv w: u64, priv rows: Vec<f32>, priv has: Vec<u64> }
+
+priv fn stretched(w: u64, planes: u64) -> Stretched {
+    Stretched { w, rows: Vec.filled(2 * planes * w, 0.0), has: Vec.filled(2 * planes, NO_ROW) }
+}
+
+/// Row `y` of plane `p`, which is `src`; its place among the rows.
+priv fn Stretched.want(mut s: Stretched, p: u64, y: u64, src: [f32]) -> u64 {
+    let i = 2 * p + y % 2
+    if s.has[i] != y {
+        widen_row(src, mut s.rows.slice_mut(i * s.w, (i + 1) * s.w))
+        s.has[i] = y
+    }
+    i * s.w
+}
+
+/// The merged picture in 16 bits a channel, `BAND` cell rows of the merge to a piece.
+priv struct Kept { priv w: u64, priv h: u64, priv band: u64, priv bands: Vec<Vec<u32>> }
+
+/// Brightness of three rows of the picture, 0..1, each with copies of its ends around it.
+priv struct LumaRows { priv size: u64, priv rows: Vec<f32>, priv has: [u64; 3] }
+
+priv const ENDS: u64 = 8
+
+priv fn luma_rows(w: u64) -> LumaRows {
+    let size = (w + 15) / 16 * 16 + 2 * ENDS
+    LumaRows { size, rows: Vec.filled(3 * size, 0.0), has: [NO_ROW; 3] }
+}
+
+/// The colours of sixteen kept pixels.
+@inline(always)
+priv fn kept16(p: [u32], at: u64) -> (simd<f32, 8>, simd<f32, 8>) {
+    let v = std.simd.u32x8.load_slice(p, at)
+    (float8(v & u8s(0xffff)), float8(v >> u8s(16)))
+}
+
+/// Row `y`'s brightness; its place among the rows.
+@overflow(wrap)
+priv fn LumaRows.want(mut l: LumaRows, k: Kept, y: u64) -> u64 {
+    let at = y % 3 * l.size + ENDS
+    if l.has[y % 3] == y { return at }
+    l.has[y % 3] = y
+    let row = kept_row(k.w)
+    let src = k.bands[y / k.band][y % k.band * row..(y % k.band + 1) * row]
+    let to = l.rows.view_of_mut()
+    let unit = 1.0f32 / (KEEP * 255.0)
+    let (kr, kg, kb) = (f8(LUMA_R * unit), f8(LUMA_G * unit), f8(LUMA_B * unit))
+    let x: u64 = 0
+    while x < k.w {
+        let i = x / 16 * 24
+        let (r0, r1) = kept16(src, i)
+        let (g0, g1) = kept16(src, i + 8)
+        let (b0, b1) = kept16(src, i + 16)
+        store8(r0 * kr + g0 * kg + b0 * kb, mut to, at + x)
+        store8(r1 * kr + g1 * kg + b1 * kb, mut to, at + x + 8)
+        x += 16
+    }
+    to[at - 1] = to[at]
+    to[at + k.w] = to[at + k.w - 1]
+    at
+}
+
+/// The copies of one row and their weights, full size.
+priv struct Copies {
+    /// How much brighter each is, as displayed.
+    priv gains: Vec<f32>,
+    priv size: u64,
+    priv image: Vec<f32>,
+    priv weight: Vec<f32>,
+}
+
+priv fn copies(evs: [f32], w: u64) -> Copies {
+    let gains: Vec<f32> = []
+    for ev in evs { gains.push(std.f32.exp2(ev / GAMMA)) }
+    let size = w + 8
+    Copies { gains, size, image: Vec.filled(evs.len() * size, 0.0), weight: Vec.filled(evs.len() * size, 0.0) }
+}
+
+/// Makes the copies of a row and Mertens' weights: contrast (the absolute Laplacian) times
+/// well-exposedness, normalized over the copies. Saturation isn't used: the copies differ only in
+/// brightness. `up`, `row` and `down` are places in `l`.
+@inline(never)
+@overflow(wrap)
+priv fn Copies.make(mut c: Copies, l: [f32], up: u64, row: u64, down: u64, w: u64) {
+    let n = c.gains.len()
+    let size = c.size
+    let one = f8(1.0)
+    let spread = f8(-1.0 / (2.0 * EXPOSEDNESS_SIGMA * EXPOSEDNESS_SIGMA))
+    let image = c.image.view_of_mut()
+    let weight = c.weight.view_of_mut()
+    let x: u64 = 0
+    while x < w {
+        let total = f8(0.0)
+        for k in 0..n {
+            let g = f8(c.gains[k])
+            let v = min8(load8(l, row + x) * g, one)
+            let around = min8(load8(l, row + x - 1) * g, one) + min8(load8(l, row + x + 1) * g, one) + min8(load8(l, up + x) * g, one) + min8(load8(l, down + x) * g, one)
+            let lap = (around - f8(4.0) * v).abs()
+            let d = v - f8(0.5)
+            let e = (lap + f8(0.02)) * exp8(d * d * spread) + f8(0.000001)
+            store8(v, mut image, k * size + x)
+            store8(e, mut weight, k * size + x)
+            total = total + e
+        }
+        for k in 0..n { store8(load8(weight, k * size + x) / total, mut weight, k * size + x) }
+        x += 8
+    }
+}
+
+/// Rows of the first level above full resolution: the copies and weights made row by row, blurred
+/// and halved.
+priv fn first_level(k: Kept, evs: [f32], first: u64, rows: u64, w1: u64) -> LevelBand {
+    let n = evs.len()
+    let band = LevelBand { image: Vec.filled(rows * n * w1, 0.0), weight: Vec.filled(rows * n * w1, 0.0) }
+    let l = luma_rows(k.w)
+    let c = copies(evs, k.w)
+    // The last five rows, narrowed.
+    let ring: Vec<f32> = Vec.filled(5 * 2 * n * w1, 0.0)
+    let last = std.num.min(2 * (first + rows - 1) + 2, k.h - 1)
+    let y = if first == 0 { 0 } else { 2 * first - 2 }
+    let next = first
+    while y <= last {
+        let up = l.want(k, if y == 0 { 0 } else { y - 1 })
+        let row = l.want(k, y)
+        let down = l.want(k, std.num.min(y + 1, k.h - 1))
+        c.make(l.rows, up, row, down, k.w)
+        for p in 0..n {
+            let at = (y % 5 * 2 * n + p) * w1
+            narrow_row(c.image[p * c.size..p * c.size + k.w], mut ring.slice_mut(at, at + w1))
+            narrow_row(c.weight[p * c.size..p * c.size + k.w], mut ring.slice_mut(at + n * w1, at + (n + 1) * w1))
+        }
+        while next < first + rows && (2 * next + 2 <= y || y + 1 == k.h) {
+            for p in 0..2 * n {
+                let to = (next - first) * n * w1 + p % n * w1
+                let from = [0u64; 5]
+                for t in 0u64..5 { from[t] = (inside((2 * next + t).to_i64() - 2, k.h) % 5 * 2 * n + p) * w1 }
+                let out = if p < n { band.image.slice_mut(to, to + w1) } else { band.weight.slice_mut(to, to + w1) }
+                blur_down(ring[from[0]..from[0] + w1], ring[from[1]..from[1] + w1], ring[from[2]..from[2] + w1], ring[from[3]..from[3] + w1], ring[from[4]..from[4] + w1], mut out)
+            }
+            next += 1
+        }
+        y += 1
+    }
+    band
+}
+
+/// Rows of the level above `fine`.
+priv fn next_level(fine: Level, first: u64, rows: u64, w: u64) -> LevelBand {
+    let n = fine.copies
+    let band = LevelBand { image: Vec.filled(rows * n * w, 0.0), weight: Vec.filled(rows * n * w, 0.0) }
+    let ring: Vec<f32> = Vec.filled(5 * w, 0.0)
+    for p in 0..2 * n {
+        let has = [NO_ROW; 5]
+        for r in 0..rows {
+            let from = [0u64; 5]
+            for t in 0u64..5 {
+                let y = inside((2 * (first + r) + t).to_i64() - 2, fine.h)
+                let at = y % 5 * w
+                if has[y % 5] != y {
+                    narrow_row(if p < n { fine.image(y, p) } else { fine.weight(y, p - n) }, mut ring.slice_mut(at, at + w))
+                    has[y % 5] = y
+                }
+                from[t] = at
+            }
+            let to = (r * n + p % n) * w
+            let out = if p < n { band.image.slice_mut(to, to + w) } else { band.weight.slice_mut(to, to + w) }
+            blur_down(ring[from[0]..from[0] + w], ring[from[1]..from[1] + w], ring[from[2]..from[2] + w], ring[from[3]..from[3] + w], ring[from[4]..from[4] + w], mut out)
+        }
+    }
+    band
+}
+
+/// Adds to `out` each copy's detail (what the coarser level doesn't have) times its weight.
+@inline(always)
+@overflow(wrap)
+priv fn add_detail(image: [f32], weight: [f32], near: [f32], far: [f32], t: f32, w: u64, mut out: [f32]) {
+    assert image.len() >= w && weight.len() >= w && near.len() >= w && far.len() >= w && out.len() >= w
+    let (a, b) = (f8(1.0 - t), f8(t))
+    let x: u64 = 0
+    while x + 8 <= w {
+        let up = load8(near, x) * a + load8(far, x) * b
+        store8(load8(out, x) + (load8(image, x) - up) * load8(weight, x), mut out, x)
+        x += 8
+    }
+    while x < w {
+        out[x] += (image[x] - (near[x] * (1.0 - t) + far[x] * t)) * weight[x]
+        x += 1
+    }
+}
+
+/// Adds the coarser level's result, stretched, to `out`.
+@inline(always)
+@overflow(wrap)
+priv fn add_stretched(near: [f32], far: [f32], t: f32, w: u64, mut out: [f32]) {
+    assert near.len() >= w && far.len() >= w && out.len() >= w
+    let x: u64 = 0
+    while x + 8 <= w {
+        store8(load8(out, x) + (load8(near, x) * f8(1.0 - t) + load8(far, x) * f8(t)), mut out, x)
+        x += 8
+    }
+    while x < w {
+        out[x] += near[x] * (1.0 - t) + far[x] * t
+        x += 1
+    }
+}
+
+/// How many levels fusion works on for a picture's shorter side.
+priv fn fusion_levels(side: u64) -> u64 {
+    let (n, m) = (1u64, side)
+    while m > 8 && n < 9 {
+        m = m / 2
+        n += 1
+    }
+    n
+}
+
+/// The levels above full resolution fused into the first one, whose copies come back with it.
+priv fn fuse_coarse(k: Kept, evs: [f32]) -> (Level, Vec<f32>) needs { std.tasks.Tasks } {
+    let levels: Vec<Level> = []
+    let n = evs.len()
+    let (w, h) = (k.w, k.h)
+    for i in 1..std.num.max(fusion_levels(std.num.min(k.w, k.h)), 2) {
+        w = (w + 1) / 2
+        h = (h + 1) / 2
+        let next = level(w, h, n)
+        std.tasks.par_for_chunks_mut(mut next.bands.view_of_mut(), 1) { b, mut part: [LevelBand] =>
+            let first = b * LEVEL_BAND
+            let rows = std.num.min(LEVEL_BAND, h - first)
+            part[0] = if i == 1 { first_level(k, evs, first, rows, w) } else { next_level(levels[i - 2], first, rows, w) }
+        }
+        levels.push(move next)
+    }
+    // From the coarsest down: details times weights, on top of what the coarser levels gave.
+    let result: Vec<f32> = []
+    let (rw, rh) = (0u64, 0u64)
+    let coarser: Option<Level> = .None
+    while true {
+        let l = levels.pop() catch { _ => break }
+        let out: Vec<f32> = Vec.filled(l.w * l.h, 0.0)
+        std.tasks.par_for_chunks_mut(mut out.view_of_mut(), LEVEL_BAND * l.w) { b, mut part: [f32] =>
+            let s = stretched(l.w, n + 1)
+            for r in 0..part.len() / l.w {
+                let y = b * LEVEL_BAND + r
+                let at = r * l.w
+                if coarser is .Some(c) {
+                    let (y0, y1, t) = between(y, rh)
+                    for p in 0..n {
+                        let (i0, i1) = (s.want(p, y0, c.image(y0, p)), s.want(p, y1, c.image(y1, p)))
+                        add_detail(l.image(y, p), l.weight(y, p), s.rows[i0..i0 + l.w], s.rows[i1..i1 + l.w], t, l.w, mut part[at..at + l.w])
+                    }
+                    let (i0, i1) = (s.want(n, y0, result[y0 * rw..(y0 + 1) * rw]), s.want(n, y1, result[y1 * rw..(y1 + 1) * rw]))
+                    add_stretched(s.rows[i0..i0 + l.w], s.rows[i1..i1 + l.w], t, l.w, mut part[at..at + l.w])
+                } else {
+                    for p in 0..n {
+                        let (a, b) = (l.image(y, p), l.weight(y, p))
+                        for x in 0..l.w { part[at + x] += a[x] * b[x] }
+                    }
+                }
+            }
+        }
+        for b in 0..l.bands.len() { l.bands[b].weight = [] }
+        result = move out
+        rw = l.w
+        rh = l.h
+        coarser = .Some(move l)
+    }
+    let .Some(first) = move coarser else { return (level(0, 0, n), move result) }
+    (move first, move result)
+}
+
+/// Pixels of one row, their colours times `gain`, as blue, green, red and 255.
+@inline(never)
+@overflow(wrap)
+priv fn write_row(src: [u32], gain: [f32], w: u64, mut out: [u8]) {
+    let unit = f8(1.0 / KEEP)
+    let x: u64 = 0
+    let last: [u8; 64] = [0; 64]
+    while x < w {
+        let i = x / 16 * 24
+        let (r0, r1) = kept16(src, i)
+        let (g0, g1) = kept16(src, i + 8)
+        let (b0, b1) = kept16(src, i + 16)
+        let (k0, k1) = (load8(gain, x) * unit, load8(gain, x + 8) * unit)
+        let p0 = bgrx(r0 * k0, g0 * k0, b0 * k0)
+        let p1 = bgrx(r1 * k1, g1 * k1, b1 * k1)
+        if x + 16 <= w {
+            p0.store(mut out, x * 4)
+            p1.store(mut out, x * 4 + 32)
+        } else {
+            p0.store(mut last, 0)
+            p1.store(mut last, 32)
+            for j in 0..(w - x) * 4 { out[x * 4 + j] = last[j] }
+        }
+        x += 16
+    }
+}
+
+/// Colours in 0..255 and past it to pixels.
+@inline(always)
+@overflow(wrap)
+priv fn bgrx(r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>) -> simd<i32, 8> {
+    let top = f8(255.0)
+    nearest8(min8(b, top)) | (nearest8(min8(g, top)) << i8s(8)) | (nearest8(min8(r, top)) << i8s(16)) | i8s(-16777216)
+}
+
+/// The finished picture, 32-bit pixels: the merge fused with copies of itself brightened by each of
+/// `evs` stops (0 is the picture itself), or as it is when there are fewer than two. The merge is
+/// freed as it goes.
+priv fn fuse(move k: Kept, evs: [f32]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let fused: Option<(Level, Vec<f32>)> = if evs.len() > 1 { .Some(fuse_coarse(k, evs)) } else { .None }
+    let row = k.w * 4
+    let out: Vec<u8> = Vec.filled(row * k.h, 0)
+    let group = 2 * std.tasks.Tasks.width()
+    let from: u64 = 0
+    while from < k.bands.len() {
+        let to = std.num.min(from + group, k.bands.len())
+        let (y0, y1) = (from * k.band, std.num.min(to * k.band, k.h))
+        std.tasks.par_for_chunks_mut(mut out.slice_mut(y0 * row, y1 * row), k.band * row) { b, mut part: [u8] =>
+            if fused is .Some(f) {
+                fuse_band(k, evs, f.0, f.1, (from + b) * k.band, mut part)
+            } else {
+                let ones: Vec<f32> = Vec.filled(k.w + 16, 1.0)
+                for r in 0..part.len() / row { write_row(k.bands[from + b][r * kept_row(k.w)..(r + 1) * kept_row(k.w)], ones, k.w, mut part[r * row..(r + 1) * row]) }
+            }
+        }
+        // The next group still looks at the last row of this one.
+        for b in from..to - 1 { k.bands[b] = [] }
+        if from > 0 { k.bands[from - 1] = [] }
+        from = to
+    }
+    out
+}
+
+/// The full-resolution level of the fusion for the rows of `out`, and the picture scaled to it.
+@overflow(wrap)
+priv fn fuse_band(k: Kept, evs: [f32], first: Level, coarse: [f32], top: u64, mut out: [u8]) {
+    let n = evs.len()
+    let w = k.w
+    let l = luma_rows(w)
+    let c = copies(evs, w)
+    let s = stretched(w, n + 1)
+    let sum: Vec<f32> = Vec.filled(w + 16, 0.0)
+    for r in 0..out.len() / (w * 4) {
+        let y = top + r
+        let up = l.want(k, if y == 0 { 0 } else { y - 1 })
+        let row = l.want(k, y)
+        let down = l.want(k, std.num.min(y + 1, k.h - 1))
+        c.make(l.rows, up, row, down, w)
+        std.slice.fill(mut sum.view_of_mut(), 0.0)
+        let (y0, y1, t) = between(y, first.h)
+        for p in 0..n {
+            let (i0, i1) = (s.want(p, y0, first.image(y0, p)), s.want(p, y1, first.image(y1, p)))
+            let at = p * c.size
+            add_detail(c.image[at..at + w], c.weight[at..at + w], s.rows[i0..i0 + w], s.rows[i1..i1 + w], t, w, mut sum.view_of_mut())
+        }
+        let (i0, i1) = (s.want(n, y0, coarse[y0 * first.w..(y0 + 1) * first.w]), s.want(n, y1, coarse[y1 * first.w..(y1 + 1) * first.w]))
+        add_stretched(s.rows[i0..i0 + w], s.rows[i1..i1 + w], t, w, mut sum.view_of_mut())
+        // From here `sum` is the gain.
+        let x: u64 = 0
+        while x < w {
+            let before = max8(load8(l.rows, row + x), f8(1.0 / 255.0))
+            store8(min8(max8(clamp01(load8(sum, x)) / before, f8(0.5)), f8(MAX_GAIN)), mut sum, x)
+            x += 8
+        }
+        let from = y % k.band * kept_row(w)
+        write_row(k.bands[y / k.band][from..from + kept_row(w)], sum, w, mut out[r * w * 4..(r + 1) * w * 4])
+    }
+}

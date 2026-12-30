@@ -89,7 +89,7 @@ pub struct Canvas {
     points: Vec<f64> = [],
     hashes: Vec<u32> = [],
     /// What was last given to the compositor.
-    shown: Vec<u32> = [],
+    pub shown: Vec<u32> = [],
     band: Vec<u32> = [],
     cover: std.bytes.Bytes = std.bytes.Bytes.new(),
     // Text.
@@ -417,7 +417,7 @@ priv fn Canvas.plan(mut c: Canvas, mut seen: Vec<u32>) -> (Vec<Area>, Vec<Area>)
 pub fn Canvas.render(mut c: Canvas, mut seen: Vec<u32>, base: u64) -> Vec<Area> needs { omacam.sys.Sys } {
     let (stale, damage) = c.plan(mut seen)
     let stride = c.w.to_u64()
-    if c.band.len() != stride * TILE_H.to_u64() { c.band = Vec.filled(stride * TILE_H.to_u64(), 0) }
+    if c.band.len() < stride * TILE_H.to_u64() { c.band = Vec.filled(stride * TILE_H.to_u64(), 0) }
     for a in stale {
         let band = std.mem.take(mut c.band)
         c.paint(mut band, c.w, a, .None)

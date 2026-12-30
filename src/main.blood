@@ -1,4 +1,86 @@
-/// The program.
+/// Omacam: a phone camera for Wayland and libcamera.
 namespace omacam
 
-pub fn main() -> u8 { 0 }
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide {
+            omacam.sys.Sys, omacam.dl.Dl, omacam.bridge.Bridge, omacam.camera.Turner, omacam.record.Own, omacam.jpeg.Tj, omacam.eye.Eye,
+            std.os.Libc, omacam.shaping.Native, std.sys.SystemEnv, std.sys.Threads.Live, std.tasks.PoolTasks,
+        } { start(std.os.args()).to_u8() }
+    }
+}
+
+priv fn start(args: Vec<str>) -> i32 needs {
+    omacam.sys.Sys, omacam.dl.Dl, omacam.bridge.Bridge, omacam.camera.Turner, omacam.record.Own, omacam.jpeg.Tj, omacam.eye.Eye,
+    std.os.Libc, omacam.shaping.Native, std.sys.Env, std.sys.Threads, std.tasks.Tasks,
+} {
+    let given: Vec<str> = []
+    for a in args { given.push(a.clone()) }
+    let vars: Vec<(str, Option<str>)> = []
+    for name in ["OMACAM_DISPLAY", "OMACAM_CAPTURE", "OMACAM_EXPOSURE_HINTS", "OMACAM_DEBUG", "OMACAM_NO_RAW_MERGE"] { vars.push((name.clone(), std.sys.Env.var(name))) }
+    let wish = match omacam.cli.parse(given, vars) {
+        .Ok(w) => w,
+        .Err(e) => { say(if e.code == 0 { 1 } else { 2 }, e.text); return e.code },
+    }
+    let steps: Vec<omacam.script.Step> = []
+    if wish.script is .Some(text) {
+        try { steps = omacam.script.parse(text)? } catch { omacam.script.Wrong { message } => { say(2, "omacam: --script: $message\n"); return 1 } }
+    }
+    let runtime = omacam.sys.env("XDG_RUNTIME_DIR", "/run/user/${omacam.sys.Sys.getuid()}")
+    if wish.remote is .Some(command) {
+        let path = omacam.remote.path(runtime)
+        let why = omacam.remote.send(path, command)
+        if !why.is_empty() { say(2, "omacam: $path: $why\n"); return 1 }
+        return 0
+    }
+    let log = omacam.log.open(omacam.sys.env("RUST_LOG"))
+    if log.in_journal() {
+        // libcamera's own lines go to the journal, too: warnings and errors.
+        omacam.sys.set_env("LIBCAMERA_LOG_FILE", "syslog")
+        omacam.sys.set_env("LIBCAMERA_LOG_LEVELS", "*:WARN")
+    }
+    let fake: Option<omacam.fake.Options> = .None
+    if wish.fake { fake = .Some(omacam.fake.Options { scene_light: wish.fake_light, max_fps: wish.fake_fps }) }
+    if wish.list { return list(wish.lens_table, fake, log) }
+    omacam.run.run(omacam.run.Options {
+        start: omacam.app.Start {
+            taking: match wish.capture { "quick" => .Quick, "night" => .Night, "hdr" => .Hdr, _ => .Full },
+            front: wish.front, zoom: wish.zoom, exposure_hints: wish.exposure_hints, debug: wish.debug, raw_merge: !wish.no_raw_merge, script: wish.script is .Some(_),
+        },
+        fake, dmabuf: wish.dmabuf, lens_table: wish.lens_table, steps, output_dir: wish.output_dir,
+    }, log)
+}
+
+priv fn say(fd: i32, text: str) needs { omacam.sys.Sys } { let _ = omacam.sys.Sys.write(fd, text) catch { std.os.Errno { .. } => 0i64 } }
+
+/// `--list`: the cameras, once they are known.
+priv fn list(table: str, fake: Option<omacam.fake.Options>, log: omacam.log.Log) -> i32 needs {
+    omacam.sys.Sys, omacam.dl.Dl, omacam.bridge.Bridge, omacam.camera.Turner, std.sys.Env, std.sys.Threads,
+} {
+    let pool = omacam.pool.new()
+    let until = omacam.sys.now_ms() + 10_000
+    let out = 1
+    match move omacam.camera.start(omacam.camera.Options { fake, dmabuf: false, exposure_hints: false }, pool) {
+        .None => say(2, "omacam: no thread for the cameras\n"),
+        .Some(c) => {
+            let events: Vec<omacam.backend.Event> = []
+            let lines: Vec<omacam.camera.Line> = []
+            while out == 1 && omacam.sys.now_ms() < until {
+                let _ = omacam.sys.wait_for(c.fd(), (until - omacam.sys.now_ms()).to_i32())
+                c.take(mut events, mut lines)
+                for l in std.mem.take(mut lines) { log.line(match l.level { .Info => .Info, .Warn => .Warn, .Error => .Error }, l.text) }
+                for e in std.mem.take(mut events) {
+                    match e {
+                        .Cameras(all) => { say(1, omacam.camera.describe(all, omacam.run.lens_table(table, log))); out = 0 },
+                        .Error { message, .. } => say(2, "$message\n"),
+                        _ => {},
+                    }
+                }
+            }
+            if out == 1 { say(2, "omacam: timed out waiting on channel\n") }
+            c.end()
+        }
+    }
+    std.sync.Shared.release_mutex(move pool)
+    out
+}
