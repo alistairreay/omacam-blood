@@ -1,0 +1,78 @@
+# Builds the package from this checkout. As a normal user:
+#
+#   cd pkgbuild && makepkg -si
+#
+# The Blood compiler is fetched for the build only; nothing of it is installed.
+pkgname=omacam-blood
+pkgver=0.3.3
+pkgrel=1
+pkgdesc='Camera: a phone camera with lens switching by zoom, on libcamera, without a toolkit'
+arch=('x86_64' 'aarch64')
+url='https://github.com/alistairreay/omacam-blood'
+license=('GPL-3.0-or-later' 'MIT' 'BSD-2-Clause' 'ISC')
+# Only the bridge links libcamera, and makepkg puts the version it was built with here. All other
+# libraries are loaded when something needs them: GStreamer with the first recording, libjpeg-turbo
+# with the first photo, libxkbcommon with the first key.
+depends=('glibc' 'gcc-libs' 'libcamera.so' 'libcamera-base.so' 'libcamera-ipa' 'libjpeg-turbo'
+         'libxkbcommon' 'fontconfig' 'freetype2' 'harfbuzz' 'hicolor-icon-theme'
+         'gstreamer' 'gst-plugins-base' 'gst-plugins-good' 'gst-plugins-ugly' 'gst-plugin-pipewire')
+makedepends=('clang' 'lld' 'git' 'libcamera' 'pkgconf')
+optdepends=('loupe: open the last photo from the gallery button'
+            'geoclue: location tags'
+            'iio-sensor-proxy: turn the controls and the photos with the phone'
+            'libcanberra: the shutter sound'
+            'sound-theme-freedesktop: the shutter sound')
+provides=('omacam')
+conflicts=('omacam')
+options=('!debug')
+
+_blood=0.0.26
+_from="https://github.com/anomalyco/blood/releases/download/v$_blood"
+source_x86_64=("$_from/blood-$_blood-linux-x86_64.tar.gz")
+source_aarch64=("$_from/blood-$_blood-linux-arm64.tar.gz")
+sha256sums_x86_64=('48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6')
+sha256sums_aarch64=('5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870')
+
+_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+
+# The compiler from the archive, building for any processor of the architecture
+# and not only recent ones. Its cache is in ~/.cache/blood: it accepts none
+# inside a git checkout, which this directory is.
+_blood() {
+    local at
+    at=$(dirname "$(find "$srcdir" -maxdepth 3 -name blood -type f -perm -u+x -print -quit)")
+    PATH="$at:$PATH" BLOOD_TOOLCHAIN=local BLOOD_CPU=generic blood "$@"
+}
+
+prepare() {
+    rm -rf "$srcdir/omacam"
+    mkdir "$srcdir/omacam"
+    cd "$_root"
+    cp -r package.blood package.lock src tests bridge data LICENSE NOTICE README.md "$srcdir/omacam"
+    cd "$srcdir/omacam"
+    _blood pkg fetch
+}
+
+build() {
+    cd "$srcdir/omacam"
+    _blood build -o omacam --opt s --lto full --strip-blame
+    bridge/build "$PWD/libomacam-camera.so"
+}
+
+check() {
+    cd "$srcdir/omacam"
+    [ "$(./omacam --version)" = "omacam $pkgver" ]
+    ./omacam --list --fake
+    _blood test
+}
+
+package() {
+    cd "$srcdir/omacam"
+    install -Dm755 omacam -t "$pkgdir/usr/bin"
+    install -Dm755 libomacam-camera.so -t "$pkgdir/usr/lib/omacam"
+    install -Dm644 data/omacam.desktop -t "$pkgdir/usr/share/applications"
+    install -Dm644 data/omacam.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
+    install -Dm644 data/geoclue/omacam.conf "$pkgdir/etc/geoclue/conf.d/91-omacam.conf"
+    install -Dm644 LICENSE NOTICE -t "$pkgdir/usr/share/licenses/$pkgname"
+    install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname"
+}

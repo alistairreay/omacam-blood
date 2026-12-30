@@ -21,6 +21,13 @@
 
 using namespace libcamera;
 
+/* 0.8 has the standard library's in place of its own. */
+#if LIBCAMERA_VERSION_MAJOR > 0 || LIBCAMERA_VERSION_MINOR >= 8
+#include <span>
+template<typename T, size_t N = std::dynamic_extent>
+using Span = std::span<T, N>;
+#endif
+
 #define API extern "C" __attribute__((visibility("default")))
 
 static const ControlId *const control_ids[OMC_CONTROLS] = {

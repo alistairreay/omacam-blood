@@ -116,7 +116,10 @@ priv fn Tuning.take(mut t: Tuning, section: str, key: str, nums: Vec<f32>) {
 }
 
 /// Where libcamera's simple pipeline looks for a sensor's tuning file, in order.
-pub const TUNING_DIRS: [str; 2] = ["/etc/libcamera/ipa/simple", "/usr/share/libcamera/ipa/simple"]
+pub const TUNING_DIRS: [str; 4] = [
+    "/etc/libcamera/ipa/simple", "/usr/share/libcamera/ipa/simple",
+    "/etc/libcamera/ipa/softisp", "/usr/share/libcamera/ipa/softisp", // from libcamera 0.8 on
+]
 
 /// The tuning files libcamera's simple pipeline tries for a camera, in order (Omamobile's libcamera
 /// looks for a camera's own tuning file first): the model and the last two parts of the camera's

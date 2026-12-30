@@ -1,1 +1,182 @@
-# omacam-blood
+# Omacam in Blood
+
+A port of [omacam](https://github.com/omamobile/omacam), the phone camera of
+Omamobile, from Rust, GTK 4 and libadwaita to
+[Blood](https://github.com/anomalyco/blood).
+
+It uses no toolkit. It speaks the Wayland protocol and D-Bus itself, draws its
+controls in software, and hands the camera's picture to the compositor, which
+scales it. It links only libc. A bridge of 30 KB in C++ connects it to libcamera,
+which has no other interface. GStreamer is loaded with the first recording,
+libjpeg-turbo with the first photo, HarfBuzz and FreeType when a text needs
+them.
+
+It does everything that omacam 0.3.3 does: zoom from the ultrawide to the
+telephoto with one control, photos in full resolution, Night and HDR from
+bursts of raw frames, video with stabilization, the Pro panel, tap to focus,
+low light, location tags, Omarchy themes, all settings, and all options of the
+command line. [What you get](https://github.com/omamobile/omacam#what-you-get)
+lists them. It reads and writes the same `~/.config/omacam` and the same
+folders, so either can take over from the other.
+
+## Compared with the original
+
+|                                       | Original | This port |
+|---------------------------------------|---------:|----------:|
+| Program                               |  4.19 MB |   1.26 MB |
+| Libraries it loads                    |   110 MB |     25 MB |
+| Memory with the viewfinder open (PSS) |   153 MB |     56 MB |
+| of which picture and window buffers   |    54 MB |     45 MB |
+| Memory while recording                |   218 MB |    112 MB |
+| Memory while merging a Night photo    |  1908 MB |    837 MB |
+| Start to window                       |   102 ms |     17 ms |
+| Night photo, 12 raw frames of 12 MP   |    3.4 s |     0.6 s |
+| Saving a photo of 12 MP               |   236 ms |     30 ms |
+| CPU per recorded 1080p frame          |    24 ms |     14 ms |
+| CPU with the viewfinder open          |   98 % \* |      15 % |
+
+Both ran on the same x86-64 virtual machine with four cores, a headless
+compositor, and four cameras that libcamera made up with the sizes and rates of
+the Pixel 7 Pro's. CPU percentages are of one core. The program includes the
+bridge. The CPU for a frame includes the H.264 encoder, x264 in both.
+
+\* There was no GPU, so GTK drew in software. On a phone the GPU does that, and
+this number says nothing about it. Without the drawing, the original's camera
+thread took 4.5 %, the port's 13 %: the port turns the picture upright there,
+which the original leaves to the GPU. The port itself never uses the GPU, only
+the compositor does. Neither program has been measured on a phone, so which one
+is easier on its battery with the viewfinder open is not known.
+
+Photos taken with omacam's made-up cameras (`--fake`), from the main camera at 1x
+and 3x and from the front camera, upright and sideways, and a Night photo, are
+the same as the original's to the pixel. Merges of 12 MP bursts differ from the
+original's by at most 1 of 255 in fewer than 0.2 % of the values.
+
+## Install
+
+On Omamobile, Omarchy, or any Arch Linux:
+
+    curl -LO https://github.com/alistairreay/omacam-blood/releases/latest/download/omacam-blood-aarch64.pkg.tar.zst
+    sudo pacman -U omacam-blood-aarch64.pkg.tar.zst
+
+That is for phones. On a PC take `omacam-blood-x86_64.pkg.tar.zst`, and on
+32-bit ARM, ARMv7 with NEON, `omacam-blood-armv7h.pkg.tar.zst`. Or compile it
+yourself, on x86-64 and aarch64:
+
+    git clone https://github.com/alistairreay/omacam-blood
+    cd omacam-blood/pkgbuild
+    makepkg -si
+
+This fetches the Blood compiler (140 MB) for the build only and runs the tests.
+The compiler keeps a cache in `~/.cache/blood`, which you can delete. It needs
+a processor from about 2013 or a Raspberry Pi 5; the package runs on older
+ones too.
+
+The package `omacam-blood` takes the place of the original's package, `omacam`:
+pacman asks before it removes that one. Your settings and photos stay. To remove
+it again, `sudo pacman -R omacam-blood`.
+
+libcamera changes its interface with every 0.x version, and the package works
+only with the one it was built with, 0.7 for now. The bridge compiles with 0.8,
+too: when Arch Linux moves on, build the package again.
+
+`.github/workflows/package.yml` builds the packages for all three architectures
+on GitHub, and adds them with their checksums to the
+[release](https://github.com/alistairreay/omacam-blood/releases) when a version
+is tagged.
+
+### 32-bit ARM
+
+The package for ARMv7 is built on an x86-64 machine, with the
+[ARMv7 port of Blood](https://github.com/alistairreay/blood/releases/tag/v0.0.26-linux-armv7-neon):
+
+    pkgbuild/armv7
+
+`pkgbuild/armv7` lists what that needs. It fetches the compiler (140 MB) and
+libcamera's headers the first time. It leaves
+`dist/omacam-blood-armv7h.pkg.tar.zst`, for `sudo pacman -U` on the device. The
+program is 2.3 MB: it is built for speed (`--opt 2`) and for the Cortex-A9 with
+NEON, because these processors are slow. A Night photo needs more than 800 MB of
+memory for a moment, HDR somewhat less.
+
+## What it was tested on
+
+Not on a phone yet. On x86-64 the whole program ran, with a real compositor and
+with libcamera's made-up cameras: photos, Night, videos, all lenses, touch and
+keys. The gyroscope, the accelerometer and GeoClue were stand-ins. On aarch64
+and ARMv7 it ran under emulation and took photos and Night photos, the same as
+on x86-64 to the pixel. Videos were not tried there.
+
+Not tried for lack of the hardware: real sensors and their autofocus,
+`--display dmabuf`, the encoder of the phone's video chip (V4L2), and sound from
+a real microphone. With libcamera 0.8 it was started, but took no photo.
+
+## Build by hand
+
+Needs Blood 0.0.26, Clang, LLD, a C++ compiler and libcamera.
+
+    BLOOD_CPU=generic blood build -o out/omacam --opt s --lto full --strip-blame
+    bridge/build "$PWD/out/libomacam-camera.so"
+    OMACAM_BRIDGE=$PWD/out/libomacam-camera.so out/omacam
+
+Without a camera, `out/omacam --fake` makes some up, and needs no bridge.
+
+Without `BLOOD_CPU=generic` the result needs a fairly recent processor: on
+x86-64 one from about 2013 (x86-64-v3), on aarch64 a Raspberry Pi 5 or newer.
+`--opt z` saves 150 KB more, and merges take a quarter longer.
+
+Installed, the program looks for the bridge in `../lib/omacam` from where it is
+itself, and in `/usr/lib/omacam`.
+
+## Tests
+
+    blood test
+
+No display or camera needed. They include the original's tests, and compare
+merged bursts with what the original makes of the same frames
+(`tests/merge`).
+
+To drive the program without touching it, `--script` takes the same steps as the
+original's, such as `--script "wait 2; zoom 5; shutter; wait 3; quit"`.
+`src/script.blood` lists them.
+
+## Differences
+
+- Wayland only, with a compositor that has `wp_viewporter`, as Hyprland, Sway,
+  GNOME and KDE have. It draws no title bar.
+- No support for screen readers, which the original gets from GTK.
+- A long message wraps to two lines, where the original cuts it off. With the
+  phone on its side it stays on the screen.
+- JPEG files are written in strips, one per core, and have restart markers for
+  it: some hundred bytes more for a photo of 12 MP.
+- Merges use all cores, at low priority; the original leaves one free.
+- Rows near the lower edge of a merged photo get as many frames as the rest,
+  also where the original leaves some out because of the picture's height.
+- After a mistake in an option, `--help` is recommended without a guess at what
+  was meant.
+
+## Layout
+
+    src/controller, capture, switcher  what the camera does next
+    src/zoom, focus, exposure, lens,   zoom, metering and the lens table
+        metering, lowlight, framing
+    src/camera, bridge, fake           the camera thread; libcamera; made-up cameras
+    bridge                             libcamera's C++ behind functions for C
+    src/merge*                         Night, HDR, and the zoom from quad pixels
+    src/darkroom, photo, jpeg, exif    from frame to file
+    src/record, convert, stabilize,    video and sound with GStreamer
+        mp4
+    src/phone, bus, orientation        gyroscope, accelerometer, GeoClue; D-Bus
+    src/app, touch, prefs, pro         the interface's state, touch and settings
+    src/look, canvas, raster, icons    what it looks like; drawing
+    src/lettering, ligatures, shaping  text; HarfBuzz and FreeType, when needed
+    src/wayland, wire, keyboard        the window, its pictures and its keys
+    src/main, cli, run, remote         start, options, main loop, `--remote`
+    src/theme, watch                   the Omarchy theme, followed live
+    data                               desktop file, icon, lens tables
+    pkgbuild                           the Arch packages
+
+## License
+
+GPL-3.0-or-later, like the original, whose design, texts, algorithms, lens
+tables and tests it uses. `NOTICE` names what comes from elsewhere.
