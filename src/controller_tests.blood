@@ -287,7 +287,7 @@ test "bursts survive default and matching stream sizes" {
                     match o {
                         .Backend(cmd) => if cmd is .SetControls { controls, .. } { exposure = controls.exposure_us ?? 0i32 },
                         .BurstFrame(_) => kept += 1,
-                        .BurstDone => done = true,
+                        .BurstDone { .. } => done = true,
                         .Picture(_) | .Error(_) => assert false,
                         _ => {}
                     }
@@ -852,4 +852,90 @@ test "a pinch cut short by a photo doesn't keep the program awake" {
     c.shutter(10 * MS)
     assert c.view().capturing
     assert c.next_tick() == 10 * MS + omacam.capture.STILL_TIMEOUT
+}
+
+/// The two cameras of an iPad 3, as `omacam.video` lists them.
+priv fn pad() -> Vec<omacam.backend.CameraInfo> {
+    let caps = omacam.backend.Caps { ev: .Some((-2.0, 2.0)) }
+    [
+        omacam.backend.CameraInfo { id: "/dev/video0", model: "Rear camera", rotation: 0, caps, on_panel: true, preview: px(1280, 960), still: px(2592, 1936) },
+        omacam.backend.CameraInfo { id: "/dev/video1", model: "Front camera", location: .Front, rotation: 0, caps, on_panel: true, preview: px(640, 480), still: px(640, 480) },
+    ]
+}
+
+test "pictures turn with the screen" {
+    let c = Controller.new(omacam.lens.TableSpec.empty(), pad(), Options {})
+    // Counter-clockwise turns of the screen, as `wl_output` counts them.
+    for (screen, back, front) in [(0u32, 0u32, 0u32), (90, 90, 270), (180, 180, 180), (270, 270, 90)] {
+        c.screen_turned(screen)
+        assert c.table.lenses[0].upright_clockwise() == back
+        assert c.table.lenses[1].upright_clockwise() == front
+    }
+    // Also after the cameras were looked for again.
+    c.set_cameras(omacam.lens.TableSpec.empty(), pad(), 0)
+    assert c.table.lenses[0].upright_clockwise() == 270
+    let d = standard()
+    let before = d.table.lenses[0].upright_clockwise()
+    d.screen_turned(90)
+    assert d.table.lenses[0].upright_clockwise() == (before + 90) % 360
+    d.screen_turned(0)
+    assert d.table.lenses[0].upright_clockwise() == before
+}
+
+test "a panel's cameras use the sizes they came with" {
+    let c = Controller.new(omacam.lens.TableSpec.empty(), pad(), Options {})
+    c.resume(0)
+    let first = start_of(mut c)?
+    assert first.camera == "/dev/video0"
+    assert first.stream.size == px(1280, 960)
+    runs(mut c, first.generation, "/dev/video0", 0)
+    c.shutter(0)
+    let still = start_of(mut c)?
+    assert still.stream.purpose == .Still
+    assert still.stream.size == px(2592, 1936)
+}
+
+test "HDR without exposure by hand darkens with the bias" {
+    let c = Controller.new(omacam.lens.TableSpec.empty(), pad(), Options {})
+    c.resume(0)
+    let first = start_of(mut c)?
+    runs(mut c, first.generation, "/dev/video0", 0)
+    c.set_capture_mode(.Burst(omacam.capture.HDR))
+    c.shutter(0)
+    let still = start_of(mut c)?
+    c.on_event(started(still.generation, "/dev/video0"), 0)
+    let now: i64 = 0
+    let kept: u32 = 0
+    let ev: Option<f32> = .None
+    let under: Option<f32> = .None
+    for _ in 0..80 {
+        now += 66 * MS
+        c.on_event(frame_with(still.generation, "/dev/video0", omacam.backend.FrameMeta {}), now)
+        for o in said(mut c) {
+            match o {
+                .Backend(cmd) => if cmd is .SetControls { controls, .. } && controls.settings is .Some(s) { ev = .Some(s.ev) },
+                .BurstFrame(_) => kept += 1,
+                .BurstDone { under: u } => under = .Some(u),
+                .Picture(_) | .Error(_) => assert false,
+                _ => {}
+            }
+        }
+        if under is .Some(_) { break }
+    }
+    assert ev == .Some(-1.5)
+    assert under == .Some(1.5)
+    assert kept == omacam.capture.HDR.frames
+}
+
+test "HDR is a plain photo where nothing darkens it" {
+    let cams = pad()
+    for c in mut cams { c.caps = omacam.backend.Caps {} }
+    let c = Controller.new(omacam.lens.TableSpec.empty(), cams, Options {})
+    c.resume(0)
+    let first = start_of(mut c)?
+    runs(mut c, first.generation, "/dev/video0", 0)
+    c.set_capture_mode(.Burst(omacam.capture.HDR))
+    c.shutter(0)
+    assert start_of(mut c)?.stream.purpose == .Still
+    assert c.capture.burst == .None
 }

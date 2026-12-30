@@ -7,10 +7,91 @@ priv fn plain(j: Job, src: [u8], x: u32, y: u32) -> u32 {
     let h = j.size.height
     let ox = if j.mirror { upright(j.size, j.rotation).width - 1 - x } else { x }
     let (sx, sy) = match j.rotation { 90 => (y, h - 1 - ox), 180 => (w - 1 - ox, h - 1 - y), 270 => (w - 1 - y, ox), _ => (ox, y) }
+    if j.layout.in_pairs() { return coloured(j, src, sx, sy) }
     let i = (sy * j.stride + sx * j.layout.bytes_per_pixel()).to_u64()
     let a = src[i].to_u32()
     let b = src[i + 2].to_u32()
     if j.layout == .Xrgb8888 || j.layout == .Rgb888 { 0xff000000 | b << 16 | src[i + 1].to_u32() << 8 | a } else { 0xff000000 | a << 16 | src[i + 1].to_u32() << 8 | b }
+}
+
+/// The colour of a pixel that shares it with its neighbour, by the standard's own numbers.
+priv fn coloured(j: Job, src: [u8], x: u32, y: u32) -> u32 {
+    let i = (y * j.stride + (x & ~1u32) * 2).to_u64()
+    let full = j.layout == .YuyvFull
+    let light = src[i + (x % 2).to_u64() * 2].to_f64()
+    let cb = src[i + 1].to_f64() - 128.0
+    let cr = src[i + 3].to_f64() - 128.0
+    let l = if full { light } else { (light - 16.0) * 255.0 / 219.0 }
+    let k = if full { 1.0 } else { 255.0 / 224.0 }
+    let r = l + 1.402 * k * cr
+    let g = l - (0.114 * 1.772 * cb + 0.299 * 1.402 * cr) * k / 0.587
+    let b = l + 1.772 * k * cb
+    0xff000000 | byte(r) << 16 | byte(g) << 8 | byte(b)
+}
+
+priv fn byte(v: f64) -> u32 { std.num.clamp(v, 0.0, 255.0).round().to_u32() }
+
+/// How far two pixels are apart, at most.
+priv fn apart(a: u32, b: u32) -> u32 {
+    let most: u32 = 0
+    for s in [0u32, 8, 16, 24] {
+        let (p, q) = (a >> s & 255, b >> s & 255)
+        most = std.num.max(most, if p > q { p - q } else { q - p })
+    }
+    most
+}
+
+test "brightness and colour become red, green and blue, whichever way the frame is turned" {
+    let src: Vec<u8> = Vec.filled(2 * 170 * 151, 0)
+    let seed: u32 = 11
+    for i in 0..src.len() {
+        seed = (seed * 75 + 74) % 65537
+        src[i] = (seed & 0xff).to_u8()
+    }
+    let parts: [(u32, u32, u32, u32); 5] = [(0, 0, 0, 0), (3, 5, 41, 77), (8, 0, 4, 9), (1, 2, 3, 2), (2, 1, 130, 66)]
+    for layout in [omacam.backend.Layout.Yuyv, omacam.backend.Layout.YuyvFull] {
+        for rotation in [0u32, 90, 180, 270] {
+            for mirror in [false, true] {
+                for p in parts {
+                    let size = omacam.backend.size(162, 151)
+                    let up = upright(size, rotation)
+                    let part = if p.2 == 0 { Part { x: 0, y: 0, w: up.width, h: up.height } } else { Part { x: p.0, y: p.1, w: p.2, h: p.3 } }
+                    let j = Job { size, stride: 340, layout, rotation, mirror, part }
+                    let stride = part.w.to_u64() + 3
+                    let out: Vec<u32> = Vec.filled(stride * part.h.to_u64(), 0)
+                    assert copy(j, src, mut out.view_of_mut(), stride)
+                    for y in 0..part.h {
+                        for x in 0..part.w {
+                            assert apart(out[y.to_u64() * stride + x.to_u64()], plain(j, src, part.x + x, part.y + y)) <= 1
+                        }
+                        // Nothing beside the picture is touched.
+                        for x in part.w..part.w + 3 { assert out[y.to_u64() * stride + x.to_u64()] == 0 }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "black, white and grey are exact" {
+    for v in [(omacam.backend.Layout.Yuyv, 16u8, 235u8, 126u8, 128u32), (omacam.backend.Layout.YuyvFull, 0u8, 255u8, 128u8, 128u32)] {
+        let src: Vec<u8> = []
+        for y in [v.1, v.2, v.3, v.1, v.2, v.3, v.1, v.2, v.3, v.1] { src.push(y); src.push(128) }
+        let out: Vec<u32> = Vec.filled(10, 0)
+        assert copy(Job { size: omacam.backend.size(10, 1), stride: 20, layout: v.0, rotation: 0, mirror: false, part: Part { x: 0, y: 0, w: 10, h: 1 } }, src, mut out.view_of_mut(), 10)
+        let grey = 0xff000000 | v.4 << 16 | v.4 << 8 | v.4
+        let want: [u32; 10] = [0xff000000, 0xffffffff, grey, 0xff000000, 0xffffffff, grey, 0xff000000, 0xffffffff, grey, 0xff000000]
+        for i in 0..10u64 { assert out[i] == want[i] }
+    }
+}
+
+test "pairs that are cut in half are refused" {
+    let j = Job { size: omacam.backend.size(7, 2), stride: 16, layout: .Yuyv, rotation: 0, mirror: false, part: Part { x: 0, y: 0, w: 7, h: 2 } }
+    let src: Vec<u8> = Vec.filled(64, 0)
+    let out: Vec<u32> = Vec.filled(64, 0)
+    assert !copy(j, src, mut out.view_of_mut(), 8)
+    j.size.width = 8
+    assert copy(j, src, mut out.view_of_mut(), 8)
 }
 
 test "every way of turning, mirroring and cropping matches the plain way" {

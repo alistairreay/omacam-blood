@@ -1,0 +1,57 @@
+namespace omacam.video
+
+priv fn mode(w: u32, h: u32, fps: f64) -> Mode { Mode { size: omacam.backend.size(w, h), fps } }
+priv fn sizes(a: (u32, u32), b: (u32, u32)) -> (Option<omacam.backend.Size>, Option<omacam.backend.Size>) { (.Some(omacam.backend.size(a.0, a.1)), .Some(omacam.backend.size(b.0, b.1))) }
+
+test "nodes are told by their numbers" {
+    assert numbered("video0", "video") == .Some(0)
+    assert numbered("video12", "video") == .Some(12)
+    assert numbered("video", "video") == .None
+    assert numbered("video1a", "video") == .None
+    assert numbered("media0", "video") == .None
+    assert numbered("video99999999999", "video") == .None
+}
+
+test "the sizes for the viewfinder and for photos" {
+    // An iPad 3's: the viewfinder has the photo's shape, not the largest fast one.
+    assert choose([mode(1280, 720, 29.97), mode(1280, 960, 29.97), mode(1920, 1080, 29.97), mode(2592, 1936, 15.0)]) == sizes((1280, 960), (2592, 1936))
+    assert choose([mode(640, 480, 29.96)]) == sizes((640, 480), (640, 480))
+    // One that doesn't tell its rates; one with nothing fast of the photo's shape; one too large.
+    assert choose([mode(640, 480, 0.0), mode(1280, 960, 0.0), mode(3264, 2448, 0.0)]) == sizes((1280, 960), (3264, 2448))
+    assert choose([mode(1600, 1200, 5.0), mode(1280, 720, 30.0), mode(640, 360, 30.0)]) == sizes((1280, 720), (1600, 1200))
+    assert choose([mode(4000, 3000, 30.0), mode(3200, 2400, 30.0)]) == sizes((3200, 2400), (4000, 3000))
+    assert choose([]) == (.None, .None)
+}
+
+test "usual sizes out of a range" {
+    assert between([48, 1600, 2, 32, 1200, 1]) == [omacam.backend.size(1600, 1200), omacam.backend.size(1280, 960), omacam.backend.size(1280, 720), omacam.backend.size(640, 480)]
+    assert between([640, 640, 0, 480, 480, 0]) == [omacam.backend.size(640, 480)]
+    // Steps that the usual sizes don't fall on leave the largest.
+    assert between([48, 1616, 32, 32, 1200, 16]) == [omacam.backend.size(1616, 1200)]
+}
+
+test "the exposure bias" {
+    let steps: Vec<i64> = [-2000, -1667, -1333, -1000, -667, -333, 0, 333, 667, 1000, 1333, 1667, 2000]
+    assert range(steps) == .Some((-2.0, 2.0))
+    assert range([0]) == .None
+    assert nearest(steps, 0.0) == .Some(6)
+    assert nearest(steps, 0.4) == .Some(7)
+    assert nearest(steps, -9.0) == .Some(0)
+    assert nearest(steps, 9.0) == .Some(12)
+    assert nearest([], 1.0) == .None
+}
+
+test "numbers in the kernel's structures" {
+    let d = zeros(16)
+    put(mut d, 4, 0x80685600)
+    assert get(d, 4) == 0x80685600
+    assert signed(0xffff_ffff) == -1
+    assert signed(0x8000_0000) == std.i32.MIN
+    assert signed(7) == 7
+    put(mut d, 0, 0xffff_f830)
+    put(mut d, 4, 0xffff_ffff)
+    assert long(d, 0) == -2000
+    put(mut d, 0, 5)
+    put(mut d, 4, 1)
+    assert long(d, 0) == 0x1_0000_0005
+}

@@ -37,8 +37,6 @@ pub struct Options {
     pub width: u32,
     pub height: u32,
     pub fps: u32 = 30,
-    /// Clockwise, from an upright picture to the file's: undoes the lens's rotation.
-    pub turn: u32 = 0,
     /// Clockwise, from the file's picture to an upright one, for how the phone is held now.
     pub rotation: u32 = 0,
     /// ISO 8601 with the UTC offset: the file's creation time.
@@ -62,6 +60,8 @@ pub struct Shot {
     pub h: f64,
     /// The picture is a mirror's; the file isn't.
     pub mirror: bool = false,
+    /// Clockwise, from the upright picture to the file's: undoes the lens's rotation.
+    pub turn: u32 = 0,
 }
 
 pub struct Clip {
@@ -216,6 +216,14 @@ pub fn bitrate_kbps(width: u32, height: u32, fps: u32) -> u32 {
 /// `(dx, dy)`, shares of the picture.
 @derive(Copy)
 pub struct Look { pub scale: f64 = 1.0, pub cx: f64 = 0.5, pub cy: f64 = 0.5, pub dx: f64 = 0.0, pub dy: f64 = 0.0 }
+
+/// The video's size for a camera whose pictures are smaller than what the settings ask for: the
+/// largest usual one that they fill. A picture blown up only costs time and room.
+pub fn within(width: u32, height: u32, frame: omacam.backend.Size) -> (u32, u32) {
+    let usual: [(u32, u32); 2] = [(1920, 1080), (1280, 720)]
+    for s in usual { if s.0 <= width && s.1 <= height && s.0 <= frame.width && s.1 <= frame.height { return s } }
+    (640, 360)
+}
 
 /// The part of a frame of `width` by `height` pixels (x, y, w, h) that has the shape `aspect`
 /// (width over height, as the frame lies here) and shows `look`, inside the frame. A frame that
@@ -608,7 +616,7 @@ priv fn Rig.push(mut r: Rig, o: Options, shot: Shot, at: i64, slot: omacam.pool.
     }
     let data = word(r.page + MAPPING + 2 * omacam.sys.WORD)
     let s = shot.shown
-    let words: [u32; 16] = [s.width, s.height, s.stride, if shot.mirror { 1 } else { 0 }, o.turn, o.width, o.height, if r.nv12 { 1 } else { 0 }, 0, 0, 0, 0, 0, 0, 0, 0]
+    let words: [u32; 16] = [s.width, s.height, s.stride, if shot.mirror { 1 } else { 0 }, shot.turn, o.width, o.height, if r.nv12 { 1 } else { 0 }, 0, 0, 0, 0, 0, 0, 0, 0]
     let parts: [f64; 4] = [shot.x - s.x.to_f64(), shot.y - s.y.to_f64(), shot.w, shot.h]
     for i in 0..4u64 {
         let bits = std.f64.to_bits(parts[i])

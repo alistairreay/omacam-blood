@@ -53,6 +53,10 @@ pub struct Lens {
     /// The camera's Rotation in libcamera's sense, from the camera itself unless the table
     /// overrides it. See `upright_clockwise`.
     pub rotation: u32 = 0,
+    /// See `omacam.backend.CameraInfo.on_panel`.
+    pub on_panel: bool = false,
+    /// How far the desktop has turned the screen: `Held.degrees` of a phone that is held that way.
+    pub screen: u32 = 0,
     /// How much of the lens's whole field of view (its still mode's) the preview mode shows, along
     /// the frame's width and height: a 16:9 mode of a 4:3 sensor keeps the width and crops the
     /// height. From the table, else derived from the preview and still sizes.
@@ -89,8 +93,12 @@ pub fn Lens.shown_coverage(l: Lens) -> (f64, f64) {
     if l.true_framing || l.coverage.0 >= 0.999 && l.coverage.1 >= 0.999 { l.coverage } else { WHOLE }
 }
 
-/// Clockwise degrees that turn this camera's frames upright.
-pub fn Lens.upright_clockwise(l: Lens) -> u32 { upright_clockwise(l.rotation) }
+/// Clockwise degrees that turn this camera's frames upright on the screen as it is now.
+pub fn Lens.upright_clockwise(l: Lens) -> u32 {
+    // As with a phone held another way: the front camera looks the other way, and sees the
+    // opposite turn.
+    (upright_clockwise(l.rotation) + (if l.role == .Front { 360 - l.screen % 360 } else { l.screen })) % 360
+}
 
 /// Clockwise degrees that turn a frame upright, for a camera whose libcamera `Rotation` is
 /// `rotation`. libcamera defines Rotation as the counter-clockwise difference between the sensor's
@@ -247,12 +255,12 @@ pub fn TableSpec.resolve(spec: TableSpec, cameras: [omacam.backend.CameraInfo]) 
             out.lenses.push(Lens {
                 role: e.role, name: e.name.clone() ?? cam.model.clone(), id: cam.id.clone(), zoom: e.zoom,
                 f_number: e.f_number, focal_length_35mm: e.focal_length_35mm, focal_length_mm: e.focal_length_mm,
-                preview: e.preview, still: e.still,
+                preview: omacam.backend.either(e.preview, cam.preview), still: omacam.backend.either(e.still, cam.still),
                 zoom_still: e.zoom_still, zoom_still_from: e.zoom_still_from, zoom_still_quad_bayer: e.zoom_still_quad_bayer,
                 zoom_preview: e.zoom_preview, zoom_preview_from: e.zoom_preview_from,
                 autofocus: e.autofocus && cam.autofocus, af_windows: cam.af_windows, crop_maximum: cam.crop_maximum,
                 caps: cam.caps, base_iso: e.base_iso, mirror: e.mirror, rotation: e.rotation ?? cam.rotation % 360,
-                coverage: e.coverage, axis: e.axis, true_framing: e.true_framing,
+                coverage: e.coverage, axis: e.axis, true_framing: e.true_framing, on_panel: cam.on_panel,
             })
             break
         }
@@ -266,6 +274,7 @@ pub fn TableSpec.resolve(spec: TableSpec, cameras: [omacam.backend.CameraInfo]) 
             role, name: cam.model.clone(), id: cam.id.clone(),
             autofocus: cam.autofocus, af_windows: cam.af_windows, crop_maximum: cam.crop_maximum,
             caps: cam.caps, mirror: role == .Front, rotation: cam.rotation % 360,
+            preview: cam.preview, still: cam.still, coverage: derived_coverage(cam.preview, cam.still), on_panel: cam.on_panel,
         })
     }
     out
@@ -291,6 +300,9 @@ pub fn LensTable.has(t: LensTable, facing: Facing) -> bool {
     for l in t.lenses { if (l.role == .Front) == (facing == .Front) { return true } }
     false
 }
+
+/// The desktop has turned the screen this far.
+pub fn LensTable.screen_turned(mut t: LensTable, degrees: u32) { for i in 0..t.lenses.len() { t.lenses[i].screen = degrees } }
 
 /// The lenses of one side, ordered by zoom: indices into `lenses`.
 pub fn LensTable.ladder(t: LensTable, facing: Facing) -> Vec<u64> {

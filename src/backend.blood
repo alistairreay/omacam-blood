@@ -41,6 +41,14 @@ pub struct CameraInfo {
     /// `AfWindows` uses.
     pub crop_maximum: Option<Rect> = .None,
     pub caps: Caps = Caps {},
+    /// The sizes to use for the viewfinder and for photos when the lens table names none; `.None`
+    /// leaves them to the library.
+    pub preview: Option<Size> = .None,
+    pub still: Option<Size> = .None,
+    /// One of V4L2's own cameras (`omacam.video`). `rotation` counts from the panel's top, which
+    /// may be a long side: its pictures needn't be portrait ones. It has few pixels and no
+    /// exposure by hand.
+    pub on_panel: bool = false,
 }
 
 /// What a camera's control map offers for exposure, white balance and focus by hand. A control
@@ -108,14 +116,20 @@ pub fn AwbPreset.label(p: AwbPreset) -> str {
 
 /// The bytes of a frame in one plane, named by DRM fourcc as libcamera does: `Xrgb8888` is blue,
 /// green, red and one unused byte in memory.
+///
+/// `Yuyv` is what V4L2 cameras without libcamera give: two pixels in four bytes, each with a
+/// brightness of its own and one colour between them (BT.601), from 16 to 235; `YuyvFull` has the
+/// same from 0 to 255.
 @derive(Copy, Eq)
-pub enum Layout { Xrgb8888, Xbgr8888, Rgb888, Bgr888 }
+pub enum Layout { Xrgb8888, Xbgr8888, Rgb888, Bgr888, Yuyv, YuyvFull }
 
-pub fn Layout.bytes_per_pixel(l: Layout) -> u32 { match l { .Xrgb8888 | .Xbgr8888 => 4, .Rgb888 | .Bgr888 => 3 } }
+pub fn Layout.bytes_per_pixel(l: Layout) -> u32 { match l { .Xrgb8888 | .Xbgr8888 => 4, .Rgb888 | .Bgr888 => 3, .Yuyv | .YuyvFull => 2 } }
+/// Two pixels share their colour.
+pub fn Layout.in_pairs(l: Layout) -> bool { l == .Yuyv || l == .YuyvFull }
 
-/// The DRM fourcc code.
+/// The DRM fourcc code (`YuyvFull` has none: this one is Omacam's own).
 pub fn Layout.fourcc(l: Layout) -> u32 {
-    match l { .Xrgb8888 => 0x34325258, .Xbgr8888 => 0x34324258, .Rgb888 => 0x34324752, .Bgr888 => 0x34324742 }
+    match l { .Xrgb8888 => 0x34325258, .Xbgr8888 => 0x34324258, .Rgb888 => 0x34324752, .Bgr888 => 0x34324742, .Yuyv => 0x56595559, .YuyvFull => 0x46595559 }
 }
 
 pub fn Layout.from_fourcc(code: u32) -> Option<Layout> {
@@ -124,6 +138,8 @@ pub fn Layout.from_fourcc(code: u32) -> Option<Layout> {
         0x34324258 => .Some(.Xbgr8888),
         0x34324752 => .Some(.Rgb888),
         0x34324742 => .Some(.Bgr888),
+        0x56595559 => .Some(.Yuyv),
+        0x46595559 => .Some(.YuyvFull),
         _ => .None,
     }
 }

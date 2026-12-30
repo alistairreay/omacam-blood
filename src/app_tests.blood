@@ -140,3 +140,22 @@ test "HDR from the command line isn't kept" {
     a.set_hdr(true)
     assert a.stored().hdr
 }
+
+test "the controls stay upright when the desktop turns the screen" {
+    let s = stage(true)
+    s.run(200)
+    s.a.hold(.BottomUp)
+    s.run(400)
+    assert s.a.held == .BottomUp
+    s.a.screen_turned(180)
+    let moving = false
+    assert s.a.held == .Normal && s.a.turn(mut moving) == 0.0 && !moving
+    // The other way round: the desktop first.
+    s.a.screen_turned(90)
+    s.a.hold(.LeftUp)
+    s.run(400)
+    assert s.a.held == .Normal
+    // A screen that is locked: the controls turn by themselves again.
+    s.a.screen_turned(0)
+    assert s.a.held == .LeftUp
+}

@@ -7,6 +7,11 @@
 /// with the phone: held with its left edge up (turned 90 degrees clockwise), the picture turns 90
 /// degrees clockwise more. The front camera faces the other way, so the same hold turns its
 /// (unmirrored) picture the opposite way.
+///
+/// Where the desktop turns the screen itself, as a tablet's does, the window is upright already:
+/// the lens's own turn has the screen's in it (`omacam.lens.Lens.upright_clockwise`), and what
+/// counts here is only how the phone is held beyond that (`Held.on_screen`). The two together are
+/// the same turn as before, so photos don't depend on what the desktop does.
 namespace omacam.orientation
 
 /// Which edge of the phone is up.
@@ -35,6 +40,12 @@ pub fn Held.from_sensor(name: str) -> Option<Held> {
 
 /// Clockwise degrees the phone is turned from portrait.
 pub fn Held.degrees(h: Held) -> u32 { match h { .Normal => 0, .LeftUp => 90, .BottomUp => 180, .RightUp => 270 } }
+
+/// How the phone is held as seen from a window on a screen that the desktop has turned by
+/// `screen` degrees: not at all when it has followed the phone.
+pub fn Held.on_screen(h: Held, screen: u32) -> Held {
+    match (h.degrees() + 360 - screen % 360) % 360 { 90 => .LeftUp, 180 => .BottomUp, 270 => .RightUp, _ => .Normal }
+}
 
 pub fn Held.is_landscape(h: Held) -> bool { h == .LeftUp || h == .RightUp }
 

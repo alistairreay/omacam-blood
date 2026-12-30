@@ -30,3 +30,20 @@ test "landscape is left or right up" {
     assert Held.RightUp.is_landscape()
     assert !Held.BottomUp.is_landscape()
 }
+
+test "what the desktop has turned already doesn't count again" {
+    let all: [Held; 4] = [.Normal, .LeftUp, .BottomUp, .RightUp]
+    for h in all {
+        assert h.on_screen(0) == h
+        // An iPad 3 held upright: its accelerometer says bottom-up, and the screen is turned by 180.
+        assert h.on_screen(h.degrees()) == .Normal
+        // A photo's turn is the same wherever the screen stands.
+        for screen in [0u32, 90, 180, 270] {
+            for front in [false, true] {
+                let lens = (90 + (if front { 360 - screen } else { screen })) % 360
+                assert turn(lens, h.on_screen(screen), front) == turn(90, h, front)
+            }
+        }
+    }
+    assert Held.BottomUp.on_screen(90) == .LeftUp
+}

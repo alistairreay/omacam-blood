@@ -71,3 +71,10 @@ test "the pipeline says what the original's says" {
     assert describe(o, .Vp8, .None, "/x/a.webm").contains("vp8enc deadline=1 cpu-used=8 threads=4 target-bitrate=11820000 keyframe-max-dist=60 ! taginject")
     assert orientation_tag(90) == "rotate-90" && orientation_tag(0) == "rotate-0"
 }
+
+test "a video is not larger than the camera's picture" {
+    assert within(1920, 1080, omacam.backend.size(1920, 1440)) == (1920, 1080)
+    assert within(1920, 1080, omacam.backend.size(1280, 960)) == (1280, 720)
+    assert within(1280, 720, omacam.backend.size(1920, 1440)) == (1280, 720)
+    assert within(1920, 1080, omacam.backend.size(640, 480)) == (640, 360)
+}

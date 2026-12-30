@@ -39,7 +39,7 @@ pub fn Error.text(e: Error) -> str {
         .TooFewFrames(n) => "a burst needs at least $MIN_FRAMES frames, got $n",
         .Mismatch { frame, size, first } => "frame $frame is ${size.text()}, the first is ${first.text()}",
         .TooSmall(s) => "frames of ${s.text()} are too small to merge",
-        .OddSize(s) => "a raw frame of ${s.text()} must have even sides",
+        .OddSize(s) => "a frame of ${s.text()} must have even sides",
         .Short { size, stride, need, got } => "a frame of ${size.text()} with stride $stride needs $need bytes, got $got",
     }
 }
@@ -83,6 +83,7 @@ pub fn merge_burst(move frames: Vec<Picture>, params: Params) -> Merged needs { 
         let f = frames[i]
         if f.size != size { fail .Mismatch { frame: i, size: f.size, first: size } }
         let row = size.width.to_u64() * f.layout.bytes_per_pixel().to_u64()
+        if f.layout.in_pairs() && size.width % 2 != 0 { fail .OddSize(size) }
         let need = if size.height == 0 { 0 } else { f.stride.to_u64() * (size.height.to_u64() - 1) + row }
         if f.stride.to_u64() < row || f.data.len() < need { fail .Short { size, stride: f.stride, need, got: f.data.len() } }
     }
@@ -138,6 +139,10 @@ priv fn widen(f: Picture) -> Vec<u8> needs { std.tasks.Tasks } {
     std.tasks.par_for_chunks_mut(mut out.view_of_mut(), 64 * w * 4) { i, mut part: [u8] =>
         for y in 0..part.len() / (w * 4) {
             let from = (i * 64 + y) * f.stride.to_u64()
+            if f.layout.in_pairs() {
+                omacam.turn.colour_row(f.layout, f.data[from..from + w * 2], mut part[y * w * 4..(y + 1) * w * 4])
+                continue
+            }
             for x in 0..w {
                 let (p, q) = (from + x * step, (y * w + x) * 4)
                 part[q] = f.data[if red_first { p + 2 } else { p }]

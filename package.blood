@@ -26,7 +26,7 @@ Package {
             "mallopt", "malloc_trim", "inotify_init1", "inotify_add_watch", "inotify_rm_watch", "mkdirat", "renameat",
             "unlinkat", "linkat", "socket", "connect", "bind", "listen", "accept4", "posix_spawnp", "posix_spawn_file_actions_init",
             "posix_spawn_file_actions_destroy", "posix_spawn_file_actions_adddup2", "waitpid", "socketpair", "send",
-            "localtime_r", "clock_gettime", "signal", "isatty", "setpriority", "pread64", "pwrite64", "sched_getaffinity", "getdents64", "dlopen", "dlsym", "dlerror", "fsync", "omacam_turn", "omacam_convert", "omacam_sound", "omacam_picture", "omacam_look", "@indirect",
+            "localtime_r", "clock_gettime", "signal", "isatty", "setpriority", "pread64", "pwrite64", "sched_getaffinity", "getdents64", "dlopen", "dlsym", "dlerror", "fsync", "ioctl", "omacam_turn", "omacam_convert", "omacam_sound", "omacam_picture", "omacam_look", "@indirect",
         ]
     }
 }

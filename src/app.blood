@@ -17,7 +17,7 @@ pub enum Effect {
     Tap { u: f64, v: f64 },
     Sound,
     Save(omacam.controller.Picture),
-    Merge { frames: Vec<omacam.controller.Picture>, hdr: bool },
+    Merge { frames: Vec<omacam.controller.Picture>, hdr: bool, under: f32 },
     /// Write the settings.
     Store,
     /// The setting for location tags changed.
@@ -175,6 +175,10 @@ pub struct App {
     can_record: bool = true,
     pub has_gyro: bool = false,
     pub held: omacam.orientation.Held = .Normal,
+    /// How the phone is held by the accelerometer; `held` is that as seen from the window.
+    sensed: omacam.orientation.Held = .Normal,
+    /// How far the desktop has turned the screen, in degrees.
+    screen: u32 = 0,
     /// The controls turn from this many degrees to those of `held`.
     turned: f64 = 0.0,
     turning: i64 = 0,
@@ -278,6 +282,7 @@ pub fn App.cameras(mut a: App, spec: omacam.lens.TableSpec, cameras: [omacam.bac
             video_fps: a.settings.video_fps,
             raw_merge: a.start.raw_merge,
         })
+        a.c.screen_turned(a.screen)
         a.c.set_facing(if a.start.front { .Front } else { .Back })
         if a.settings.keep_pro { a.restore_pro() }
         if a.start.zoom is .Some(z) { a.c.set_zoom(z, .Preset, now) }
@@ -328,11 +333,11 @@ fn App.apply(mut a: App) {
                 if a.burst.is_empty() && a.settings.shutter_sound { a.effects.push(.Sound) }
                 a.burst.push(move p)
             },
-            .BurstDone => {
+            .BurstDone { under } => {
                 // The burst was taken in the mode still selected: the mode switch is off while
                 // the camera takes it.
                 a.merging = a.burst.len()
-                a.effects.push(.Merge { frames: std.mem.take(mut a.burst), hdr: !a.night })
+                a.effects.push(.Merge { frames: std.mem.take(mut a.burst), hdr: !a.night, under })
                 a.dirty = true
             },
             .Dropped(frame) => a.effects.push(.Drop(move frame)),
@@ -404,7 +409,20 @@ pub fn App.steadies(a: App, camera: str) -> bool {
 pub fn App.video_margin(a: App, camera: str) -> f64 { if a.video() && a.steadies(camera) { 1.0 + omacam.stabilize.MARGIN } else { 1.0 } }
 
 /// Width over height of what is kept, upright. Videos are 16:9.
-pub fn App.aspect(a: App) -> Option<f64> { if a.video() { .Some(9.0 / 16.0) } else { a.settings.aspect.portrait_ratio() } }
+pub fn App.aspect(a: App) -> Option<f64> {
+    let upright: Option<f64> = if a.video() { .Some(9.0 / 16.0) } else { a.settings.aspect.portrait_ratio() }
+    let .Some(v) = upright else { return .None }
+    let lies = if a.c.table.index_of(a.camera) is .Some(i) { lying(a.c.table.lenses[i], a.size, a.transform().rotation) } else { false }
+    .Some(if lies { 1.0 / v } else { v })
+}
+
+/// Whether the picture is to be wider than high on the screen as it is turned now. A phone's
+/// camera is for portrait pictures, so that is when the desktop has turned the screen sideways; a
+/// camera of V4L2's own is for whatever shape it has.
+pub fn lying(lens: omacam.lens.Lens, size: omacam.backend.Size, rotation: u32) -> bool {
+    let up = omacam.turn.upright(size, rotation)
+    if lens.on_panel { up.width > up.height } else { lens.screen % 180 == 90 }
+}
 
 /// The size of the viewfinder: the window without the bar of controls.
 pub fn App.finder(a: App) -> (f64, f64) { (a.w.to_f64(), std.num.max(a.h - BAR, 0).to_f64()) }
@@ -552,8 +570,21 @@ pub fn App.set_ev(mut a: App, ev: f64) {
 /// A quick flash, so that the press visibly did something.
 pub fn App.flash(mut a: App) { a.flash_until = a.now + 120 * MS; a.dirty = true }
 
+/// The desktop turned the screen, by so many degrees counter-clockwise from the panel's own top.
+pub fn App.screen_turned(mut a: App, degrees: u32) {
+    if degrees == a.screen { return }
+    a.screen = degrees
+    a.c.screen_turned(degrees)
+    // The controls, too, but at once: they were upright just now, and still are.
+    a.held = a.sensed.on_screen(degrees)
+    a.turning = 0
+    a.dirty = true
+}
+
 /// The phone is held another way.
 pub fn App.hold(mut a: App, held: omacam.orientation.Held) {
+    a.sensed = held
+    let held = held.on_screen(a.screen)
     if held == a.held { return }
     let ignored = false
     a.turned = a.turn(mut ignored)

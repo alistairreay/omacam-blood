@@ -198,6 +198,28 @@ test "a burst gives up when the camera ignores its exposure" {
     assert failed
 }
 
+test "a camera without exposure by hand gets time to follow the bias" {
+    let spec = BurstSpec { frames: 3, under_stops: 1.5, max_exposure_us: 33_000, by_bias: true }
+    let none = omacam.backend.FrameMeta {}
+    let c = Capture.new()
+    let _ = c.begin(.Burst(spec), false, .None, 0)
+    let i: u32 = 0
+    while c.on_still_frame(none, at(i, 66)) is .Discard && i < 100 { i += 1 }
+    // It settled by the clock, for the frames say nothing; the bias goes out with that frame.
+    assert c.state == .BurstApply
+    for k in 0..BIAS_DISCARD { assert c.on_still_frame(none, at(i + k, 66)) == .Discard }
+    assert c.on_still_frame(none, at(i + 20, 66)) == .KeepBurst
+    assert c.on_still_frame(none, at(i + 21, 66)) == .KeepBurst
+    assert c.on_still_frame(none, at(i + 22, 66)) is .KeepAndRestore(_)
+    // Without stops there is nothing to wait for.
+    let n = Capture.new()
+    let _ = n.begin(.Burst(BurstSpec { by_bias: true, ..NIGHT }), false, .None, 0)
+    i = 0
+    while n.on_still_frame(none, at(i, 66)) is .Discard && i < 100 { i += 1 }
+    assert n.state == .BurstApply
+    assert n.on_still_frame(none, at(i + 1, 66)) == .KeepBurst
+}
+
 test "full mode still keeps one frame" {
     let c = Capture.new()
     let _ = c.begin(.Full, false, .Some(settled(20_000, 2.0)), 0)

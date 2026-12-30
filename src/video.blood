@@ -1,0 +1,500 @@
+/// Cameras that are nothing but a V4L2 device: finished pictures from one `/dev/video` node.
+///
+/// libcamera finds its cameras by their media controller (`/dev/media*`), so it doesn't see a
+/// driver that has none, such as `apple-h4isp` of the iPad 2 and 3. Here the same few things are
+/// asked of the kernel directly: which cameras there are, which sizes they have, a stream into
+/// memory that is shared with the driver, and the exposure bias. When to do what is decided in
+/// `omacam.camera`.
+///
+/// The structures are those of `linux/videodev2.h`, read and written byte by byte. Those that hold
+/// a pointer or a `long` differ between machines of 32 and of 64 bits, and their sizes are part of
+/// the requests' numbers.
+namespace omacam.video
+
+priv const QUERYCAP: u32 = 0x80685600
+priv const ENUM_FMT: u32 = 0xc0405602
+priv const S_PARM: u32 = 0xc0cc5616
+priv const REQBUFS: u32 = 0xc0145608
+priv const STREAMON: u32 = 0x40045612
+priv const STREAMOFF: u32 = 0x40045613
+priv const G_CTRL: u32 = 0xc008561b
+priv const S_CTRL: u32 = 0xc008561c
+priv const QUERYCTRL: u32 = 0xc0445624
+priv const QUERYMENU: u32 = 0xc02c5625
+priv const ENUM_FRAMESIZES: u32 = 0xc02c564a
+priv const ENUM_FRAMEINTERVALS: u32 = 0xc034564b
+fn s_fmt() -> u32 { if omacam.sys.narrow() { 0xc0cc5605 } else { 0xc0d05605 } }
+fn querybuf() -> u32 { if omacam.sys.narrow() { 0xc0505609 } else { 0xc0585609 } }
+fn qbuf() -> u32 { if omacam.sys.narrow() { 0xc050560f } else { 0xc058560f } }
+fn dqbuf() -> u32 { if omacam.sys.narrow() { 0xc0505611 } else { 0xc0585611 } }
+/// Where the picture's format starts in `v4l2_format`, and the length in `v4l2_buffer`.
+fn format_at() -> u64 { if omacam.sys.narrow() { 4 } else { 8 } }
+fn length_at() -> u64 { if omacam.sys.narrow() { 68 } else { 72 } }
+
+// `v4l2_capability.device_caps`.
+priv const VIDEO_CAPTURE: u32 = 0x1
+priv const M2M: u32 = 0xc000
+/// The program would have to set up the media controller first.
+priv const IO_MC: u32 = 0x2000_0000
+priv const STREAMING: u32 = 0x0400_0000
+priv const DEVICE_CAPS: u32 = 0x8000_0000
+
+priv const CAPTURE: u32 = 1 // V4L2_BUF_TYPE_VIDEO_CAPTURE
+priv const MMAP: u32 = 1 // V4L2_MEMORY_MMAP
+priv const PROGRESSIVE: u32 = 1 // V4L2_FIELD_NONE
+priv const YUYV: u32 = 0x56595559
+priv const FULL_RANGE: u32 = 1
+/// The frame has errors.
+priv const BUF_ERROR: u32 = 0x40
+
+priv const EXPOSURE_BIAS: u32 = 0x9a0913
+priv const ORIENTATION: u32 = 0x9a0922
+priv const SENSOR_ROTATION: u32 = 0x9a0923
+priv const INTEGER_MENU: u32 = 9
+
+/// The largest picture for the viewfinder, in pixels: a full HD screen's in a sensor's shape.
+priv const PREVIEW_PIXELS: u64 = 1920 * 1440
+/// A viewfinder slower than this is only for want of a faster one.
+priv const PREVIEW_FPS: f64 = 24.0
+/// Fewer than these and a driver may starve while a picture is copied.
+priv const LEAST_BUFFERS: u32 = 3
+
+/// A size a camera offers, and its highest frame rate (0 when it doesn't say).
+@derive(Copy, Eq)
+pub struct Mode { pub size: omacam.backend.Size, pub fps: f64 = 0.0 }
+
+/// A frame the camera is done with. Its memory is given back by number.
+@derive(Copy, Eq)
+pub struct Ready {
+    pub index: u32,
+    pub sequence: u32,
+    pub timestamp_ns: i64,
+    /// The driver says that the picture is no good.
+    pub broken: bool,
+}
+
+/// An open camera with its stream.
+pub struct Device {
+    pub fd: i32 = -1,
+    /// The buffers in this program's memory: where, and how many bytes.
+    priv maps: Vec<(u64, u64)> = [],
+    priv streams: bool = false,
+    /// The exposure biases it takes, in thousandths of an EV.
+    priv biases: Vec<i64> = [],
+    priv bias: Option<u32> = .None,
+}
+
+/// No camera yet.
+pub fn none() -> Device { Device {} }
+
+/// What a start came to.
+@derive(Copy)
+pub struct Running {
+    pub size: omacam.backend.Size,
+    pub stride: u32,
+    pub layout: omacam.backend.Layout,
+    pub buffers: u32,
+    pub max_fps: Option<f64>,
+}
+
+fn put(mut d: Vec<u8>, at: u64, v: u32) { for i in 0..4u64 { d[at + i] = (v >> (i * 8).to_u32() & 255).to_u8() } }
+fn get(d: [u8], at: u64) -> u32 { d[at].to_u32() | d[at + 1].to_u32() << 8 | d[at + 2].to_u32() << 16 | d[at + 3].to_u32() << 24 }
+fn long(d: [u8], at: u64) -> i64 {
+    let v = get(d, at + 4).to_u64() << 32 | get(d, at).to_u64()
+    if v >> 63 == 0 { v.to_i64() } else { 0 - (~v).to_i64() - 1 }
+}
+fn signed(v: u32) -> i32 { if v < 0x8000_0000 { v.to_i32() } else { (v.to_i64() - 0x1_0000_0000).to_i32() } }
+fn zeros(n: u64) -> Vec<u8> { Vec.filled(n, 0) }
+
+/// Asks the kernel. Answers 0, or an errno.
+priv fn ask(fd: i32, request: u32, mut d: Vec<u8>) -> i32 needs { omacam.sys.Sys } {
+    while true {
+        let code: i32 = 0
+        let _ = omacam.sys.Sys.ioctl(fd, request, mut d) catch { std.os.Errno { code: c } => { code = c; -1i32 } }
+        if code != omacam.sys.EINTR { return code }
+    }
+    0
+}
+
+priv fn open(path: str) -> i32 needs { omacam.sys.Sys } {
+    let c = std.bytes.Bytes.new()
+    omacam.sys.cpath(mut c, path)
+    omacam.sys.Sys.openat(omacam.sys.AT_FDCWD, c.view_of(), omacam.sys.O_RDWR | omacam.sys.O_NONBLOCK | omacam.sys.O_CLOEXEC, 0) catch { std.os.Errno { code } => -code }
+}
+
+// Which cameras there are.
+
+/// Whether anything here has a media controller and may be a camera of libcamera's. Video decoders
+/// have one, too (an iPad 3's `apple-vxd`): those whose nodes only turn pictures into others.
+pub fn any_media() -> bool needs { omacam.sys.Sys } {
+    let names: Vec<str> = []
+    let _ = omacam.sys.list_dir(omacam.sys.AT_FDCWD, "/dev", mut names)
+    for n in names { if numbered(n, "media") is .Some(i) && !codec(i) { return true } }
+    false
+}
+
+/// Whether all video nodes beside `/dev/media<i>` are a decoder's or an encoder's. Without any,
+/// or when one can't be asked, it may still be a camera.
+priv fn codec(i: u32) -> bool needs { omacam.sys.Sys } {
+    let names: Vec<str> = []
+    let _ = omacam.sys.list_dir(omacam.sys.AT_FDCWD, "/sys/bus/media/devices/media$i/../video4linux", mut names)
+    let found = false
+    for n in names {
+        if numbered(n, "video") == .None { continue }
+        found = true
+        let fd = open("/dev/$n")
+        if fd < 0 { return false }
+        let c = caps(fd)
+        let _ = omacam.sys.Sys.close(fd)
+        if c & M2M == 0 { return false }
+    }
+    found
+}
+
+/// What a node can do; 0 when it doesn't say.
+priv fn caps(fd: i32) -> u32 needs { omacam.sys.Sys } {
+    let d = zeros(104)
+    if ask(fd, QUERYCAP, mut d) != 0 { return 0 }
+    if get(d, 84) & DEVICE_CAPS != 0 { get(d, 88) } else { get(d, 84) }
+}
+
+/// The number in a name such as `video0`.
+pub fn numbered(name: str, kind: str) -> Option<u32> {
+    if !name.starts_with(kind) || name.len() == kind.len() || name.len() > kind.len() + 6 { return .None }
+    let n: u32 = 0
+    let d: [u8] = name
+    for i in kind.len()..d.len() {
+        if d[i] < '0' || d[i] > '9' { return .None }
+        n = n * 10 + (d[i] - '0').to_u32()
+    }
+    .Some(n)
+}
+
+/// The cameras that give finished pictures. Those with a media controller are left to libcamera,
+/// unless `all`. `closed` gets the nodes this user may not open.
+pub fn find(all: bool, mut closed: Vec<str>) -> Vec<omacam.backend.CameraInfo> needs { omacam.sys.Sys } {
+    let names: Vec<str> = []
+    let _ = omacam.sys.list_dir(omacam.sys.AT_FDCWD, "/dev", mut names)
+    let numbers: Vec<u32> = []
+    for n in names { if numbered(n, "video") is .Some(i) { numbers.push(i) } }
+    numbers.sort()
+    let out: Vec<omacam.backend.CameraInfo> = []
+    for i in numbers {
+        if !all && has_media(i) { continue }
+        let path = "/dev/video$i"
+        let fd = open(path)
+        if fd < 0 {
+            if fd == -omacam.sys.EACCES || fd == -omacam.sys.EPERM { closed.push(path) }
+            continue
+        }
+        if look(fd, path) is .Some(c) { out.push(c) }
+        let _ = omacam.sys.Sys.close(fd)
+    }
+    out
+}
+
+/// Whether the driver of `/dev/video<i>` has a media controller: it is the node's sister.
+priv fn has_media(i: u32) -> bool needs { omacam.sys.Sys } {
+    let names: Vec<str> = []
+    let _ = omacam.sys.list_dir(omacam.sys.AT_FDCWD, "/sys/class/video4linux/video$i/device", mut names)
+    for n in names { if numbered(n, "media") is .Some(_) { return true } }
+    false
+}
+
+/// What an open node is; `.None` when it isn't a camera with pictures this program reads.
+priv fn look(fd: i32, path: str) -> Option<omacam.backend.CameraInfo> needs { omacam.sys.Sys } {
+    let caps = caps(fd)
+    if caps & VIDEO_CAPTURE == 0 || caps & STREAMING == 0 || caps & (M2M | IO_MC) != 0 { return .None }
+    let d = zeros(104)
+    if ask(fd, QUERYCAP, mut d) != 0 { return .None }
+    let card = std.text.from_utf8_lossy(d[16..std.bytes.find_byte(d, 16, 48, 0)])
+    let modes = modes(fd)
+    if modes.is_empty() { return .None }
+    let (preview, still) = choose(modes)
+    let biases = biases(fd)
+    .Some(omacam.backend.CameraInfo {
+        id: path.clone(),
+        location: match control(fd, ORIENTATION) { .Some(0) => .Front, .Some(1) => .Back, _ => if card.lower().contains("front") { .Front } else { .External } },
+        rotation: ((control(fd, SENSOR_ROTATION) ?? 0) % 360 + 360).to_u32() % 360,
+        model: card,
+        caps: omacam.backend.Caps { ev: range(biases) },
+        preview, still, on_panel: true,
+    })
+}
+
+priv fn control(fd: i32, id: u32) -> Option<i32> needs { omacam.sys.Sys } {
+    let d = zeros(8)
+    put(mut d, 0, id)
+    if ask(fd, G_CTRL, mut d) == 0 { .Some(signed(get(d, 4))) } else { .None }
+}
+
+/// The sizes it offers in the one format this program reads.
+priv fn modes(fd: i32) -> Vec<Mode> needs { omacam.sys.Sys } {
+    let out: Vec<Mode> = []
+    let offered = false
+    for i in 0..64u32 {
+        let d = zeros(64)
+        put(mut d, 0, i)
+        put(mut d, 4, CAPTURE)
+        if ask(fd, ENUM_FMT, mut d) != 0 { break }
+        if get(d, 44) == YUYV { offered = true; break }
+    }
+    if !offered { return out }
+    for i in 0..64u32 {
+        let d = zeros(44)
+        put(mut d, 0, i)
+        put(mut d, 4, YUYV)
+        if ask(fd, ENUM_FRAMESIZES, mut d) != 0 { break }
+        if get(d, 8) == 1 {
+            let size = omacam.backend.size(get(d, 12), get(d, 16))
+            out.push(Mode { size, fps: rate(fastest(fd, size)) })
+            continue
+        }
+        // Any size between two: the largest, and the usual ones.
+        for s in between([get(d, 12), get(d, 16), get(d, 20), get(d, 24), get(d, 28), get(d, 32)]) { out.push(Mode { size: s, fps: rate(fastest(fd, s)) }) }
+        break
+    }
+    out
+}
+
+/// The usual sizes that fit a range: least, most and step of the width, then of the height.
+pub fn between(r: [u32; 6]) -> Vec<omacam.backend.Size> {
+    let out: Vec<omacam.backend.Size> = []
+    let usual: [(u32, u32); 6] = [(r[1], r[4]), (1920, 1440), (1920, 1080), (1280, 960), (1280, 720), (640, 480)]
+    for u in usual {
+        let (w, h) = (u.0 & ~1u32, u.1)
+        if w == 0 || w < r[0] || w > r[1] || h < r[3] || h > r[4] || r[2] > 0 && (w - r[0]) % r[2] != 0 || r[5] > 0 && (h - r[3]) % r[5] != 0 { continue }
+        if !out.contains(omacam.backend.size(w, h)) { out.push(omacam.backend.size(w, h)) }
+    }
+    out
+}
+
+/// The highest frame rate of a size up to 60 a second, as the time of a frame: so many parts of a
+/// second. (0, 0) when the driver doesn't say.
+priv fn fastest(fd: i32, size: omacam.backend.Size) -> (u32, u32) needs { omacam.sys.Sys } {
+    let best: (u32, u32) = (0, 0)
+    for i in 0..64u32 {
+        let d = zeros(52)
+        put(mut d, 0, i)
+        put(mut d, 4, YUYV)
+        put(mut d, 8, size.width)
+        put(mut d, 12, size.height)
+        if ask(fd, ENUM_FRAMEINTERVALS, mut d) != 0 { break }
+        let t = (get(d, 20), get(d, 24))
+        // A range starts with the shortest.
+        if get(d, 16) != 1 { return if rate(t) > 60.5 { (1, 60) } else { t } }
+        let better = if rate(best) == 0.0 { true } else if rate(best) > 60.5 { rate(t) < rate(best) } else { rate(t) > rate(best) && rate(t) <= 60.5 }
+        if better { best = t }
+    }
+    best
+}
+
+/// Frames a second, from the time of one.
+fn rate(t: (u32, u32)) -> f64 { if t.0 == 0 { 0.0 } else { t.1.to_f64() / t.0.to_f64() } }
+
+/// The size for the viewfinder and the one for photos: the largest there is for photos, and for
+/// the viewfinder one of the same shape that is fast and not larger than a screen, so that both
+/// show the same.
+pub fn choose(modes: [Mode]) -> (Option<omacam.backend.Size>, Option<omacam.backend.Size>) {
+    let still: Option<omacam.backend.Size> = .None
+    for m in modes { if still is .Some(s) && s.pixels() >= m.size.pixels() {} else { still = .Some(m.size) } }
+    let .Some(s) = still else { return (.None, .None) }
+    let best: Option<Mode> = .None
+    let points: u32 = 0
+    for m in modes {
+        let fits = m.size.pixels() <= PREVIEW_PIXELS
+        let fast = m.fps == 0.0 || m.fps >= PREVIEW_FPS
+        let alike = std.f64.abs(m.size.width.to_f64() * s.height.to_f64() / (m.size.height.to_f64() * s.width.to_f64()) - 1.0) < 0.02
+        let p: u32 = (if fits { 4 } else { 0 }) + (if fast { 2 } else { 0 }) + (if alike { 1 } else { 0 })
+        // Among equals the largest, but the smallest of those that are too large.
+        let better = if best is .Some(b) { p > points || p == points && (m.size.pixels() > b.size.pixels()) == fits } else { true }
+        if better { best = .Some(m); points = p }
+    }
+    (if best is .Some(b) { .Some(b.size) } else { .None }, still)
+}
+
+/// What the exposure bias can be, in thousandths of an EV; empty without one.
+priv fn biases(fd: i32) -> Vec<i64> needs { omacam.sys.Sys } {
+    let out: Vec<i64> = []
+    let d = zeros(68)
+    put(mut d, 0, EXPOSURE_BIAS)
+    if ask(fd, QUERYCTRL, mut d) != 0 || get(d, 4) != INTEGER_MENU || get(d, 56) & 1 != 0 || get(d, 40) != 0 { return out }
+    for i in 0..std.num.min(get(d, 44), 255) + 1 {
+        let m = zeros(44)
+        put(mut m, 0, EXPOSURE_BIAS)
+        put(mut m, 4, i)
+        if ask(fd, QUERYMENU, mut m) != 0 { break }
+        out.push(long(m, 8))
+    }
+    out
+}
+
+/// Exposure biases as a range in EV.
+pub fn range(biases: [i64]) -> Option<(f32, f32)> {
+    if biases.len() < 2 { return .None }
+    let (low, high) = (biases[0], biases[0])
+    for b in biases { low = std.num.min(low, b); high = std.num.max(high, b) }
+    if low < high { .Some((low.to_f32() / 1000.0, high.to_f32() / 1000.0)) } else { .None }
+}
+
+/// The number of the bias nearest to `ev`.
+pub fn nearest(biases: [i64], ev: f32) -> Option<u32> {
+    let best: Option<u32> = .None
+    let least: i64 = 0
+    let want = (ev.to_f64() * 1000.0).round().to_i64()
+    for i in 0..biases.len() {
+        let off = if biases[i] > want { biases[i] - want } else { want - biases[i] }
+        if best == .None || off < least { best = .Some(i.to_u32()); least = off }
+    }
+    best
+}
+
+// A stream.
+
+priv fn failed(step: str, code: i32) -> omacam.bridge.Failed {
+    omacam.bridge.Failed { step: step.clone(), why: problem(code), memory: code == 12 }
+}
+
+/// An errno in words, for those a camera answers with.
+pub fn problem(code: i32) -> str {
+    match code {
+        1 | 13 => "Permission denied (os error $code)",
+        2 | 6 | 19 => "No such device (os error $code)",
+        5 => "Input/output error (os error 5)",
+        12 => "Cannot allocate memory (os error 12)",
+        16 => "Device or resource busy (os error 16)",
+        22 => "Invalid argument (os error 22)",
+        110 => "Connection timed out (os error 110)",
+        _ => "os error $code",
+    }
+}
+
+/// Opens a camera and starts it at the size nearest to `wanted`, its largest when there is none.
+/// After a failure `stop` lets go of what there was.
+pub fn Device.start(mut v: Device, path: str, wanted: Option<omacam.backend.Size>, buffers: u32, ev: Option<f32>) -> Running needs { omacam.sys.Sys } fails { omacam.bridge.Failed } {
+    v.stop()
+    let fd = open(path)
+    if fd < 0 { fail failed("acquire", -fd) }
+    v.fd = fd
+    let size = wanted ?? (choose(modes(fd)).1 ?? omacam.backend.size(1280, 720))
+
+    let f = zeros(208)
+    let at = format_at()
+    put(mut f, 0, CAPTURE)
+    put(mut f, at, size.width)
+    put(mut f, at + 4, size.height)
+    put(mut f, at + 8, YUYV)
+    put(mut f, at + 12, PROGRESSIVE)
+    let code = ask(fd, s_fmt(), mut f)
+    if code != 0 { fail failed("configure", code) }
+    if get(f, at + 8) != YUYV { fail omacam.bridge.Failed { step: "format", why: "unsupported pixel format 0x${std.text.fmt_hex_u64(get(f, at + 8).to_u64(), 1)}" } }
+    let got = omacam.backend.size(get(f, at), get(f, at + 4))
+    let stride = std.num.max(get(f, at + 16), got.width * 2)
+    let need = stride.to_u64() * got.height.to_u64()
+
+    // A driver may start with a slow rate. Those with a single one needn't take this.
+    let each = fastest(fd, got)
+    if each.0 != 0 {
+        let p = zeros(204)
+        put(mut p, 0, CAPTURE)
+        put(mut p, 12, each.0)
+        put(mut p, 16, each.1)
+        let _ = ask(fd, S_PARM, mut p)
+    }
+
+    let r = zeros(20)
+    put(mut r, 0, std.num.max(buffers, LEAST_BUFFERS))
+    put(mut r, 4, CAPTURE)
+    put(mut r, 8, MMAP)
+    code = ask(fd, REQBUFS, mut r)
+    if code == 0 && get(r, 0) == 0 { code = 12 }
+    if code != 0 { fail failed("allocate buffers", code) }
+    for i in 0..get(r, 0) {
+        let b = buffer(i)
+        code = ask(fd, querybuf(), mut b)
+        if code != 0 { fail failed("allocate buffers", code) }
+        let length = get(b, length_at()).to_u64()
+        if length < need { fail omacam.bridge.Failed { step: "map buffer", why: "$length bytes for a picture of $need" } }
+        let p = omacam.sys.Sys.mmap(0, length, 1, 1, fd, get(b, 64).to_u64()) // to read, shared
+        if p == ~0u64 || p == 0 { fail failed("map buffer", 12) }
+        v.maps.push((p, length))
+        code = ask(fd, qbuf(), mut b)
+        if code != 0 { fail failed("queue requests", code) }
+    }
+
+    v.biases = biases(fd)
+    v.bias = .None
+    v.expose(ev ?? 0.0)
+    let on = zeros(4)
+    put(mut on, 0, CAPTURE)
+    code = ask(fd, STREAMON, mut on)
+    if code != 0 { fail failed("start", code) }
+    v.streams = true
+    let fps = rate(each)
+    Running {
+        size: got, stride, layout: if get(f, at + 40) == FULL_RANGE { .YuyvFull } else { .Yuyv },
+        buffers: get(r, 0), max_fps: if fps > 0.0 { .Some(fps) } else { .None },
+    }
+}
+
+/// A `v4l2_buffer` about buffer `i`.
+priv fn buffer(i: u32) -> Vec<u8> {
+    let b = zeros(88)
+    put(mut b, 0, i)
+    put(mut b, 4, CAPTURE)
+    put(mut b, 60, MMAP)
+    b
+}
+
+/// The next frame. `.None` when there is none yet; fails when none will come any more.
+pub fn Device.take(v: Device) -> Option<Ready> needs { omacam.sys.Sys } fails { omacam.bridge.Failed } {
+    if !v.streams { return .None }
+    let b = buffer(0)
+    let code = ask(v.fd, dqbuf(), mut b)
+    if code == omacam.sys.EAGAIN { return .None }
+    if code != 0 { fail failed("take a frame", code) }
+    let sent = get(b, 8).to_u64()
+    let index = get(b, 0)
+    if index.to_u64() >= v.maps.len() { return .None }
+    .Some(Ready {
+        index, sequence: get(b, 56), timestamp_ns: long(b, 24) * 1_000_000_000 + long(b, 32) * 1000,
+        broken: get(b, 12) & BUF_ERROR != 0 || sent == 0,
+    })
+}
+
+/// Where a frame's picture lies, and how many bytes there are.
+pub fn Device.memory(v: Device, index: u32) -> (u64, u64) { v.maps[index.to_u64()] }
+
+/// Gives a frame's memory back to the camera. Answers 0, or an errno.
+pub fn Device.requeue(v: Device, index: u32) -> i32 needs { omacam.sys.Sys } {
+    let b = buffer(index)
+    ask(v.fd, qbuf(), mut b)
+}
+
+/// Sets the exposure bias, where the camera has one. Answers 0, or an errno.
+pub fn Device.expose(mut v: Device, ev: f32) -> i32 needs { omacam.sys.Sys } {
+    let n = nearest(v.biases, ev)
+    if n == .None || n == v.bias { return 0 }
+    v.bias = n
+    let d = zeros(8)
+    put(mut d, 0, EXPOSURE_BIAS)
+    put(mut d, 4, n ?? 0)
+    ask(v.fd, S_CTRL, mut d)
+}
+
+/// Stops the stream and lets go of the camera. Answers 0, or an errno.
+pub fn Device.stop(mut v: Device) -> i32 needs { omacam.sys.Sys } {
+    let code: i32 = 0
+    if v.streams {
+        let off = zeros(4)
+        put(mut off, 0, CAPTURE)
+        code = ask(v.fd, STREAMOFF, mut off)
+    }
+    for m in v.maps { let _ = omacam.sys.Sys.munmap(m.0, m.1) }
+    v.maps.clear()
+    // Closing it frees its buffers.
+    if v.fd >= 0 { let _ = omacam.sys.Sys.close(v.fd) }
+    v.fd = -1
+    v.streams = false
+    code
+}

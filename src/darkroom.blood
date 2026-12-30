@@ -22,7 +22,7 @@ pub struct Order {
 
 pub enum Job {
     Save(Order),
-    Merge { frames: Vec<omacam.controller.Picture>, hdr: bool },
+    Merge { frames: Vec<omacam.controller.Picture>, hdr: bool, under: f32 },
 }
 
 pub enum Done {
@@ -126,7 +126,7 @@ priv fn work(move p: Post) needs { omacam.sys.Sys, omacam.dl.Dl, omacam.jpeg.Tj,
                     if lib.is_empty() { lib = omacam.jpeg.open() }
                     p.save(lib, move order)
                 },
-                .Merge { frames, hdr } => p.merge(move frames, hdr),
+                .Merge { frames, hdr, under } => p.merge(move frames, hdr, under),
             }
             let _ = omacam.sys.Sys.malloc_trim(0)
         }
@@ -222,9 +222,9 @@ priv fn Post.finish_of(p: Post, raw: omacam.backend.RawFrame, meta: omacam.backe
     omacam.merge.Isp.of(raw.isp, meta, if found { omacam.merge.Tuning.parse(std.text.from_utf8_lossy(data.view_of())) } else { omacam.merge.Tuning {} })
 }
 
-priv fn Post.merge(p: Post, move frames: Vec<omacam.controller.Picture>, hdr: bool) needs { omacam.sys.Sys, std.tasks.Tasks } {
+priv fn Post.merge(p: Post, move frames: Vec<omacam.controller.Picture>, hdr: bool, under: f32) needs { omacam.sys.Sys, std.tasks.Tasks } {
     let started = omacam.sys.now_ns()
-    let params = if hdr { omacam.merge.Params.hdr(omacam.capture.HDR.under_stops) } else { omacam.merge.Params.night() }
+    let params = if hdr { omacam.merge.Params.hdr(under) } else { omacam.merge.Params.night() }
     if frames.is_empty() { p.tell(.NotSaved("the burst has no frames")); return }
     // From the raw frames when every picture has one and they are alike.
     let raw = frames.len() > 0

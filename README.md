@@ -19,6 +19,10 @@ command line. [What you get](https://github.com/omamobile/omacam#what-you-get)
 lists them. It reads and writes the same `~/.config/omacam` and the same
 folders, so either can take over from the other.
 
+It also reads cameras that libcamera can't see: those that are nothing but a V4L2
+device with finished pictures, as on the iPad 2 and 3
+([more](#cameras-without-libcamera)).
+
 ## Compared with the original
 
 |                                       | Original | This port |
@@ -86,6 +90,22 @@ on GitHub, and adds them with their checksums to the
 [release](https://github.com/alistairreay/omacam-blood/releases) when a version
 is tagged.
 
+### Cameras without libcamera
+
+libcamera finds cameras by their media controller, `/dev/media*`. A driver that
+only has `/dev/video*`, such as `apple-h4isp` of the iPad 2 and 3, doesn't exist
+for it, nor for the original omacam. This port asks such devices itself. They
+need YUYV pictures and streaming; the user must be allowed to open them, which
+the group `video` is for. Where they are the only cameras, libcamera isn't even
+loaded. `omacam --list` shows them by their path.
+
+Photos have the largest size there is, the viewfinder the largest quick one of the
+same shape: 2592x1936 and 1280x960 on an iPad 3. Videos aren't blown up past the
+viewfinder's size, so they are 720p there. Such a camera has no exposure, white
+balance or focus by hand. What it has is an exposure bias: the EV slider uses it,
+and so does HDR, to take its darker frames. A lens table can name these cameras
+like any others.
+
 ### 32-bit ARM
 
 The package for ARMv7 is built on an x86-64 machine, with the
@@ -97,12 +117,23 @@ The package for ARMv7 is built on an x86-64 machine, with the
 libcamera's headers the first time. It leaves
 `dist/omacam-blood-armv7h.pkg.tar.zst`, for `sudo pacman -U` on the device. The
 program is 2.3 MB: it is built for speed (`--opt 2`) and for the Cortex-A9 with
-NEON, because these processors are slow. A Night photo needs more than 800 MB of
-memory for a moment, HDR somewhat less.
+NEON, because these processors are slow. A Night photo of 12 MP needs more than
+800 MB of memory for a moment, HDR somewhat less; one of 5 MP, as from an iPad 3, about 260 MB.
 
 ## What it was tested on
 
-Not on a phone yet. On x86-64 the whole program ran, with a real compositor and
+Not on a phone yet.
+
+On an iPad 3, version 0.3.3 ran before it could read that iPad's cameras, with a
+made-up one: 30 pictures a second, 11 MB of memory (PSS), 0.4 s from the start to
+the first picture, and 4 % of the GPU's time, all of it the compositor's. It took
+69 % of one core, part of which made up the pictures. The code for the real
+cameras was tried with a stand-in that answers as `apple-h4isp` does (photos,
+Night, HDR, videos, both cameras, all turns of the screen; on ARMv7 without the
+videos), and with the virtual camera of a 32-bit ARM kernel. It hasn't run on the
+iPad yet.
+
+On x86-64 the whole program ran, with a real compositor and
 with libcamera's made-up cameras: photos, Night, videos, all lenses, touch and
 keys. The gyroscope, the accelerometer and GeoClue were stand-ins. On aarch64
 and ARMv7 it ran under emulation and took photos and Night photos, the same as
@@ -144,6 +175,9 @@ original's, such as `--script "wait 2; zoom 5; shutter; wait 3; quit"`.
 
 ## Differences
 
+- Cameras that are only a V4L2 device work, too.
+- Where the desktop turns the screen, as on a tablet, the viewfinder and the
+  controls take that into account. The original turns its controls once more.
 - Wayland only, with a compositor that has `wp_viewporter`, as Hyprland, Sway,
   GNOME and KDE have. It draws no title bar.
 - No support for screen readers, which the original gets from GTK.
@@ -164,7 +198,7 @@ original's, such as `--script "wait 2; zoom 5; shutter; wait 3; quit"`.
     src/controller, capture, switcher  what the camera does next
     src/zoom, focus, exposure, lens,   zoom, metering and the lens table
         metering, lowlight, framing
-    src/camera, bridge, fake           the camera thread; libcamera; made-up cameras
+    src/camera, bridge, video, fake    the camera thread; libcamera; V4L2; made-up cameras
     bridge                             libcamera's C++ behind functions for C
     src/merge*                         Night, HDR, and the zoom from quad pixels
     src/darkroom, photo, jpeg, exif    from frame to file

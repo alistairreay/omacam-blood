@@ -100,6 +100,20 @@ test "every turn, mirror and cut comes out like the plain sums" {
     }
 }
 
+test "a height with half an eight of colour rows is filled to its end" {
+    // Such as 1080, and 360: the colours have 540 or 180 rows.
+    let src = picture(180, 320, 190, 0)
+    for turn in [0u32, 90, 180, 270] {
+        for nv12 in [false, true] {
+            for mirror in [false, true] {
+                let j = Job { width: 180, height: 320, stride: 190, x: 0.0, y: 40.0, w: 180.0, h: 240.0, mirror, turn, out_width: if turn % 180 == 90 { 152 } else { 144 }, out_height: if turn % 180 == 90 { 136 } else { 152 }, nv12 }
+                let (a, c) = worst(j, src)
+                assert a < 1.6 && c < 2.2
+            }
+        }
+    }
+}
+
 test "noise survives the scaling" {
     let src = picture(180, 320, 180, 70)
     for turn in [0u32, 90, 180, 270] {

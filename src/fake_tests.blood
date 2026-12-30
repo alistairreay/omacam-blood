@@ -111,7 +111,7 @@ priv fn Rig.pump(mut r: Rig, move events: Vec<omacam.backend.Event>) {
                     r.returned += 1
                     r.bursts.push(Burst { lens: p.lens.name.clone(), exposure: p.frame.meta.exposure_us, raw: p.frame.raw is .Some(_) })
                 }
-                .BurstDone => r.bursts_done += 1,
+                .BurstDone { .. } => r.bursts_done += 1,
                 .Dropped(_) => r.returned += 1,
                 .Error(e) => r.errors.push(e),
                 .Log(_) => {}

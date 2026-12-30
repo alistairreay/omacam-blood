@@ -436,10 +436,11 @@ priv fn columns(tile: [u32], tint: bool, p: [At], first: u64, s0: u64, s1: u64, 
                 d[(q + 2) * 8 + at] = std.simd.u32x4.lane(v.1, q * 2).to_u64() | std.simd.u32x4.lane(v.1, q * 2 + 1).to_u64() << 32
             }
         }
-        for g in 0..n / 8 {
+        // The colours of a height such as 1080 end with half an eight.
+        for g in 0..(n + 7) / 8 {
             let q = (g + from) * 8
             swap_bytes(mut d, q)
-            for r in 0..8u64 {
+            for r in 0..std.num.min(n - g * 8, 8) {
                 let at = base + (g * 8 + r) * wide
                 if m == 8 {
                     std.bytes.store_u64_le_slice(mut out, at + (if back { wide - 8 - s } else { s }), d[q + r])

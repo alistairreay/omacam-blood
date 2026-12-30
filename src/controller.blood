@@ -56,7 +56,7 @@ pub enum Output {
     /// One frame of a burst (Night, HDR) for the merge; more follow until `BurstDone`.
     BurstFrame(Picture),
     /// The burst's last frame was the one before: merge them.
-    BurstDone,
+    BurstDone { under: f32 },
     /// A frame nobody needs: its pixels go back where they came from.
     Dropped(omacam.backend.Frame),
     /// Something to tell the user.
@@ -192,6 +192,8 @@ pub struct Controller {
     /// The Pro panel is open: the lens is the one the zoom picks, never a low-light stand-in.
     priv pro: bool = false,
     priv rates: Vec<Rate> = [],
+    /// How far the desktop has turned the screen, in degrees.
+    priv screen: u32 = 0,
 }
 
 pub fn Controller.new(spec: omacam.lens.TableSpec, cameras: [omacam.backend.CameraInfo], opts: Options) -> Controller {
@@ -201,6 +203,12 @@ pub fn Controller.new(spec: omacam.lens.TableSpec, cameras: [omacam.backend.Came
     // The back camera, unless there's only a front one.
     let facing: omacam.lens.Facing = if back.exists() || !front.exists() { .Back } else { .Front }
     Controller { table, opts, sides: [back, front], facing }
+}
+
+/// The desktop turned the screen: the pictures in the window turn with it.
+pub fn Controller.screen_turned(mut c: Controller, degrees: u32) {
+    c.screen = degrees
+    c.table.screen_turned(degrees)
 }
 
 pub fn Controller.has_cameras(c: Controller) -> bool { c.sides[0].exists() || c.sides[1].exists() }
@@ -226,6 +234,7 @@ pub fn Controller.set_cameras(mut c: Controller, spec: omacam.lens.TableSpec, ca
     c.retry_at = .None
     c.last_meta = .None
     c.table = spec.resolve(cameras)
+    c.table.screen_turned(c.screen)
     c.sides = [Side.new(c.table, .Back), Side.new(c.table, .Front)]
     c.switcher.remap(c.table)
     if !c.sides[c.at()].exists() && c.has_cameras() { c.facing = if c.facing == .Back { .Front } else { .Back } }
@@ -664,8 +673,21 @@ pub fn Controller.shutter(mut c: Controller, now: i64) {
     let mode = c.opts.capture_mode
     if mode is .Burst(spec) {
         let highest: Option<f32> = if c.table.lenses[i].caps.gain is .Some(g) { .Some(g.1) } else { .None }
-        mode = .Burst(omacam.capture.BurstSpec { max_gain: highest, ..spec })
-    } else if mode == .Full {
+        let s = omacam.capture.BurstSpec { max_gain: highest, ..spec }
+        let caps = c.table.lenses[i].caps
+        if c.table.lenses[i].on_panel && !caps.manual_exposure {
+            // As dark as its exposure bias can make it.
+            let room: f32 = if caps.ev is .Some(r) { std.f32.max(c.metering.effective(caps).ev - r.0, 0.0) } else { 0.0 }
+            s.by_bias = true
+            s.under_stops = std.f32.min(spec.under_stops, room)
+        }
+        mode = .Burst(s)
+        if spec.under_stops > 0.0 && s.under_stops < 0.5 {
+            c.out.push(.Log("no darker exposure for HDR: a plain photo"))
+            mode = .Full
+        }
+    }
+    if mode == .Full {
         // Only a single still can take the preview's next frame. HDR and Night need the burst's
         // exposure lock and several frames even where the two modes are the same size. A zoomed
         // still asks for its own larger mode.
@@ -700,6 +722,10 @@ priv fn Controller.capture_step(mut c: Controller, move step: omacam.capture.Ste
             let .Some(i) = c.switcher.target.lens else { return }
             let settings = held(c.metering.effective(c.table.lenses[i].caps), lock)
             settings.lens = omacam.backend.either(lock.lens_position, settings.lens)
+            if c.capture.burst is .Some(spec) && spec.by_bias {
+                settings = c.metering.effective(c.table.lenses[i].caps)
+                settings.ev -= spec.under_stops
+            }
             c.set_controls(g, omacam.backend.Controls { settings: .Some(settings), ..lock })
         }
         .Unlock => {
@@ -844,7 +870,7 @@ priv fn Controller.on_frame(mut c: Controller, move frame: omacam.backend.Frame,
         let p = c.picture(frame, lens, .Still)
         if c.capture.burst is .Some(_) {
             c.out.push(.BurstFrame(p))
-            c.out.push(.BurstDone)
+            c.out.push(.BurstDone { under: if c.capture.burst is .Some(b) { b.under_stops } else { 0.0 } })
         } else {
             c.out.push(.Picture(p))
         }

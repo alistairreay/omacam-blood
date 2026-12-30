@@ -27,6 +27,8 @@ struct Take {
     camera: str,
     /// Width over height of the file, seen upright.
     aspect: f64,
+    /// The turn of its first frames.
+    rotation: u32,
     steady: Option<omacam.stabilize.Stabilizer> = .None,
 }
 
@@ -216,6 +218,7 @@ pub fn run(move o: Options, log: omacam.log.Log) -> i32 needs {
                     r.a.h = size.1
                     r.a.dirty = true
                 },
+                .Turned { degrees } => { log.info("screen turned degrees=$degrees"); r.a.screen_turned(degrees) },
                 .Scale { scale } => { let s = scale.to_f64() / 120.0; if s > 0.0 && s != r.scale { r.scale = s; r.a.dirty = true } },
                 .Close => r.running = false,
                 .Frame => {},
@@ -394,7 +397,7 @@ priv fn Run.effects(mut r: Run, mut crew: Crew) needs {
                 .Tap { u, v } => { let l = r.luma_at(u, v, crew); r.a.tapped(u, v, l) },
                 .Sound => r.play_sound(),
                 .Save(p) => r.save(move p, mut crew),
-                .Merge { frames, hdr } => crew.develop(.Merge { frames: move frames, hdr }),
+                .Merge { frames, hdr, under } => crew.develop(.Merge { frames: move frames, hdr, under }),
                 .Store => if !r.a.stored().save(r.settings_path) { r.a.error("Settings not saved: ${r.settings_path} can't be written") },
                 .Locate(on) => if on { r.phone.start_locating(omacam.sys.now_ms()); r.phone_said() } else { r.phone.stop_locating() },
                 .StartRecording => r.start_recording(mut crew),
@@ -578,6 +581,7 @@ priv fn Run.save(mut r: Run, move p: omacam.controller.Picture, mut crew: Crew) 
     let held = r.a.held
     let turn = omacam.orientation.turn(p.rotation, held, front)
     let mirror = s.mirror_front && front
+    let lies = omacam.app.lying(p.lens, p.frame.size, p.rotation)
     // A preview frame is upright already, and mirrored if it was shown so: its pixels are copied
     // out of the window's memory, and only how the phone was held is left to turn.
     if p.frame.pixels is .Slot(id) {
@@ -603,6 +607,7 @@ priv fn Run.save(mut r: Run, move p: omacam.controller.Picture, mut crew: Crew) 
         info.gps = .Some(omacam.exif.Gps { latitude: f.latitude, longitude: f.longitude, altitude: f.altitude, accuracy: if f.accuracy.is_finite() { .Some(f.accuracy) } else { .None }, date, hour, minute, second })
     }
     let portrait = s.aspect.portrait_ratio()
+    if lies && portrait is .Some(v) { portrait = .Some(1.0 / v) }
     // Held sideways: the picture turns with the phone, and its shape is a landscape one.
     let aspect: Option<f64> = match portrait { .Some(v) => .Some(if held.is_landscape() { 1.0 / v } else { v }), .None => .None }
     let order = omacam.darkroom.Order { dir: r.dir(false), stamp: m.stamp(), turn, aspect, portrait, medium: s.resolution == .Medium, mirror, quality: s.jpeg_quality, info: move info, picture: move p }
@@ -636,9 +641,14 @@ priv fn Run.start_recording(mut r: Run, mut crew: Crew) needs { omacam.sys.Sys, 
     let fps: u32 = if want60 && r.a.fps >= 50.0 { 60 } else { 30 }
     if want60 && fps == 30 { r.a.error("60 fps not reached (${r.a.fps.round().to_i64()} fps): recording at 30 fps") }
     let (width, height) = s.video_resolution.size()
+    if r.a.c.table.index_of(camera) is .Some(i) && r.a.c.table.lenses[i].on_panel {
+        let fits = omacam.record.within(width, height, r.a.size)
+        width = fits.0
+        height = fits.1
+    }
     let m = omacam.clock.now()
     let options = omacam.record.Options {
-        dir: r.dir(true), stamp: m.stamp(), width, height, fps, turn: (360 - t.rotation) % 360,
+        dir: r.dir(true), stamp: m.stamp(), width, height, fps,
         // Turned for how the phone is held when the recording starts.
         rotation: omacam.orientation.turn(t.rotation, r.a.held, t.mirror),
         created: .Some(m.iso()),
@@ -649,7 +659,7 @@ priv fn Run.start_recording(mut r: Run, mut crew: Crew) needs { omacam.sys.Sys, 
     if crew.recorder is .None { r.a.error("Recording didn't start: no thread for it"); return }
     if steady { r.phone.claim_gyro() }
     let aspect = if t.rotation % 180 == 90 { height.to_f64() / width.to_f64() } else { width.to_f64() / height.to_f64() }
-    r.take = .Some(Take { camera, aspect, steady: if steady { .Some(omacam.stabilize.Stabilizer.new()) } else { .None } })
+    r.take = .Some(Take { camera, aspect, rotation: t.rotation, steady: if steady { .Some(omacam.stabilize.Stabilizer.new()) } else { .None } })
     r.look_at(r.a.size, crew)
 }
 
@@ -679,8 +689,10 @@ priv fn Run.record(mut r: Run, frame: omacam.backend.Frame, slot: u32, crew: Cre
             k.steady = .Some(s)
         }
         let s = frame.shown
-        let (x, y, w, h) = omacam.record.crop_for(s.upright.width, s.upright.height, t.coverage.0, t.coverage.1, k.aspect, omacam.record.Look { scale: t.scale, cx: t.center.0, cy: t.center.1, dx: shift.0, dy: shift.1 })
-        rec.submit(omacam.record.Shot { slot, shown: s, x, y, w, h, mirror: s.mirror })
+        let aspect = if (s.rotation + 360 - k.rotation) % 180 == 0 { k.aspect } else { 1.0 / k.aspect }
+        let (x, y, w, h) = omacam.record.crop_for(s.upright.width, s.upright.height, t.coverage.0, t.coverage.1, aspect, omacam.record.Look { scale: t.scale, cx: t.center.0, cy: t.center.1, dx: shift.0, dy: shift.1 })
+        // The file has the sensor's orientation, however the screen is turned by now.
+        rec.submit(omacam.record.Shot { slot, shown: s, x, y, w, h, mirror: s.mirror, turn: (360 - s.rotation) % 360 })
         r.take = .Some(k)
     }
 }

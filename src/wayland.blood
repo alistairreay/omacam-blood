@@ -17,6 +17,8 @@ pub enum Event {
     Configure { w: i32, h: i32 },
     /// Device pixels per interface pixel, in 120ths.
     Scale { scale: i32 },
+    /// The desktop turned the screen: counter-clockwise, from the panel's own top.
+    Turned { degrees: u32 },
     Close,
     /// The window came to the front, or no longer is.
     Active { on: bool },
@@ -183,9 +185,11 @@ pub struct Window {
     priv free: Vec<u32> = [],
     priv ids: Ids = Ids {},
     priv synced: bool = false,
-    priv outputs: Vec<(u32, i32)> = [],
+    priv outputs: Vec<(u32, i32, u32)> = [],
     /// Those the window is on.
     priv on_outputs: Vec<u32> = [],
+    /// The turn last told.
+    priv turned: u32 = 0,
     /// One buffer for each of COLORS.
     priv colors: [u32; 20] = [0; 20],
     priv mat: Layer = Layer {},
@@ -466,7 +470,7 @@ priv fn Window.global(mut w: Window, name: u32, interface: str, version: u32) {
         "wl_shm" => w.ids.shm = w.bind(name, interface, 1),
         "wl_output" => {
             let id = w.bind(name, interface, std.num.min(version, 2))
-            w.outputs.push((id, 1))
+            w.outputs.push((id, 1, 0))
         },
         "wl_seat" => if w.ids.seat == 0 { w.ids.seat = w.bind(name, interface, std.num.min(version, 5)) },
         "wl_data_device_manager" => w.boards[0].manager = w.bind(name, interface, 1),
@@ -518,6 +522,7 @@ priv fn Window.handle(mut w: Window, object: u32, op: u32, d: [u8]) needs { omac
         if op == 0 { w.on_outputs.push(screen) }
         if op == 1 { w.on_outputs.retain { o => o != screen } }
         w.whole_scale()
+        w.whole_turn()
     } else if object == i.seat {
         if op == 0 { w.capabilities(get(d, 0)) }
     } else if object == i.pointer {
@@ -539,7 +544,9 @@ priv fn Window.handle(mut w: Window, object: u32, op: u32, d: [u8]) needs { omac
     } else if !w.released(object) && !w.board_event(object, op, d) {
         for n in 0..w.outputs.len() {
             if w.outputs[n].0 == object {
-                if op == 3 { w.outputs[n] = (object, int(d, 0)); w.whole_scale() }
+                if op == 3 { w.outputs[n].1 = int(d, 0); w.whole_scale() }
+                // Place, size and subpixels, then who made it, and the transform.
+                if op == 0 { w.outputs[n].2 = get(d, string_at(d, string_at(d, 20).1).1); w.whole_turn() }
                 return
             }
         }
@@ -576,6 +583,13 @@ priv fn Window.whole_scale(mut w: Window) {
     let scale: i32 = 0
     for o in w.outputs { if w.on_outputs.contains(o.0) { scale = std.num.max(scale, o.1) } }
     if scale > 0 { w.events.push(.Scale { scale: scale * 120 }) }
+}
+
+/// How far the screen the window is on is turned, as soon as that is known.
+priv fn Window.whole_turn(mut w: Window) {
+    let turn = w.turned
+    for o in w.outputs { if w.on_outputs.contains(o.0) || w.on_outputs.is_empty() && w.outputs.len() == 1 { turn = o.2 % 4 * 90 } }
+    if turn != w.turned { w.turned = turn; w.events.push(.Turned { degrees: turn }) }
 }
 
 /// Notes that the compositor is done with a buffer. False when it isn't one.

@@ -111,6 +111,7 @@ pub shareable extern service Sys {
     fn unlinkat(dir: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat"
     fn isatty(fd: i32) -> i32 = "isatty"
     fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
+    priv fn ioctl_c(fd: i32, request: std.ffi.CSize, ...@ptr mut value: [u8]) -> i32 fails { std.os.Errno } = "ioctl"
     /// 64-bit offsets on every machine.
     /// (A 32-bit machine takes the offset as two words, the first of them in an even place.)
     priv fn pread_c(fd: i32, mut buf: [u8], at: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "pread64"
@@ -134,6 +135,8 @@ pub fn Sys.pwrite(fd: i32, buf: [u8], at: u64) -> i64 needs { Sys } fails { std.
     if narrow() { return Sys.pwrite_two(fd, buf, 0, (at & 0xffff_ffff).to_u32(), (at >> 32).to_u32())?.to_i64() }
     Sys.pwrite_c(fd, buf, std.ffi.CSize.from_u64(at))?.to_i64()
 }
+/// A request whose value is a structure.
+pub fn Sys.ioctl(fd: i32, request: u32, mut value: [u8]) -> i32 needs { Sys } fails { std.os.Errno } { Sys.ioctl_c(fd, std.ffi.CSize.from_u64(request.to_u64()), mut value)? }
 pub fn Sys.signal(n: i32, handler: u64) -> u64 needs { Sys } { Sys.signal_c(n, std.ffi.CSize.from_u64(handler)).to_u64() }
 pub fn Sys.malloc_trim(pad: u64) -> i32 needs { Sys } { Sys.malloc_trim_c(std.ffi.CSize.from_u64(pad)) }
 
