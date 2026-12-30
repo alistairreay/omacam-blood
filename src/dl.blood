@@ -6,6 +6,13 @@ pub shareable extern service Dl {
     priv fn dlopen_c(@ptr name: [u8], flags: i32) -> std.ffi.CSize = "dlopen"
     priv fn dlsym_c(lib: std.ffi.CSize, @ptr name: [u8]) -> std.ffi.CSize = "dlsym"
     priv fn dlerror_c() -> std.ffi.CSize = "dlerror"
+    @indirect priv fn call_c(fp: u64, a: std.ffi.CSize, b: std.ffi.CSize, c: std.ffi.CSize, d: std.ffi.CSize, e: std.ffi.CSize, f: std.ffi.CSize, g: std.ffi.CSize) -> std.ffi.CSize
+}
+
+/// Calls a function that takes integers and pointers. One that returns less than a word leaves
+/// the rest unset.
+pub fn call(fp: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0, f: u64 = 0, g: u64 = 0) -> u64 needs { Dl } {
+    Dl.call_c(fp, std.ffi.CSize.from_u64(a), std.ffi.CSize.from_u64(b), std.ffi.CSize.from_u64(c), std.ffi.CSize.from_u64(d), std.ffi.CSize.from_u64(e), std.ffi.CSize.from_u64(f), std.ffi.CSize.from_u64(g)).to_u64()
 }
 
 /// Opens the first of these libraries that is there; 0 when none is.

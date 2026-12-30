@@ -4,7 +4,21 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "omacam.main"
-    deps: []
+    deps: [
+        Dep { name: "color", source: .Blood, caps: [] }
+        // Newer than the 0.0.26 release, so it is pinned to a commit.
+        Dep {
+            name: "text.font"
+            source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "afef82b2b2b369f71c6bcd49e9aae7745cad15df", path: "pkg/text/font" }
+            caps: []
+        }
+        // The Unicode bidirectional algorithm.
+        Dep {
+            name: "ui.tokens"
+            source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "afef82b2b2b369f71c6bcd49e9aae7745cad15df", path: "pkg/ui/tokens" }
+            caps: []
+        }
+    ]
     ffi: Ffi {
         symbols: [
             "openat", "close", "read", "write", "readlinkat", "poll", "mmap", "munmap", "memcpy", "strnlen",

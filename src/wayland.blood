@@ -1,0 +1,1196 @@
+/// One window on a Wayland compositor, spoken to directly over its socket: no libwayland, no
+/// toolkit, and no graphics context. The window is a stack of surfaces that the compositor puts
+/// together, scaling and cropping the camera's picture on the way:
+///
+/// - the window itself: one black pixel, stretched. It gets all the input.
+/// - `Patch.Mat`, the picture's area where the frame doesn't reach.
+/// - the camera's picture, and the last one of another camera that fades out over it.
+/// - patches of one colour: the flash, the grid, the shade behind the settings.
+/// - `PANES` canvases of controls, each no larger than what is on it.
+namespace omacam.wayland
+
+@derive(Copy, Eq)
+pub enum Shape { Arrow, Text, Top, Bottom, Left, Right, TopLeft, TopRight, BottomLeft, BottomRight }
+
+pub enum Event {
+    /// A new size for the window, in interface pixels; 0 leaves it to the program.
+    Configure { w: i32, h: i32 },
+    /// Device pixels per interface pixel, in 120ths.
+    Scale { scale: i32 },
+    Close,
+    /// The window came to the front, or no longer is.
+    Active { on: bool },
+    /// The compositor doesn't show the window at all, or does again.
+    Suspended { on: bool },
+    /// The compositor shows the last frame; a good time for the next.
+    Frame,
+    Motion { x: f64, y: f64 },
+    Leave,
+    /// The left mouse button.
+    Button { down: bool },
+    /// A click of the middle one.
+    Middle,
+    /// Pixels a touchpad moved, or notches a mouse wheel turned.
+    Wheel { dx: f64, dy: f64, notches: bool },
+    /// Two fingers on a touchpad, that far apart compared to where they began.
+    PinchBegin,
+    Pinch { scale: f64 },
+    PinchEnd,
+    TouchDown { id: i32, x: f64, y: f64 },
+    TouchMove { id: i32, x: f64, y: f64 },
+    TouchUp { id: i32 },
+    TouchCancel,
+    /// `code` is only for telling keys apart.
+    Key { code: u32, stroke: omacam.keyboard.Stroke, down: bool },
+    KeyboardLeave,
+    /// From an input method: text to insert, after deleting some around the cursor.
+    Insert { text: str, before: u32, after: u32 },
+    /// What it is composing, and where in that its cursor is; -1 for none.
+    Preedit { text: str, cursor: i32 },
+    /// The text of the clipboard, or of the last selection, that was asked for.
+    Paste { text: str },
+    /// The compositor is done with a frame of the camera: its slot.
+    Shown { slot: u32 },
+    /// The same for a frame in the camera's own memory: its stream and number.
+    GaveBack { generation: u64, buffer: u32 },
+}
+
+priv fn none2() -> (i32, i32) { (0, 0) }
+priv fn none4() -> (i32, i32, i32, i32) { (0, 0, 0, 0) }
+priv fn still() -> (f64, f64) { (0.0, 0.0) }
+
+struct Buffer {
+    id: u32,
+    addr: u64,
+    bytes: u64,
+    w: i32,
+    h: i32,
+    busy: bool,
+    /// What it shows, as the canvas hashed it.
+    seen: Vec<u32>,
+}
+
+/// The ids of the objects in use; 0 for what the compositor does not offer.
+@derive(Copy)
+struct Ids {
+    registry: u32 = 0,
+    compositor: u32 = 0,
+    shm: u32 = 0,
+    wm: u32 = 0,
+    seat: u32 = 0,
+    surface: u32 = 0,
+    viewport: u32 = 0,
+    xdg: u32 = 0,
+    toplevel: u32 = 0,
+    pointer: u32 = 0,
+    keyboard: u32 = 0,
+    touch: u32 = 0,
+    viewporter: u32 = 0,
+    fraction_manager: u32 = 0,
+    fraction: u32 = 0,
+    shapes: u32 = 0,
+    shape: u32 = 0,
+    inputs: u32 = 0,
+    input: u32 = 0,
+    subs: u32 = 0,
+    activation: u32 = 0,
+    gestures: u32 = 0,
+    pinch: u32 = 0,
+    dmabuf: u32 = 0,
+    sync: u32 = 0,
+    frame: u32 = 0,
+    cursor: u32 = 0,
+    /// A region of nothing, for the surfaces that take no input.
+    nothing: u32 = 0,
+}
+
+/// Where copied text goes and comes from: the clipboard, or the last selection, which the middle
+/// mouse button pastes. The two protocols say the same with other numbers.
+struct Board {
+    manager: u32 = 0,
+    device: u32 = 0,
+    source: u32 = 0,
+    offer: u32 = 0,
+    copied: str = "",
+}
+
+/// Something another program offers, on which board, and which of TEXTS it is best read as.
+@derive(Copy)
+struct Offer { id: u32, board: u64, text: u64 }
+
+/// A surface on the window: where it is, in interface pixels, and what of its buffer it shows,
+/// in 256ths of a pixel.
+@derive(Copy)
+struct Layer {
+    surface: u32 = 0,
+    sub: u32 = 0,
+    viewport: u32 = 0,
+    shown: bool = false,
+    at: (i32, i32) = none2(),
+    size: (i32, i32) = none2(),
+    source: (i32, i32, i32, i32) = none4(),
+    turned: u32 = 0,
+}
+
+/// One-colour surfaces, from the bottom up.
+@derive(Copy, Eq)
+pub enum Patch {
+    /// A shade off black.
+    Mat,
+    /// Darkens the picture for a moment when a photo is taken.
+    Flash,
+    /// A line of the grid.
+    Line(u32),
+    /// Behind the settings.
+    Shade,
+}
+
+/// How many lines the finest grid has.
+pub const LINES: u32 = 6
+/// The canvases of the interface, from the bottom up. The shade lies under the last two.
+pub const PANES: u64 = 6
+priv const ABOVE_SHADE: u64 = 4
+
+// The colours of the patches, premultiplied, in one small pool: black, .07 grey, black .65, white
+// .35, black .32.
+priv const COLORS: [u32; 5] = [0xff000000, 0xff121212, 0xa6000000, 0x59595959, 0x52000000]
+
+/// A buffer over a slot of `omacam.pool`.
+@derive(Copy)
+struct Frame { id: u32, pool: u32, slot: u32, w: u32, h: u32, stride: u32, busy: bool }
+
+/// A camera's own buffer at the compositor.
+@derive(Copy)
+struct Lent { id: u32, generation: u64, buffer: u32, busy: bool }
+
+/// What an input method was last told.
+struct Told { text: str = "", cursor: u64 = 0, anchor: u64 = 0, at: (i32, i32, i32, i32) = none4() }
+
+pub struct Window {
+    priv wire: omacam.wire.Wire = omacam.wire.none(),
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv inbox: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv last_id: u32 = 1,
+    priv free: Vec<u32> = [],
+    priv ids: Ids = Ids {},
+    priv synced: bool = false,
+    priv outputs: Vec<(u32, i32)> = [],
+    /// Those the window is on.
+    priv on_outputs: Vec<u32> = [],
+    /// One buffer for each of COLORS.
+    priv colors: [u32; 5] = [0; 5],
+    priv mat: Layer = Layer {},
+    priv video: Layer = Layer {},
+    priv fade: Layer = Layer {},
+    priv flash: Layer = Layer {},
+    priv lines: Vec<Layer> = [],
+    priv shade: Layer = Layer {},
+    priv panes: Vec<Layer> = [],
+    priv pane_buffers: Vec<Vec<Buffer>> = [],
+    priv fade_buffers: Vec<Buffer> = [],
+    /// The pools of the slots, and the buffers in them.
+    priv pools: Vec<(u32, u32)> = [],
+    priv frames: Vec<Frame> = [],
+    priv lent: Vec<Lent> = [],
+    /// Something changed that shows only when the window itself is committed.
+    priv stale: bool = false,
+    priv want_w: i32 = 0,
+    priv want_h: i32 = 0,
+    pub active: bool = false,
+    pub suspended: bool = false,
+    priv held_by_screen: bool = false,
+    priv mouse: (f64, f64) = still(),
+    priv inside: bool = false,
+    pub size: (i32, i32) = none2(),
+    /// For cursors: the theme's name and size, and the home directory.
+    pub cursor_theme: str = "default",
+    pub cursor_size: u32 = 24,
+    pub home: str = "/",
+    priv cursor_buffer: u32 = 0,
+    /// A frame was given and not yet shown.
+    pub waiting: bool = false,
+    /// The compositor went away, or refused something.
+    pub broken: bool = false,
+    pub error: str = "",
+    pub events: Vec<Event> = [],
+    // Input.
+    pub keys: omacam.keyboard.Keyboard = omacam.keyboard.none(),
+    priv serial: u32 = 0,
+    priv pointer_serial: u32 = 0,
+    priv pointing: Option<Shape> = .None,
+    priv wheel: (f64, f64) = still(),
+    priv turns: (i32, i32) = none2(),
+    /// What scrolls: 0 and 3 are wheels.
+    priv scrolls: u32 = 9,
+    // Input method.
+    priv typing: bool = false,
+    priv input_here: bool = false,
+    priv commit: str = "",
+    priv preedit: str = "",
+    priv had_preedit: bool = false,
+    priv delete_before: u32 = 0,
+    priv delete_after: u32 = 0,
+    priv preedit_at: i32 = 0,
+    priv told: Told = Told {},
+    priv method_spoke: bool = false,
+    // Clipboard.
+    priv offers: Vec<Offer> = [],
+    priv boards: Vec<Board> = [],
+    priv dragged: u32 = 0,
+    pub paste_fd: i32 = -1,
+    priv pasted: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// The names of plain text, best first.
+priv const TEXTS: [str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"]
+/// This close to the window's edge the mouse takes hold of it.
+priv const RIM: f64 = 5.0
+
+// ---- the wire
+
+priv fn Window.new_id(mut w: Window) -> u32 {
+    if w.free.try_pop() is .Some(id) { return id }
+    w.last_id += 1
+    w.last_id
+}
+
+priv fn Window.begin(mut w: Window, object: u32, opcode: u32) -> u64 {
+    let at = w.out.len()
+    w.out.push_u32_le(object)
+    w.out.push_u32_le(opcode)
+    at
+}
+priv fn Window.end(mut w: Window, at: u64) {
+    let len = (w.out.len() - at).to_u32()
+    w.out.put_u32_le(at + 4, len << 16 | w.out.byte(at + 4).to_u32())
+}
+priv fn Window.string(mut w: Window, s: str) {
+    w.out.push_u32_le(s.len().to_u32() + 1)
+    w.out.push_bytes(s)
+    w.out.push_byte(0)
+    while w.out.len() % 4 != 0 { w.out.push_byte(0) }
+}
+/// A request whose arguments are all numbers or ids.
+priv fn Window.call(mut w: Window, object: u32, opcode: u32, args: [u32]) {
+    let at = w.begin(object, opcode)
+    for a in args { w.out.push_u32_le(a) }
+    w.end(at)
+}
+/// A request that makes an object, whose id is its first argument.
+priv fn Window.make(mut w: Window, object: u32, opcode: u32, args: [u32]) -> u32 {
+    let id = w.new_id()
+    let at = w.begin(object, opcode)
+    w.out.push_u32_le(id)
+    for a in args { w.out.push_u32_le(a) }
+    w.end(at)
+    id
+}
+priv fn signed(v: i32) -> u32 { (v.to_i64() & 0xffff_ffff).to_u32() }
+
+pub fn Window.fd(w: Window) -> i32 { w.wire.fd }
+
+pub fn Window.flush(mut w: Window) needs { omacam.sys.Sys } {
+    if w.out.len() == 0 { return }
+    w.wire.send(w.out.view_of())
+    w.out.clear()
+    if w.wire.broken { w.broken = true }
+}
+
+/// Sends the request that starts at `at` along with a descriptor.
+priv fn Window.send_with(mut w: Window, at: u64, fd: i32) needs { omacam.sys.Sys } {
+    let msg = w.out.view_of()[at..w.out.len()].to_vec()
+    w.out.truncate(at)
+    w.flush()
+    w.wire.send_with(msg, fd)
+}
+
+/// Reads what has come and turns it into events.
+pub fn Window.receive(mut w: Window) needs { omacam.sys.Sys, omacam.dl.Dl } {
+    if !w.wire.receive(mut w.inbox) { if w.wire.broken { w.broken = true }; return }
+    let inbox = std.mem.replace(mut w.inbox, std.bytes.Bytes.new())
+    let d = inbox.view_of()
+    let at: u64 = 0
+    while at + 8 <= d.len() {
+        let size = (get(d, at + 4) >> 16).to_u64()
+        if size < 8 { w.broken = true; return }
+        if at + size > d.len() { break }
+        w.handle(get(d, at), get(d, at + 4) & 0xffff, d[at + 8..at + size])
+        at += size
+    }
+    w.inbox.push_bytes(d[at..d.len()])
+}
+
+@inline
+priv fn get(d: [u8], at: u64) -> u32 { if at + 4 > d.len() { 0 } else { std.bytes.load_u32_le(d, at) } }
+priv fn int(d: [u8], at: u64) -> i32 {
+    let v = get(d, at).to_i64()
+    (if v >= 0x8000_0000 { v - 0x1_0000_0000 } else { v }).to_i32()
+}
+priv fn fixed(d: [u8], at: u64) -> f64 { int(d, at).to_f64() / 256.0 }
+/// A string argument at `at`, and where the next argument is.
+priv fn string_at(d: [u8], at: u64) -> (str, u64) {
+    let n = get(d, at).to_u64()
+    if n == 0 || at + 4 + n > d.len() { return ("", at + 4) }
+    (std.text.from_utf8_lossy(d[at + 4..at + 3 + n]), at + 4 + (n + 3) / 4 * 4)
+}
+
+// ---- the window
+
+/// Opens a window. `.None` without a compositor, or without one that scales surfaces.
+/// `socket` is the number of a connection this program was started with, if any; `token` is what
+/// lets the window come to the front.
+pub fn open(display: str, runtime: str, title: str, app_id: str, socket: str = "", token: str = "") -> Option<Window> needs { omacam.sys.Sys, omacam.dl.Dl } {
+    let name = if display.is_empty() { "wayland-0" } else { display.clone() }
+    let fd: i32 = -1
+    if !socket.is_empty() {
+        fd = (std.num.parse_f64(socket) ?? -1.0).to_i32()
+        // Not blocking, and not for the programs this one starts.
+        let _ = omacam.sys.Sys.fcntl(fd, 4, omacam.sys.O_RDWR | omacam.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+        let _ = omacam.sys.Sys.fcntl(fd, 2, 1) catch { std.os.Errno { .. } => return .None }
+    } else { fd = omacam.sys.connect(if name.starts_with("/") { name } else { "$runtime/$name" }) }
+    if fd < 0 { return .None }
+    let w = Window { wire: omacam.wire.Wire.new(fd), boards: [Board {}, Board {}] }
+    w.ids.registry = w.make(1, 1, [])
+    w.settle()
+    let i = w.ids
+    if w.broken || i.compositor == 0 || i.shm == 0 || i.wm == 0 || i.subs == 0 || i.viewporter == 0 { return .None }
+    w.ids.surface = w.make(i.compositor, 0, [])
+    w.ids.viewport = w.make(i.viewporter, 1, [w.ids.surface])
+    w.ids.nothing = w.make(i.compositor, 1, [])
+    if i.fraction_manager != 0 { w.ids.fraction = w.make(i.fraction_manager, 1, [w.ids.surface]) }
+    w.ids.xdg = w.make(i.wm, 2, [w.ids.surface])
+    w.ids.toplevel = w.make(w.ids.xdg, 1, [])
+    let at = w.begin(w.ids.toplevel, 2)
+    w.string(title)
+    w.end(at)
+    let at = w.begin(w.ids.toplevel, 3)
+    w.string(app_id)
+    w.end(at)
+    w.call(w.ids.toplevel, 8, [320, 480])
+    if !w.make_colors() { return .None }
+    w.mat = w.layer()
+    w.video = w.layer()
+    w.fade = w.layer()
+    w.flash = w.layer()
+    for _ in 0..LINES { w.lines.push(w.layer()) }
+    for n in 0..PANES {
+        if n == ABOVE_SHADE { w.shade = w.layer() }
+        w.panes.push(w.layer())
+        w.pane_buffers.push([])
+    }
+    // The camera's frames come at their own pace, not at that of the controls.
+    w.call(w.video.sub, 5, [])
+    if i.seat != 0 {
+        if i.inputs != 0 { w.ids.input = w.make(i.inputs, 1, [i.seat]) }
+        for n in 0..2 { if w.boards[n].manager != 0 { w.boards[n].device = w.make(w.boards[n].manager, 1, [i.seat]) } }
+    }
+    if i.activation != 0 && !token.is_empty() {
+        let at = w.begin(i.activation, 2)
+        w.string(token)
+        w.out.push_u32_le(w.ids.surface)
+        w.end(at)
+    }
+    w.call(w.ids.surface, 6, [])
+    w.flush()
+    .Some(w)
+}
+
+/// Waits until the compositor has answered everything so far.
+priv fn Window.settle(mut w: Window) needs { omacam.sys.Sys, omacam.dl.Dl } {
+    w.synced = false
+    w.ids.sync = w.make(1, 0, [])
+    w.flush()
+    while !w.synced && !w.broken {
+        if !omacam.sys.wait_for(w.wire.fd, 5000) { w.broken = true }
+        w.receive()
+    }
+}
+
+priv fn Window.layer(mut w: Window) -> Layer {
+    let surface = w.make(w.ids.compositor, 0, [])
+    w.call(surface, 5, [w.ids.nothing])
+    Layer { surface, sub: w.make(w.ids.subs, 1, [surface, w.ids.surface]), viewport: w.make(w.ids.viewporter, 1, [surface]) }
+}
+
+/// One pixel of each colour.
+priv fn Window.make_colors(mut w: Window) -> bool needs { omacam.sys.Sys } {
+    let fd = omacam.sys.Sys.memfd_create("omacam-colors\0", 1) catch { std.os.Errno { .. } => return false }
+    let colors = std.bytes.Bytes.new()
+    for c in COLORS { colors.push_u32_le(c) }
+    let bytes = colors.len().to_u32()
+    let ok = (omacam.sys.Sys.write(fd, colors.view_of()) catch { std.os.Errno { .. } => 0i64 }) == bytes.to_i64()
+    let pool = w.shared_pool(fd, bytes)
+    for n in 0u32..5u32 { w.colors[n.to_u64()] = w.make(pool, 0, [n * 4, 1, 1, 4, 0]) }
+    w.call(pool, 1, [])
+    let _ = omacam.sys.Sys.close(fd)
+    ok
+}
+
+/// A wl_shm_pool over a file, which stays the caller's.
+priv fn Window.shared_pool(mut w: Window, fd: i32, bytes: u32) -> u32 needs { omacam.sys.Sys } {
+    let pool = w.new_id()
+    let at = w.begin(w.ids.shm, 0)
+    w.out.push_u32_le(pool)
+    w.out.push_u32_le(bytes)
+    w.end(at)
+    w.send_with(at, fd)
+    pool
+}
+
+priv fn Window.bind(mut w: Window, name: u32, interface: str, version: u32) -> u32 {
+    let id = w.new_id()
+    let at = w.begin(w.ids.registry, 0)
+    w.out.push_u32_le(name)
+    w.string(interface)
+    w.out.push_u32_le(version)
+    w.out.push_u32_le(id)
+    w.end(at)
+    id
+}
+
+priv fn Window.global(mut w: Window, name: u32, interface: str, version: u32) {
+    match interface {
+        "wl_compositor" => w.ids.compositor = w.bind(name, interface, std.num.min(version, 4)),
+        "wl_shm" => w.ids.shm = w.bind(name, interface, 1),
+        "wl_output" => {
+            let id = w.bind(name, interface, std.num.min(version, 2))
+            w.outputs.push((id, 1))
+        },
+        "wl_seat" => if w.ids.seat == 0 { w.ids.seat = w.bind(name, interface, std.num.min(version, 5)) },
+        "wl_data_device_manager" => w.boards[0].manager = w.bind(name, interface, 1),
+        "zwp_primary_selection_device_manager_v1" => w.boards[1].manager = w.bind(name, interface, 1),
+        "wl_subcompositor" => w.ids.subs = w.bind(name, interface, 1),
+        "zwp_pointer_gestures_v1" => w.ids.gestures = w.bind(name, interface, 1),
+        "xdg_activation_v1" => w.ids.activation = w.bind(name, interface, 1),
+        "xdg_wm_base" => w.ids.wm = w.bind(name, interface, std.num.min(version, 6)),
+        "zwp_linux_dmabuf_v1" => if version >= 3 { w.ids.dmabuf = w.bind(name, interface, 3) },
+        "wp_viewporter" => w.ids.viewporter = w.bind(name, interface, 1),
+        "wp_fractional_scale_manager_v1" => w.ids.fraction_manager = w.bind(name, interface, 1),
+        "wp_cursor_shape_manager_v1" => w.ids.shapes = w.bind(name, interface, 1),
+        "zwp_text_input_manager_v3" => w.ids.inputs = w.bind(name, interface, 1),
+        _ => {},
+    }
+}
+
+priv fn Window.handle(mut w: Window, object: u32, op: u32, d: [u8]) needs { omacam.sys.Sys, omacam.dl.Dl } {
+    let i = w.ids
+    if object == 1 {
+        if op == 0 {
+            w.broken = true
+            w.error = string_at(d, 8).0
+        } else { w.free.push(get(d, 0)) }
+    } else if object == i.registry {
+        if op == 0 {
+            let s = string_at(d, 4)
+            w.global(get(d, 0), s.0, get(d, s.1))
+        }
+    } else if object == i.sync {
+        w.synced = true
+        w.ids.sync = 0
+    } else if object == i.frame {
+        w.ids.frame = 0
+        w.waiting = false
+        w.events.push(.Frame)
+    } else if object == i.wm {
+        w.call(i.wm, 3, [get(d, 0)])
+    } else if object == i.toplevel {
+        if op == 0 { w.states(d) } else if op == 1 { w.events.push(.Close) }
+    } else if object == i.xdg {
+        w.call(i.xdg, 4, [get(d, 0)])
+        w.stale = true
+        w.events.push(.Configure { w: w.want_w, h: w.want_h })
+    } else if object == i.fraction {
+        w.events.push(.Scale { scale: int(d, 0) })
+    } else if object == i.surface {
+        let screen = get(d, 0)
+        if op == 0 { w.on_outputs.push(screen) }
+        if op == 1 { w.on_outputs.retain { o => o != screen } }
+        w.whole_scale()
+    } else if object == i.seat {
+        if op == 0 { w.capabilities(get(d, 0)) }
+    } else if object == i.pointer {
+        w.pointer_event(op, d)
+    } else if object == i.pinch {
+        match op { 0 => w.events.push(.PinchBegin), 1 => w.events.push(.Pinch { scale: fixed(d, 12) }), _ => w.events.push(.PinchEnd) }
+    } else if object == i.touch {
+        match op {
+            0 => { w.serial = get(d, 0); w.events.push(.TouchDown { id: int(d, 12), x: fixed(d, 16), y: fixed(d, 20) }) },
+            1 => w.events.push(.TouchUp { id: int(d, 8) }),
+            2 => w.events.push(.TouchMove { id: int(d, 4), x: fixed(d, 8), y: fixed(d, 12) }),
+            4 => w.events.push(.TouchCancel),
+            _ => {},
+        }
+    } else if object == i.keyboard {
+        w.keyboard_event(op, d)
+    } else if object == i.input {
+        w.input_event(op, d)
+    } else if !w.released(object) && !w.board_event(object, op, d) {
+        for n in 0..w.outputs.len() {
+            if w.outputs[n].0 == object {
+                if op == 3 { w.outputs[n] = (object, int(d, 0)); w.whole_scale() }
+                return
+            }
+        }
+        for n in 0..w.offers.len() {
+            if w.offers[n].id == object {
+                let name = string_at(d, 0).0
+                if op == 0 { for k in 0u64..3u64 { if TEXTS[k] == name && k < w.offers[n].text { w.offers[n].text = k } } }
+                return
+            }
+        }
+    }
+}
+
+/// xdg_toplevel's size and states.
+priv fn Window.states(mut w: Window, d: [u8]) {
+    w.want_w = int(d, 0)
+    w.want_h = int(d, 4)
+    let on = false
+    let hidden = false
+    w.held_by_screen = false
+    for n in 0..get(d, 8).to_u64() / 4 {
+        match get(d, 12 + n * 4) { 1 | 2 | 5 | 6 | 7 | 8 => w.held_by_screen = true, 4 => on = true, 9 => hidden = true, _ => {} }
+    }
+    if hidden != w.suspended { w.suspended = hidden; w.events.push(.Suspended { on: hidden }) }
+    if on != w.active { w.active = on; w.events.push(.Active { on }) }
+}
+
+/// Whether the window has a size of its own, not one the screen dictates.
+pub fn Window.floating(w: Window) -> bool { !w.held_by_screen }
+
+/// Without fractional scales: the scale of the finest screen the window is on.
+priv fn Window.whole_scale(mut w: Window) {
+    if w.ids.fraction != 0 { return }
+    let scale: i32 = 0
+    for o in w.outputs { if w.on_outputs.contains(o.0) { scale = std.num.max(scale, o.1) } }
+    if scale > 0 { w.events.push(.Scale { scale: scale * 120 }) }
+}
+
+/// Notes that the compositor is done with a buffer. False when it isn't one.
+priv fn Window.released(mut w: Window, id: u32) -> bool {
+    for n in 0..w.frames.len() {
+        if w.frames[n].id == id {
+            if w.frames[n].busy { w.frames[n].busy = false; w.events.push(.Shown { slot: w.frames[n].slot }) }
+            return true
+        }
+    }
+    for p in 0..w.pane_buffers.len() {
+        for n in 0..w.pane_buffers[p].len() { if w.pane_buffers[p][n].id == id { w.pane_buffers[p][n].busy = false; return true } }
+    }
+    for n in 0..w.fade_buffers.len() { if w.fade_buffers[n].id == id { w.fade_buffers[n].busy = false; return true } }
+    for n in 0..w.lent.len() {
+        if w.lent[n].id == id {
+            let l = w.lent[n]
+            if l.busy { w.lent[n].busy = false; w.events.push(.GaveBack { generation: l.generation, buffer: l.buffer }) }
+            return true
+        }
+    }
+    for c in w.colors { if c == id { return true } }
+    false
+}
+
+priv fn Window.capabilities(mut w: Window, caps: u32) {
+    if caps & 1 != 0 && w.ids.pointer == 0 {
+        w.ids.pointer = w.make(w.ids.seat, 0, [])
+        if w.ids.shapes != 0 { w.ids.shape = w.make(w.ids.shapes, 1, [w.ids.pointer]) }
+        if w.ids.gestures != 0 { w.ids.pinch = w.make(w.ids.gestures, 1, [w.ids.pointer]) }
+    } else if caps & 1 == 0 && w.ids.pointer != 0 {
+        if w.ids.shape != 0 { w.call(w.ids.shape, 0, []) }
+        if w.ids.pinch != 0 { w.call(w.ids.pinch, 0, []) }
+        w.call(w.ids.pointer, 1, [])
+        w.ids.pinch = 0
+        w.ids.pointer = 0
+        w.ids.shape = 0
+    }
+    if caps & 2 != 0 && w.ids.keyboard == 0 {
+        w.ids.keyboard = w.make(w.ids.seat, 1, [])
+    } else if caps & 2 == 0 && w.ids.keyboard != 0 {
+        w.call(w.ids.keyboard, 0, [])
+        w.ids.keyboard = 0
+    }
+    if caps & 4 != 0 && w.ids.touch == 0 {
+        w.ids.touch = w.make(w.ids.seat, 2, [])
+    } else if caps & 4 == 0 && w.ids.touch != 0 {
+        w.call(w.ids.touch, 0, [])
+        w.ids.touch = 0
+        w.events.push(.TouchCancel)
+    }
+}
+
+// ---- the mouse
+
+priv fn Window.pointer_event(mut w: Window, op: u32, d: [u8]) needs { omacam.sys.Sys } {
+    match op {
+        0 => {
+            w.pointer_serial = get(d, 0)
+            w.pointing = .None
+            w.inside = get(d, 4) == w.ids.surface
+            w.moved(fixed(d, 8), fixed(d, 12))
+        },
+        1 => { w.inside = false; w.events.push(.Leave) },
+        2 => w.moved(fixed(d, 4), fixed(d, 8)),
+        3 => {
+            w.serial = get(d, 0)
+            let down = get(d, 12) == 1
+            let button = get(d, 8)
+            let edge: u32 = match w.edge() { .Top => 1, .Bottom => 2, .Left => 4, .TopLeft => 5, .BottomLeft => 6, .Right => 8, .TopRight => 9, .BottomRight => 10, _ => 0 }
+            if down && button == 0x110 && edge != 0 { w.call(w.ids.toplevel, 6, [w.ids.seat, w.serial, edge]); return }
+            if button == 0x110 { w.events.push(.Button { down }) }
+            if button == 0x112 && down { w.events.push(.Middle) }
+        },
+        4 => if get(d, 4) == 0 { w.wheel.1 += fixed(d, 8) } else { w.wheel.0 += fixed(d, 8) },
+        5 => {
+            if w.turns != (0, 0) {
+                w.events.push(.Wheel { dx: w.turns.0.to_f64(), dy: w.turns.1.to_f64(), notches: true })
+            } else if w.wheel != (0.0, 0.0) {
+                // A wheel that does not count its notches: ten pixels are one.
+                let wheel = w.scrolls == 0 || w.scrolls == 3
+                let k = if wheel { 0.1 } else { 1.0 }
+                w.events.push(.Wheel { dx: w.wheel.0 * k, dy: w.wheel.1 * k, notches: wheel })
+            }
+            w.wheel = (0.0, 0.0)
+            w.turns = (0, 0)
+            w.scrolls = 9
+        },
+        6 => w.scrolls = get(d, 0),
+        8 => if get(d, 0) == 0 { w.turns.1 += int(d, 4) } else { w.turns.0 += int(d, 4) },
+        _ => {},
+    }
+}
+
+priv fn Window.moved(mut w: Window, x: f64, y: f64) needs { omacam.sys.Sys } {
+    w.mouse = (x, y)
+    let edge = w.edge()
+    if edge != .Arrow { w.point(edge); w.events.push(.Leave); return }
+    w.events.push(.Motion { x, y })
+    if w.pointing != .Some(.Text) { w.point(.Arrow) }
+}
+
+/// The edge or corner of the window the mouse is at; `Arrow` for none.
+priv fn Window.edge(w: Window) -> Shape {
+    if !w.inside || w.held_by_screen { return .Arrow }
+    let left = w.mouse.0 < RIM
+    let right = w.mouse.0 >= w.size.0.to_f64() - RIM
+    if w.mouse.1 < RIM { return if left { .TopLeft } else if right { .TopRight } else { .Top } }
+    if w.mouse.1 >= w.size.1.to_f64() - RIM { return if left { .BottomLeft } else if right { .BottomRight } else { .Bottom } }
+    if left { .Left } else if right { .Right } else { .Arrow }
+}
+
+/// Sets the mouse cursor's shape.
+pub fn Window.cursor(mut w: Window, shape: Shape) needs { omacam.sys.Sys } { if w.inside && w.edge() == .Arrow { w.point(shape) } }
+
+priv fn Window.point(mut w: Window, shape: Shape) needs { omacam.sys.Sys } {
+    if w.pointing == .Some(shape) || w.ids.pointer == 0 || w.pointer_serial == 0 { return }
+    w.pointing = .Some(shape)
+    if w.ids.shape != 0 {
+        let n: u32 = match shape { .Arrow => 1, .Text => 9, .Right => 18, .Top => 19, .TopRight => 20, .TopLeft => 21, .Bottom => 22, .BottomRight => 23, .BottomLeft => 24, .Left => 25 }
+        w.call(w.ids.shape, 1, [w.pointer_serial, n])
+        return
+    }
+    // A compositor without cursor shapes: the theme's own picture.
+    let names: [str; 3] = match shape {
+        .Arrow => ["default", "left_ptr", "arrow"], .Text => ["text", "xterm", "ibeam"],
+        .Top => ["n-resize", "top_side", "ns-resize"], .Bottom => ["s-resize", "bottom_side", "ns-resize"],
+        .Left => ["w-resize", "left_side", "ew-resize"], .Right => ["e-resize", "right_side", "ew-resize"],
+        .TopLeft => ["nw-resize", "top_left_corner", "nwse-resize"], .TopRight => ["ne-resize", "top_right_corner", "nesw-resize"],
+        .BottomLeft => ["sw-resize", "bottom_left_corner", "nesw-resize"], .BottomRight => ["se-resize", "bottom_right_corner", "nwse-resize"],
+    }
+    let scale: i32 = 1
+    for o in w.outputs { scale = std.num.max(scale, o.1) }
+    let .Some(p) = omacam.cursors.find(w.cursor_theme, w.home, names, w.cursor_size * scale.to_u32()) else { return }
+    if p.w % scale != 0 || p.h % scale != 0 { scale = 1 }
+    let b = w.buffer(p.w, p.h, 0)
+    if b.addr == 0 { return }
+    let _ = omacam.sys.Sys.copy_words_to(b.addr, p.pixels, b.bytes)
+    let _ = omacam.sys.Sys.munmap(b.addr, b.bytes)
+    if w.ids.cursor == 0 { w.ids.cursor = w.make(w.ids.compositor, 0, []) }
+    w.call(w.ids.cursor, 8, [scale.to_u32()])
+    w.call(w.ids.cursor, 1, [b.id, 0, 0])
+    w.call(w.ids.cursor, 2, [0, 0, 512, 512])
+    w.call(w.ids.pointer, 0, [w.pointer_serial, w.ids.cursor, signed(p.x / scale), signed(p.y / scale)])
+    w.call(w.ids.cursor, 6, [])
+    // The compositor keeps the pixels for as long as it shows them.
+    if w.cursor_buffer != 0 { w.call(w.cursor_buffer, 0, []) }
+    w.cursor_buffer = b.id
+}
+
+// ---- the keyboard
+
+priv fn Window.keyboard_event(mut w: Window, op: u32, d: [u8]) needs { omacam.sys.Sys, omacam.dl.Dl } {
+    match op {
+        0 => w.keys.keymap(w.wire.take_fd(), get(d, 4)),
+        1 => w.serial = get(d, 0),
+        2 => w.events.push(.KeyboardLeave),
+        3 => {
+            w.serial = get(d, 0)
+            let code = get(d, 8)
+            if get(d, 12) == 0 { w.events.push(.Key { code, stroke: omacam.keyboard.Stroke {}, down: false }); return }
+            match w.keys.press(code) {
+                .None => {},
+                .Stroke(stroke) => w.events.push(.Key { code, stroke, down: true }),
+                .Text(text) => w.events.push(.Insert { text, before: 0, after: 0 }),
+            }
+        },
+        4 => w.keys.modifiers([get(d, 4), get(d, 8), get(d, 12), get(d, 16)]),
+        5 => { w.keys.rate = int(d, 0); w.keys.delay = int(d, 4) },
+        _ => {},
+    }
+}
+
+// ---- on-screen keyboards and input methods
+
+priv fn Window.input_event(mut w: Window, op: u32, d: [u8]) {
+    match op {
+        // The next frame tells it what is being typed in.
+        0 => { w.input_here = true; w.typing = false },
+        1 => w.input_here = false,
+        2 => {
+            let s = string_at(d, 0)
+            w.preedit = s.0
+            w.preedit_at = if int(d, s.1) < 0 { -1 } else { int(d, s.1 + 4) }
+        },
+        3 => w.commit = string_at(d, 0).0,
+        4 => { w.delete_before = get(d, 0); w.delete_after = get(d, 4) },
+        5 => {
+            w.method_spoke = true
+            if !w.commit.is_empty() || w.delete_before + w.delete_after != 0 {
+                w.events.push(.Insert { text: std.mem.take(mut w.commit), before: w.delete_before, after: w.delete_after })
+            }
+            if !w.preedit.is_empty() || w.had_preedit {
+                w.had_preedit = !w.preedit.is_empty()
+                w.events.push(.Preedit { text: std.mem.take(mut w.preedit), cursor: w.preedit_at })
+            }
+            w.delete_before = 0
+            w.delete_after = 0
+        },
+        _ => {},
+    }
+}
+
+/// Says whether text is being typed, where its cursor is in the window, and what stands around
+/// it: an on-screen keyboard follows this, and so does an input method's list of words.
+pub fn Window.set_typing(mut w: Window, on: bool, at: (i32, i32, i32, i32), text: str, cursor: u64, anchor: u64) {
+    if w.ids.input == 0 || !w.input_here || !on && !w.typing { return }
+    if !on {
+        w.typing = false
+        w.call(w.ids.input, 2, [])
+        w.call(w.ids.input, 7, [])
+        return
+    }
+    let start = !w.typing
+    if !start && w.told.at == at && w.told.cursor == cursor && w.told.anchor == anchor && w.told.text == text { return }
+    w.typing = true
+    if start {
+        w.call(w.ids.input, 1, [])
+        w.call(w.ids.input, 5, [0, 0])
+    }
+    if text.len() < 4000 {
+        let from = w.begin(w.ids.input, 3)
+        w.string(text)
+        w.out.push_u32_le(cursor.to_u32())
+        w.out.push_u32_le(anchor.to_u32())
+        w.end(from)
+        w.call(w.ids.input, 4, [if w.method_spoke { 0 } else { 1 }])
+    }
+    w.method_spoke = false
+    w.call(w.ids.input, 6, [signed(at.0), signed(at.1), signed(at.2), signed(at.3)])
+    w.call(w.ids.input, 7, [])
+    w.told = Told { text: text.clone(), cursor, anchor, at }
+}
+
+// ---- clipboard, and the last selection. On board 1 most numbers are one less than on board 0.
+
+priv fn Window.board_event(mut w: Window, object: u32, op: u32, d: [u8]) -> bool needs { omacam.sys.Sys } {
+    if object == 0 { return false }
+    for n in 0u64..2u64 {
+        let less = n.to_u32()
+        if object == w.boards[n].device {
+            if op == 0 {
+                w.offers.push(Offer { id: get(d, 0), board: n, text: 9 })
+            } else if op == 5 - less * 4 {
+                w.boards[n].offer = get(d, 0)
+                w.drop_offers(n)
+            } else if n == 0 && op == 1 {
+                // Something is dragged over the window, which takes nothing.
+                w.dragged = get(d, 16)
+            } else if n == 0 && (op == 2 || op == 4) { w.dragged = 0; w.drop_offers(0) }
+            return true
+        }
+        if object == w.boards[n].source {
+            if op == 1 - less {
+                // Someone pastes what was copied here.
+                let fd = w.wire.take_fd()
+                let _ = omacam.sys.Sys.write(fd, w.boards[n].copied) catch { std.os.Errno { .. } => 0i64 }
+                let _ = omacam.sys.Sys.close(fd)
+            } else if op == 2 - less {
+                w.call(object, 1, [])
+                w.boards[n].source = 0
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Gives back a board's offers that are over.
+priv fn Window.drop_offers(mut w: Window, board: u64) {
+    let i: u64 = 0
+    while i < w.offers.len() {
+        let o = w.offers[i]
+        if o.board == board && o.id != w.boards[board].offer && !(board == 0 && o.id == w.dragged) {
+            w.call(o.id, 2 - board.to_u32(), [])
+            let _ = w.offers.try_remove(i)
+        } else { i += 1 }
+    }
+}
+
+/// Copies to the clipboard, or marks as the last selection.
+pub fn Window.copy_text(mut w: Window, text: str, marked: bool = false) {
+    let n: u64 = if marked { 1 } else { 0 }
+    if w.boards[n].device == 0 { return }
+    if w.boards[n].source != 0 { w.call(w.boards[n].source, 1, []) }
+    let source = w.make(w.boards[n].manager, 0, [])
+    w.boards[n].source = source
+    w.boards[n].copied = text.clone()
+    for name in TEXTS {
+        let at = w.begin(source, 0)
+        w.string(name)
+        w.end(at)
+    }
+    w.call(w.boards[n].device, 1 - n.to_u32(), [source, w.serial])
+}
+
+/// Asks for the clipboard's text, or the last selection's; it comes as an event, through
+/// `paste_fd`.
+pub fn Window.paste(mut w: Window, marked: bool = false) needs { omacam.sys.Sys } {
+    let n: u64 = if marked { 1 } else { 0 }
+    if w.boards[n].source != 0 { w.events.push(.Paste { text: w.boards[n].copied.clone() }); return }
+    let name: u64 = 9
+    for o in w.offers { if o.id == w.boards[n].offer && o.board == n { name = o.text } }
+    if name >= 3 || w.paste_fd >= 0 { return }
+    let ends = omacam.sys.FdPair { first: -1, second: -1 }
+    let _ = omacam.sys.Sys.socketpair(1, 1 | omacam.sys.O_CLOEXEC, 0, mut ends) catch { std.os.Errno { .. } => return }
+    let at = w.begin(w.boards[n].offer, 1 - n.to_u32())
+    w.string(TEXTS[name])
+    w.end(at)
+    w.send_with(at, ends.second)
+    let _ = omacam.sys.Sys.close(ends.second)
+    w.paste_fd = ends.first
+    w.pasted.clear()
+}
+
+/// Call when `paste_fd` is readable.
+pub fn Window.paste_ready(mut w: Window) needs { omacam.sys.Sys } {
+    let part: [u8; 1024] = [0; 1024]
+    let n = omacam.sys.Sys.read(w.paste_fd, mut part) catch { std.os.Errno { .. } => 0i64 }
+    if n > 0 && w.pasted.len() < 65536 { w.pasted.push_bytes(part[0..n.to_u64()]); return }
+    let _ = omacam.sys.Sys.close(w.paste_fd)
+    w.paste_fd = -1
+    w.events.push(.Paste { text: std.text.from_utf8_lossy(w.pasted.view_of()) })
+}
+
+// ---- what is on the window
+
+/// Says how large the window is; call it for every `Configure`.
+pub fn Window.resize(mut w: Window, wide: i32, high: i32) {
+    if w.size == (wide, high) { return }
+    let first = w.size == (0, 0)
+    w.size = (wide, high)
+    if first { w.call(w.ids.surface, 1, [w.colors[0], 0, 0]) }
+    w.call(w.ids.surface, 2, [0, 0, 0x7fff_ffff, 0x7fff_ffff])
+    w.call(w.ids.viewport, 2, [signed(wide), signed(high)])
+    w.call(w.ids.xdg, 3, [0, 0, signed(wide), signed(high)])
+    w.stale = true
+}
+
+/// Puts a layer at a place. True when something changed.
+priv fn Window.place(mut w: Window, mut l: Layer, at: (i32, i32), size: (i32, i32)) -> bool {
+    let changed = false
+    if l.at != at {
+        l.at = at
+        w.call(l.sub, 1, [signed(at.0), signed(at.1)])
+        // The place counts from when the window itself is committed.
+        w.stale = true
+        changed = true
+    }
+    if l.size != size {
+        l.size = size
+        w.call(l.viewport, 2, [signed(size.0), signed(size.1)])
+        changed = true
+    }
+    changed
+}
+
+priv fn Window.hide(mut w: Window, mut l: Layer) {
+    if !l.shown { return }
+    l.shown = false
+    w.call(l.surface, 1, [0, 0, 0])
+    w.call(l.surface, 6, [])
+    w.stale = true
+}
+
+/// Shows a patch of one colour, in interface pixels; without a size it goes away.
+pub fn Window.patch(mut w: Window, which: Patch, x: i32, y: i32, wide: i32, high: i32) {
+    let l = match which { .Mat => w.mat, .Flash => w.flash, .Line(n) => w.lines[n.to_u64()], .Shade => w.shade }
+    let color: u64 = match which { .Mat => 1, .Flash => 2, .Line(_) => 3, .Shade => 4 }
+    if wide <= 0 || high <= 0 { w.hide(mut l) } else {
+        let changed = w.place(mut l, (x, y), (wide, high))
+        if !l.shown || changed {
+            if !l.shown { w.call(l.surface, 1, [w.colors[color], 0, 0]) }
+            w.call(l.surface, 2, [0, 0, 0x7fff_ffff, 0x7fff_ffff])
+            w.call(l.surface, 6, [])
+            w.stale = true
+            l.shown = true
+        }
+    }
+    match which { .Mat => w.mat = l, .Flash => w.flash = l, .Line(n) => w.lines[n.to_u64()] = l, .Shade => w.shade = l }
+}
+
+/// Shows what a canvas holds on pane `n`, if it differs from what is there. An empty canvas takes
+/// the pane away. Call `commit` after the last.
+pub fn Window.pane(mut w: Window, n: u64, mut c: omacam.canvas.Canvas) needs { omacam.sys.Sys } {
+    let l = w.panes[n]
+    let buffers = std.mem.take(mut w.pane_buffers[n])
+    if c.w <= 0 || c.h <= 0 {
+        w.hide(mut l)
+        c.repaint()
+        w.drop_buffers(mut buffers)
+    } else {
+        if w.paint(mut l, mut buffers, mut c) { w.stale = true }
+    }
+    w.pane_buffers[n] = move buffers
+    w.panes[n] = l
+}
+
+priv fn Window.paint(mut w: Window, mut l: Layer, mut buffers: Vec<Buffer>, mut c: omacam.canvas.Canvas) -> bool needs { omacam.sys.Sys } {
+    let .Some(n) = w.pick(mut buffers, c.w, c.h) else { return false }
+    let damage = c.render(mut buffers[n].seen, buffers[n].addr)
+    let k = c.scale
+    let at = ((c.x.to_f64() / k + 0.5).floor().to_i32(), (c.y.to_f64() / k + 0.5).floor().to_i32())
+    let size = ((c.w.to_f64() / k + 0.5).floor().to_i32(), (c.h.to_f64() / k + 0.5).floor().to_i32())
+    let moved = w.place(mut l, at, size)
+    if damage.is_empty() && !moved && l.shown { return false }
+    if !damage.is_empty() || !l.shown {
+        buffers[n].busy = true
+        w.call(l.surface, 1, [buffers[n].id, 0, 0])
+        for a in damage { w.call(l.surface, 9, [signed(a.x0), signed(a.y0), signed(a.x1 - a.x0), signed(a.y1 - a.y0)]) }
+    }
+    w.call(l.surface, 6, [])
+    l.shown = true
+    true
+}
+
+/// A buffer of that size that the compositor is done with; others that it is done with go.
+priv fn Window.pick(mut w: Window, mut buffers: Vec<Buffer>, wide: i32, high: i32) -> Option<u64> needs { omacam.sys.Sys } {
+    let n: u64 = 0
+    while n < buffers.len() {
+        if !buffers[n].busy && (buffers[n].w != wide || buffers[n].h != high) {
+            w.call(buffers[n].id, 0, [])
+            let _ = omacam.sys.Sys.munmap(buffers[n].addr, buffers[n].bytes)
+            let _ = buffers.try_remove(n)
+        } else { n += 1 }
+    }
+    for i in 0..buffers.len() { if !buffers[i].busy { return .Some(i) } }
+    let b = w.buffer(wide, high, 0)
+    if b.addr == 0 { return .None }
+    buffers.push(b)
+    .Some(buffers.len() - 1)
+}
+
+priv fn Window.drop_buffers(mut w: Window, mut buffers: Vec<Buffer>) needs { omacam.sys.Sys } {
+    let _ = w.pick(mut buffers, 0, 0)
+}
+
+/// A shared buffer and its mapping. The format is 0 for ARGB, 1 for XRGB. None of no size.
+priv fn Window.buffer(mut w: Window, wide: i32, high: i32, format: u32) -> Buffer needs { omacam.sys.Sys } {
+    let bytes = (wide * high * 4).to_u64()
+    let b = Buffer { id: 0, addr: 0, bytes, w: wide, h: high, busy: false, seen: [] }
+    if bytes == 0 { return b }
+    let fd = omacam.sys.Sys.memfd_create("omacam\0", 1) catch { std.os.Errno { .. } => return b }
+    let _ = omacam.sys.Sys.ftruncate(fd, bytes.to_i64()) catch { std.os.Errno { .. } => 0i32 }
+    let addr = omacam.sys.Sys.mmap(0, bytes, 3, 1, fd, 0)
+    if addr != ~0u64 {
+        let pool = w.shared_pool(fd, bytes.to_u32())
+        b.id = w.make(pool, 0, [0, wide.to_u32(), high.to_u32(), wide.to_u32() * 4, format])
+        w.call(pool, 1, [])
+        b.addr = addr
+    }
+    let _ = omacam.sys.Sys.close(fd)
+    b
+}
+
+/// Makes all that changed visible at once, and asks to be told when it is.
+pub fn Window.commit(mut w: Window, tell: bool) {
+    if !w.stale && !tell { return }
+    if tell && w.ids.frame == 0 {
+        w.ids.frame = w.make(w.ids.surface, 3, [])
+        w.waiting = true
+    }
+    w.call(w.ids.surface, 6, [])
+    w.stale = false
+}
+
+// ---- the camera's picture
+
+/// Where a picture goes on the window, and the part of its pixels that shows there.
+@derive(Copy, Eq)
+pub struct Spot {
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub w: i32 = 0,
+    pub h: i32 = 0,
+    pub left: f64 = 0.0,
+    pub top: f64 = 0.0,
+    pub wide: f64 = 0.0,
+    pub high: f64 = 0.0,
+}
+
+/// Says where on the window a picture of `size` pixels goes. True when that changed.
+priv fn Window.aim(mut w: Window, mut l: Layer, s: Spot, size: (u32, u32)) -> bool {
+    let changed = w.place(mut l, (s.x, s.y), (s.w, s.h))
+    // Never a hair outside the buffer: that would cost the connection.
+    let most = (size.0.to_i32() * 256, size.1.to_i32() * 256)
+    let left = std.num.clamp((s.left * 256.0).round().to_i32(), 0, most.0 - 256)
+    let top = std.num.clamp((s.top * 256.0).round().to_i32(), 0, most.1 - 256)
+    let source = (left, top, std.num.clamp((s.wide * 256.0).round().to_i32(), 256, most.0 - left), std.num.clamp((s.high * 256.0).round().to_i32(), 256, most.1 - top))
+    if l.source == source { return changed }
+    l.source = source
+    w.call(l.viewport, 1, [signed(source.0), signed(source.1), signed(source.2), signed(source.3)])
+    true
+}
+
+/// Moves the picture that is there. `size`: its pixels.
+pub fn Window.move_video(mut w: Window, s: Spot, size: (u32, u32)) {
+    if !w.video.shown { return }
+    let l = w.video
+    if w.aim(mut l, s, size) { w.call(l.surface, 6, []) }
+    w.video = l
+}
+
+/// Shows a slot of `omacam.pool`: `wide` by `high` pixels, `stride` in a row. The slot stays
+/// taken until `Event.Shown` names it.
+pub fn Window.show_slot(mut w: Window, slot: omacam.pool.Slot, wide: u32, high: u32, stride: u32, s: Spot) needs { omacam.sys.Sys } {
+    let id = w.slot_buffer(slot, wide, high, stride)
+    w.show_video(id, s, (wide, high), 0)
+}
+
+priv fn Window.show_video(mut w: Window, id: u32, s: Spot, size: (u32, u32), turned: u32) {
+    let l = w.video
+    if l.turned != turned { l.turned = turned; w.call(l.surface, 7, [turned]) }
+    let _ = w.aim(mut l, s, size)
+    w.call(l.surface, 1, [id, 0, 0])
+    w.call(l.surface, 2, [0, 0, 0x7fff_ffff, 0x7fff_ffff])
+    w.call(l.surface, 6, [])
+    l.shown = true
+    w.video = l
+}
+
+/// The buffer for what is in a slot, marked as taken.
+priv fn Window.slot_buffer(mut w: Window, slot: omacam.pool.Slot, wide: u32, high: u32, stride: u32) -> u32 needs { omacam.sys.Sys } {
+    let pool: u32 = 0
+    for p in w.pools { if p.0 == slot.id { pool = p.1 } }
+    if pool == 0 {
+        pool = w.shared_pool(slot.fd, slot.bytes.to_u32())
+        w.pools.push((slot.id, pool))
+    }
+    let i: u64 = 0
+    while i < w.frames.len() {
+        let f = w.frames[i]
+        if f.slot == slot.id && !f.busy {
+            if f.w == wide && f.h == high && f.stride == stride { w.frames[i].busy = true; return f.id }
+            // The part that shows has another size now; it isn't coming back.
+            w.call(f.id, 0, [])
+            let _ = w.frames.swap_remove(i) ?? f
+        } else { i += 1 }
+    }
+    let id = w.make(pool, 0, [0, wide, high, stride * 4, 1])
+    w.frames.push(Frame { id, pool, slot: slot.id, w: wide, h: high, stride, busy: true })
+    id
+}
+
+/// Forgets the slots that are no longer among `there`.
+pub fn Window.forget_slots(mut w: Window, there: Vec<u32>) {
+    let i: u64 = 0
+    while i < w.frames.len() {
+        let f = w.frames[i]
+        if !f.busy && !there.contains(f.slot) { w.call(f.id, 0, []); let _ = w.frames.swap_remove(i) ?? f } else { i += 1 }
+    }
+    let i: u64 = 0
+    while i < w.pools.len() {
+        let p = w.pools[i]
+        if !there.contains(p.0) { w.call(p.1, 1, []); let _ = w.pools.swap_remove(i) ?? p } else { i += 1 }
+    }
+}
+
+/// Whether the compositor takes the camera's own buffers.
+pub fn Window.takes_dmabuf(w: Window) -> bool { w.ids.dmabuf != 0 }
+
+/// Shows a frame in the camera's own memory, turned by the compositor: clockwise, and then left
+/// and right change places. `size` is the frame's as the camera has it.
+pub fn Window.show_dmabuf(mut w: Window, f: omacam.backend.Frame, rotation: u32, mirror: bool, s: Spot) needs { omacam.sys.Sys } {
+    let .Dmabuf { fd, offset, buffer } = f.pixels else { return }
+    let i: u64 = 0
+    let id: u32 = 0
+    while i < w.lent.len() {
+        let l = w.lent[i]
+        if l.generation != f.generation && !l.busy { w.call(l.id, 0, []); let _ = w.lent.swap_remove(i) ?? l; continue }
+        if l.generation == f.generation && l.buffer == buffer { w.lent[i].busy = true; id = l.id }
+        i += 1
+    }
+    if id == 0 {
+        let params = w.make(w.ids.dmabuf, 1, [])
+        let at = w.begin(params, 1)
+        for v in [0u32, offset, f.stride, 0, 0] { w.out.push_u32_le(v) } // plane 0, linear
+        w.end(at)
+        w.send_with(at, fd)
+        id = w.make(params, 3, [f.size.width, f.size.height, f.layout.fourcc(), 0])
+        w.call(params, 0, [])
+        w.lent.push(Lent { id, generation: f.generation, buffer, busy: true })
+    }
+    // What the content was turned by already, counter-clockwise: the compositor undoes it.
+    let turned = rotation / 90 % 4
+    let size = if turned % 2 == 1 { (f.size.height, f.size.width) } else { (f.size.width, f.size.height) }
+    w.show_video(id, s, size, if mirror { 4 + turned } else { turned })
+}
+
+pub fn Window.hide_video(mut w: Window) {
+    let l = w.video
+    w.hide(mut l)
+    w.video = l
+}
+
+/// Memory for the last picture of another camera, on its way out: `wide` by `high` pixels for
+/// premultiplied colours. 0 when there is none.
+pub fn Window.fade_memory(mut w: Window, wide: i32, high: i32) -> u64 needs { omacam.sys.Sys } {
+    let buffers = std.mem.take(mut w.fade_buffers)
+    let at = w.pick(mut buffers, wide, high)
+    let addr = if at is .Some(n) { buffers[n].addr } else { 0u64 }
+    w.fade_buffers = move buffers
+    addr
+}
+
+/// Shows what was written to `fade_memory`.
+pub fn Window.show_fade(mut w: Window, addr: u64, s: Spot) {
+    let l = w.fade
+    for n in 0..w.fade_buffers.len() {
+        if w.fade_buffers[n].addr != addr { continue }
+        w.fade_buffers[n].busy = true
+        let size = (w.fade_buffers[n].w.to_u32(), w.fade_buffers[n].h.to_u32())
+        let _ = w.aim(mut l, s, size)
+        w.call(l.surface, 1, [w.fade_buffers[n].id, 0, 0])
+        w.call(l.surface, 2, [0, 0, 0x7fff_ffff, 0x7fff_ffff])
+        w.call(l.surface, 6, [])
+        l.shown = true
+        w.stale = true
+    }
+    w.fade = l
+}
+
+pub fn Window.end_fade(mut w: Window) needs { omacam.sys.Sys } {
+    let l = w.fade
+    w.hide(mut l)
+    w.fade = l
+    let buffers = std.mem.take(mut w.fade_buffers)
+    w.drop_buffers(mut buffers)
+    w.fade_buffers = move buffers
+}

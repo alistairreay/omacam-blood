@@ -1,0 +1,189 @@
+/// What keys mean, by libxkbcommon. It is opened, and the keymap read, when the first key is
+/// pressed: a phone never pays for it.
+namespace omacam.keyboard
+
+/// `sym` is an XKB keysym, `text` a character or 0. `other` is Alt or the logo key.
+@derive(Copy)
+pub struct Stroke { pub sym: u32 = 0, pub text: u32 = 0, pub shift: bool = false, pub ctrl: bool = false, pub other: bool = false, pub repeats: bool = false }
+
+pub enum Key {
+    /// Nothing to act on: no library, no keymap yet, or part of a sequence.
+    None,
+    Stroke(Stroke),
+    /// What a sequence of dead keys or the Compose key makes.
+    Text(str),
+}
+
+priv const NAMES: [str; 21] = [
+    "xkb_context_new", "xkb_context_unref", "xkb_keymap_new_from_string", "xkb_keymap_unref", "xkb_state_new", "xkb_state_unref",
+    "xkb_state_update_mask", "xkb_state_key_get_one_sym", "xkb_state_key_get_utf32", "xkb_state_get_keymap", "xkb_keymap_num_layouts_for_key",
+    "xkb_keymap_key_get_syms_by_level", "xkb_keymap_key_repeats",
+    "xkb_compose_table_new_from_locale", "xkb_compose_table_unref", "xkb_compose_state_new", "xkb_compose_state_feed",
+    "xkb_compose_state_reset", "xkb_compose_state_get_status", "xkb_compose_state_get_utf8", "xkb_compose_state_unref",
+]
+// Their places in `f`.
+priv const CONTEXT_NEW: u64 = 0
+priv const CONTEXT_UNREF: u64 = 1
+priv const KEYMAP_NEW: u64 = 2
+priv const KEYMAP_UNREF: u64 = 3
+priv const STATE_NEW: u64 = 4
+priv const STATE_UNREF: u64 = 5
+priv const UPDATE_MASK: u64 = 6
+priv const ONE_SYM: u64 = 7
+priv const UTF32: u64 = 8
+priv const GET_KEYMAP: u64 = 9
+priv const LAYOUTS: u64 = 10
+priv const SYMS_BY_LEVEL: u64 = 11
+priv const REPEATS: u64 = 12
+priv const TABLE_NEW: u64 = 13
+priv const TABLE_UNREF: u64 = 14
+priv const COMPOSE_NEW: u64 = 15
+priv const COMPOSE_FEED: u64 = 16
+priv const COMPOSE_RESET: u64 = 17
+priv const COMPOSE_STATUS: u64 = 18
+priv const COMPOSE_TEXT: u64 = 19
+
+priv const PAGE: u64 = 4096
+
+pub struct Keyboard {
+    /// For the Compose key: LC_ALL and so on.
+    pub locale: str = "C",
+    priv f: Vec<u64> = [],
+    priv tried: bool = false,
+    /// The keymap as the compositor sent it, until it is read.
+    priv fd: i32 = -1,
+    priv bytes: u64 = 0,
+    priv state: u64 = 0,
+    priv compose: u64 = 0,
+    priv compose_tried: bool = false,
+    /// A page to hand strings and lists over in.
+    priv page: u64 = 0,
+    /// Pressed, latched and locked modifiers, and the layout.
+    priv mods: [u32; 4] = [0, 0, 0, 0],
+    /// Repeats a second, and the wait before the first in ms.
+    pub rate: i32 = 25,
+    pub delay: i32 = 600,
+}
+
+pub fn none() -> Keyboard { Keyboard {} }
+
+@inline
+priv fn low(v: u64) -> u32 { (v & 0xffff_ffff).to_u32() }
+
+/// Takes a keymap over.
+pub fn Keyboard.keymap(mut k: Keyboard, fd: i32, bytes: u32) needs { omacam.sys.Sys, omacam.dl.Dl } {
+    if k.fd >= 0 { let _ = omacam.sys.Sys.close(k.fd) }
+    k.fd = fd
+    k.bytes = bytes.to_u64()
+    if k.state != 0 { let _ = omacam.dl.call(k.f[STATE_UNREF], k.state) }
+    k.state = 0
+}
+
+pub fn Keyboard.modifiers(mut k: Keyboard, mods: [u32; 4]) needs { omacam.dl.Dl } {
+    k.mods = mods
+    if k.state != 0 { k.update() }
+}
+
+pub fn Keyboard.shift(k: Keyboard) -> bool { (k.mods[0] | k.mods[1]) & 1 != 0 }
+
+priv fn Keyboard.update(k: Keyboard) needs { omacam.dl.Dl } {
+    let m = k.mods
+    let _ = omacam.dl.call(k.f[UPDATE_MASK], k.state, m[0].to_u64(), m[1].to_u64(), m[2].to_u64(), 0, 0, m[3].to_u64())
+}
+
+pub fn Keyboard.press(mut k: Keyboard, key: u32) -> Key needs { omacam.sys.Sys, omacam.dl.Dl } {
+    k.read()
+    if k.state == 0 { return .None }
+    let code = key.to_u64() + 8
+    let sym = low(omacam.dl.call(k.f[ONE_SYM], k.state, code))
+    if k.composes(sym) is .Some(text) { return if text.is_empty() { .None } else { .Text(text) } }
+    // These are always the same bits of the mask.
+    let mods = k.mods[0] | k.mods[1]
+    let ctrl = mods & 4 != 0
+    if ctrl { sym = k.latin(code, sym) }
+    let map = omacam.dl.call(k.f[GET_KEYMAP], k.state)
+    .Stroke(Stroke {
+        sym, text: low(omacam.dl.call(k.f[UTF32], k.state, code)), shift: mods & 1 != 0, ctrl, other: mods & 0x48 != 0,
+        repeats: low(omacam.dl.call(k.f[REPEATS], map, code)) != 0,
+    })
+}
+
+/// Reads the keymap, if that was not done yet.
+priv fn Keyboard.read(mut k: Keyboard) needs { omacam.sys.Sys, omacam.dl.Dl } {
+    if k.state != 0 || k.fd < 0 { return }
+    if !k.tried {
+        k.tried = true
+        if !omacam.dl.find_all(omacam.dl.open(["libxkbcommon.so.0"]), NAMES, mut k.f) { k.f = [] }
+        k.page = omacam.sys.map_pages(PAGE)
+    }
+    if k.f.is_empty() || k.page == 0 { return }
+    let at = omacam.sys.Sys.mmap(0, k.bytes, 1, 2, k.fd, 0)
+    if at != ~0u64 {
+        let ctx = omacam.dl.call(k.f[CONTEXT_NEW])
+        let map = if ctx != 0 { omacam.dl.call(k.f[KEYMAP_NEW], ctx, at, 1) } else { 0 }
+        if map != 0 {
+            k.state = omacam.dl.call(k.f[STATE_NEW], map)
+            k.update()
+            let _ = omacam.dl.call(k.f[KEYMAP_UNREF], map)
+        }
+        if ctx != 0 { let _ = omacam.dl.call(k.f[CONTEXT_UNREF], ctx) }
+        let _ = omacam.sys.Sys.munmap(at, k.bytes)
+    }
+    let _ = omacam.sys.Sys.close(k.fd)
+    k.fd = -1
+}
+
+/// Control with a letter means the same in every layout: for a key that is Cyrillic, say, the
+/// letter it has in another of the user's layouts.
+priv fn Keyboard.latin(k: Keyboard, code: u64, sym: u32) -> u32 needs { omacam.sys.Sys, omacam.dl.Dl } {
+    if sym < 0x100 || sym >= 0xfe00 && sym < 0x1000000 { return sym }
+    let map = omacam.dl.call(k.f[GET_KEYMAP], k.state)
+    for layout in 0..low(omacam.dl.call(k.f[LAYOUTS], map, code)) {
+        if low(omacam.dl.call(k.f[SYMS_BY_LEVEL], map, code, layout.to_u64(), 0, k.page)) != 1 { continue }
+        let b: [u8; 8] = [0; 8]
+        let _ = omacam.sys.Sys.copy_from(mut b, k.page, omacam.sys.WORD)
+        let four: [u8; 4] = [0; 4]
+        let _ = omacam.sys.Sys.copy_from(mut four, omacam.sys.native_at(b, 0), 4)
+        let v = std.bytes.load_u32_le(four, 0)
+        if v >= 'a' && v <= 'z' { return v }
+    }
+    sym
+}
+
+/// Dead keys and the Compose key: `.None` for a key that is no part of a sequence, else what the
+/// sequence makes, if it is over.
+priv fn Keyboard.composes(mut k: Keyboard, sym: u32) -> Option<str> needs { omacam.sys.Sys, omacam.dl.Dl } {
+    if k.compose == 0 {
+        // Reading the table takes time and memory, so it waits for the first such key.
+        if k.compose_tried || !(sym >= 0xfe50 && sym <= 0xfe93 || sym == 0xff20) { return .None }
+        k.compose_tried = true
+        let ctx = omacam.dl.call(k.f[CONTEXT_NEW])
+        if ctx == 0 { return .None }
+        let name = std.bytes.Bytes.new()
+        name.push_bytes(k.locale[0..std.num.min(k.locale.len(), 200)])
+        name.push_byte(0)
+        let _ = omacam.sys.Sys.copy_to(k.page, name.view_of(), name.len())
+        let table = omacam.dl.call(k.f[TABLE_NEW], ctx, k.page)
+        if table != 0 {
+            k.compose = omacam.dl.call(k.f[COMPOSE_NEW], table)
+            let _ = omacam.dl.call(k.f[TABLE_UNREF], table)
+        }
+        let _ = omacam.dl.call(k.f[CONTEXT_UNREF], ctx)
+        if k.compose == 0 { return .None }
+    }
+    // 0: a key like Shift, which has no part in it.
+    if low(omacam.dl.call(k.f[COMPOSE_FEED], k.compose, sym.to_u64())) == 0 { return .None }
+    match low(omacam.dl.call(k.f[COMPOSE_STATUS], k.compose)) {
+        0 => .None,
+        1 => .Some(""),
+        2 => {
+            let n = low(omacam.dl.call(k.f[COMPOSE_TEXT], k.compose, k.page, 64)).to_u64()
+            let _ = omacam.dl.call(k.f[COMPOSE_RESET], k.compose)
+            let part: [u8; 64] = [0; 64]
+            if n < 64 { let _ = omacam.sys.Sys.copy_from(mut part, k.page, n) }
+            .Some(if n < 64 { std.text.from_utf8_lossy(part[0..n]) } else { "" })
+        },
+        // No such sequence.
+        _ => { let _ = omacam.dl.call(k.f[COMPOSE_RESET], k.compose); .Some("") },
+    }
+}
