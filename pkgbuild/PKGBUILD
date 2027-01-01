@@ -4,7 +4,7 @@
 #
 # The Blood compiler is fetched for the build only; nothing of it is installed.
 pkgname=omacam-blood
-pkgver=0.3.3
+pkgver=0.3.4
 pkgrel=1
 pkgdesc='Camera: a phone camera with lens switching by zoom, on libcamera, without a toolkit'
 arch=('x86_64' 'aarch64')
@@ -26,12 +26,12 @@ provides=('omacam')
 conflicts=('omacam')
 options=('!debug')
 
-_blood=0.0.26
+_blood=0.0.29
 _from="https://github.com/anomalyco/blood/releases/download/v$_blood"
 source_x86_64=("$_from/blood-$_blood-linux-x86_64.tar.gz")
 source_aarch64=("$_from/blood-$_blood-linux-arm64.tar.gz")
-sha256sums_x86_64=('48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6')
-sha256sums_aarch64=('5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870')
+sha256sums_x86_64=('9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083')
+sha256sums_aarch64=('7d89c373b932ae318c022644e7101fa9a2cd792ff293e76012c19abcc5b51025')
 
 _root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 

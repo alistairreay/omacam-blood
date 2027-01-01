@@ -253,7 +253,7 @@ const TOAST: i64 = 10_000 * MS
 /// How long another camera's last frame takes to fade out.
 pub const FADE_MS: i64 = 180
 
-pub const VERSION: str = "0.3.3"
+pub const VERSION: str = "0.3.4"
 
 pub fn new(move start: Start, settings: omacam.settings.Settings, theme: omacam.theme.Theme, spec: omacam.lens.TableSpec) -> App {
     let c = omacam.controller.Controller.new(spec, [], omacam.controller.Options {})

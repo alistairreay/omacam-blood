@@ -1,7 +1,7 @@
 /// Omacam: a phone camera for Wayland and libcamera, in Blood.
 Package {
     name: "omacam"
-    version: "0.3.3"
+    version: "0.3.4"
     src: "src"
     entry: "omacam.main"
     deps: [

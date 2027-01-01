@@ -18,16 +18,16 @@ mkdir -p "$work"
 cd "$work"
 
 # The compiler, by its checksum.
-archive=blood-0.0.26-armv7-neon-cross-linux-x86_64.tar.gz
-sum=aaf662b2a6e6fe93ef38774371fdc7ce75e2f52d55075d8e297589e53277ad41
+archive=blood-0.0.29-armv7-neon-cross-linux-x86_64.tar.gz
+sum=2fce730fde3914d4b5ba584230ab3514de7a48816916df17951ed55ae3188d8b
 if ! echo "$sum  $archive" | sha256sum --check --status 2>/dev/null; then
-    curl -fsSL --retry 3 -o "$archive" "https://github.com/alistairreay/blood/releases/download/v0.0.26-linux-armv7-neon/$archive"
+    curl -fsSL --retry 3 -o "$archive" "https://github.com/alistairreay/blood/releases/download/v0.0.29-linux-armv7-neon/$archive"
     echo "$sum  $archive" | sha256sum --check
 fi
-if [ "$(cat blood-0.0.26/unpacked 2>/dev/null)" != "$sum" ]; then
-    mkdir -p blood-0.0.26
-    tar -xzpf "$archive" -C blood-0.0.26 --no-same-owner
-    echo "$sum" > blood-0.0.26/unpacked
+if [ "$(cat blood-0.0.29/unpacked 2>/dev/null)" != "$sum" ]; then
+    mkdir -p blood-0.0.29
+    tar -xzpf "$archive" -C blood-0.0.29 --no-same-owner
+    echo "$sum" > blood-0.0.29/unpacked
 fi
 
 # libcamera's headers, for the bridge: the version that Arch Linux ARM has. It writes some of them
@@ -84,7 +84,7 @@ export BLOOD_CACHE_DIR="$work/cache" BLOOD_TOOLCHAIN=local
 rm -rf tree
 mkdir -p tree/omacam
 cp -r "$src"/{package.blood,package.lock,src,bridge,data,LICENSE,NOTICE,README.md} tree/omacam
-(cd tree/omacam && BLOOD_CC="$work/bin/$triple-clang" ../../blood-0.0.26/blood build --target linux-armv7 --cpu cortex-a9 --opt 2 --lto full --strip-blame -o omacam)
+(cd tree/omacam && BLOOD_CC="$work/bin/$triple-clang" ../../blood-0.0.29/blood build --target linux-armv7 --cpu cortex-a9 --opt 2 --lto full --strip-blame -o omacam)
 CXX=arm-linux-gnueabihf-g++ CXXFLAGS='-mcpu=cortex-a9 -mfpu=neon' PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR=$work/lib/pkgconfig \
     tree/omacam/bridge/build "$work/tree/omacam/libomacam-camera.so"
 
