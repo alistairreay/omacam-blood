@@ -4,6 +4,7 @@ name: package
 # the tests. A tag vX.Y.Z also publishes them as a release.
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     tags: ['v*']

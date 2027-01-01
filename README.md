@@ -4,6 +4,8 @@ A port of [omacam](https://github.com/omamobile/omacam), the phone camera of
 Omamobile, from Rust, GTK 4 and libadwaita to
 [Blood](https://github.com/anomalyco/blood).
 
+<img width="640" alt="Omacam in Blood rear camera viewfinder running live on an iPad 3" src="screenshots/omacam-ipad3.jpg" />
+
 It uses no toolkit. It speaks the Wayland protocol and D-Bus itself, draws its
 controls in software, and hands the camera's picture to the compositor, which
 scales it. It links only libc. A bridge of 30 KB in C++ connects it to libcamera,
@@ -52,7 +54,7 @@ which the original leaves to the GPU. The port itself never uses the GPU, only
 the compositor does. Neither program has been measured on a phone, so which one
 is easier on its battery with the viewfinder open is not known.
 
-Photos taken with omacam's made-up cameras (`--fake`), from the main camera at 1x
+Photos taken with omacam's virtual cameras (`--fake`), from the main camera at 1x
 and 3x and from the front camera, upright and sideways, and a Night photo, are
 the same as the original's to the pixel. Merges of 12 MP bursts differ from the
 original's by at most 1 of 255 in fewer than 0.2 % of the values.
@@ -149,7 +151,7 @@ in Qt 6 (not the original of this port), with the rear camera:
 | Memory (PSS)                        |            69.9 MiB |            19.5 MiB |
 | Time the GPU was busy               |                48 % |                 2 % |
 
-Both showed about 9 pictures a second from the rear camera, in dim light: the
+Both showed about 9 frames a second from the rear camera, in dim light: the
 iPad's driver then exposes for longer than a thirtieth of a second. At that rate
 this port took a third of one processor core, and Orchard's app a sixth. Since
 then the viewfinder and videos ask the driver to keep its full rate, the colours
@@ -162,7 +164,7 @@ iPad's driver does, and videos not on 32-bit ARM. Reading cameras was also
 tried on a 32-bit ARM kernel with its virtual camera.
 
 On x86-64 the whole program ran, with a real compositor and
-with libcamera's made-up cameras: photos, Night, videos, all lenses, touch and
+with libcamera's virtual cameras: photos, Night, videos, all lenses, touch and
 keys. The gyroscope, the accelerometer and GeoClue were stand-ins. On aarch64
 and ARMv7 it ran under emulation and took photos and Night photos, the same as
 on x86-64 to the pixel. Videos were not tried there. The tests also pass on an
@@ -226,7 +228,7 @@ original's, such as `--script "wait 2; zoom 5; shutter; wait 3; quit"`.
     src/controller, capture, switcher  what the camera does next
     src/zoom, focus, exposure, lens,   zoom, metering and the lens table
         metering, lowlight, framing
-    src/camera, bridge, video, fake    the camera thread; libcamera; V4L2; made-up cameras
+    src/camera, bridge, video, fake    the camera thread; libcamera; V4L2; virtual cameras
     bridge                             libcamera's C++ behind functions for C
     src/merge*                         Night, HDR, and the zoom from quad pixels
     src/darkroom, photo, jpeg, exif    from frame to file
